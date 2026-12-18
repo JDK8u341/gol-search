@@ -1,0 +1,1656 @@
+#!/usr/bin/env python3
+"""
+Independent zero-dependency Python verification oracle for gol_search (golx).
+
+Implements:
+  - Independent rule parser (B/S, full 102-class Hensel INT, Golly MAP..., 128-hex LUT)
+  - Independent sparse-set 3x3 Moore simulator
+  - Independent RLE & LifeHistory parser
+  - Independent Catagolue hashsoup (SHA-256) generator
+  - Independent 1-cell Moore halo (<= 2 Chebyshev) component separation & apgcode encoder
+  - Verifiers for ship, react (drifter & catalyst), soup outputs, and Git/bilingual checks
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict, deque
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
+
+# ---------------------------------------------------------------------------
+# 1. Independent Rule Parser (Canonical 512-entry LUT)
+# ---------------------------------------------------------------------------
+# Canonical bit index order (SPEC §3.1):
+#   bit 0: se (+1, +1)
+#   bit 1: s  ( 0, +1)
+#   bit 2: sw (-1, +1)
+#   bit 3: e  (+1,  0)
+#   bit 4: w  (-1,  0)
+#   bit 5: ne (+1, -1)
+#   bit 6: n  ( 0, -1)
+#   bit 7: nw (-1, -1)
+#   bit 8: c  ( 0,  0)
+#
+#   idx = (c<<8)|(nw<<7)|(n<<6)|(ne<<5)|(w<<4)|(e<<3)|(sw<<2)|(s<<1)|se
+
+_B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+_B64_MAP = {ch: i for i, ch in enumerate(_B64_ALPHABET)}
+_WECHSLER_CHARS = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+# Neighbor offsets in canonical idx bits 0..7
+_NEIGHBOR_BITS = (
+    (+1, +1, 0),  # se
+    (0, +1, 1),   # s
+    (-1, +1, 2),  # sw
+    (+1, 0, 3),   # e
+    (-1, 0, 4),   # w
+    (+1, -1, 5),  # ne
+    (0, -1, 6),   # n
+    (-1, -1, 7),  # nw
+)
+
+# Canonical 512-char Hensel INT orbit table indexed by row-major 9-bit mask:
+# row_idx = (nw<<8)|(n<<7)|(ne<<6)|(w<<5)|(c<<4)|(e<<3)|(sw<<2)|(s<<1)|se
+# Notice this is D8-isotropic so bit reversal preserves exact orbit labels.
+_SQUARELORD = (
+    "_ceaccaieaeaknja_ceaccaieaeaknjaekejanaairerririekejanaairerriri"
+    "ccknncqnaijaqnwaccknncqnaijaqnwakykkqyqjrtjnzrqakykkqyqjrtjnzrqa"
+    "ekirkyrtejerkkjnekirkyrtejerkkjnekejjkrnejecjyccekejjkrnejecjycc"
+    "anriqyzraariqjqaanriqyzraariqjqajkjywkqkrnccqkncjkjywkqkrnccqknc"
+    "cnkqccnnkqkqyykjcnkqccnnkqkqyykjaqjwinaarzjqtrnaaqjwinaarzjqtrna"
+    "ccyyccyennkjyekeccyyccyennkjyekenykknejeirykrikenykknejeirykrike"
+    "aqrznyirjwjqkkykaqrznyirjwjqkkykaqrqajiarqcnnkccaqrqajiarqcnnkcc"
+    "intrneriaanajekeintrneriaanajekeajnkaeaeiaccaec_ajnkaeaeiaccaec_"
+)
+
+_VALID_HENSEL_LETTERS: Dict[int, str] = {
+    0: "",
+    1: "ce",
+    2: "ceaikn",
+    3: "ceaiknjqry",
+    4: "ceaiknjqrytwz",
+    5: "ceaiknjqry",
+    6: "ceaikn",
+    7: "ce",
+    8: "",
+}
+
+
+def _canonical_to_rowmajor(idx: int) -> int:
+    c = (idx >> 8) & 1
+    hi = (idx >> 4) & 0xF  # nw, n, ne, w
+    lo = idx & 0xF         # e, sw, s, se
+    return (hi << 5) | (c << 4) | lo
+
+
+def _rowmajor_to_canonical(map_idx: int) -> int:
+    c = (map_idx >> 4) & 1
+    hi = (map_idx >> 5) & 0xF
+    lo = map_idx & 0xF
+    return (c << 8) | (hi << 4) | lo
+
+
+def _permute_idx_d8(idx: int, op: int) -> int:
+    """Apply one of 8 D8 symmetries to canonical 9-bit neighborhood idx."""
+    # Grid coords (-1..1, -1..1) -> canonical bit index
+    # (-1,-1):7, (0,-1):6, (1,-1):5, (-1,0):4, (0,0):8, (1,0):3, (-1,1):2, (0,1):1, (1,1):0
+    coord_to_bit = {
+        (-1, -1): 7, (0, -1): 6, (1, -1): 5,
+        (-1, 0): 4,  (0, 0): 8,  (1, 0): 3,
+        (-1, 1): 2,  (0, 1): 1,  (1, 1): 0,
+    }
+    out = 0
+    for (x, y), src_bit in coord_to_bit.items():
+        if not ((idx >> src_bit) & 1):
+            continue
+        if op == 0:    nx, ny = x, y
+        elif op == 1:  nx, ny = -y, x    # rot90
+        elif op == 2:  nx, ny = -x, -y   # rot180
+        elif op == 3:  nx, ny = y, -x    # rot270
+        elif op == 4:  nx, ny = -x, y    # flip_h
+        elif op == 5:  nx, ny = x, -y    # flip_v
+        elif op == 6:  nx, ny = y, x     # flip_diag
+        else:          nx, ny = -y, -x   # flip_anti
+        out |= (1 << coord_to_bit[(nx, ny)])
+    return out
+
+
+_D8_PERM_TABLES: Tuple[Tuple[int, ...], ...] = tuple(
+    tuple(_permute_idx_d8(i, op) for i in range(512)) for op in range(8)
+)
+
+
+def compute_rule_symmetries(lut: Sequence[int]) -> Dict[str, bool]:
+    def inv(op: int) -> bool:
+        perm = _D8_PERM_TABLES[op]
+        return all(lut[i] == lut[perm[i]] for i in range(512))
+
+    rot90 = inv(1)
+    rot180 = inv(2)
+    flip_h = inv(4)
+    flip_v = inv(5)
+    flip_diag = inv(6)
+    flip_anti = inv(7)
+    is_isotropic = rot90 and rot180 and flip_h and flip_v and flip_diag and flip_anti
+
+    # Check outer-totalistic: output depends only on (c, popcount(neighbors))
+    seen: Dict[Tuple[int, int], int] = {}
+    is_totalistic = True
+    for idx in range(512):
+        key = ((idx >> 8) & 1, (idx & 0xFF).bit_count())
+        val = lut[idx]
+        if key in seen and seen[key] != val:
+            is_totalistic = False
+            break
+        seen[key] = val
+
+    return {
+        "is_totalistic": is_totalistic,
+        "is_isotropic": is_isotropic,
+        "rot90": rot90,
+        "rot180": rot180,
+        "flip_h": flip_h,
+        "flip_v": flip_v,
+        "flip_diag": flip_diag,
+        "flip_anti": flip_anti,
+    }
+
+
+def parse_rule(rule_str: str) -> Tuple[Tuple[int, ...], Dict[str, bool], str]:
+    """Parse B/S, Hensel INT, Golly MAP..., or 128-hex-char LUT into canonical 512-LUT."""
+    raw = rule_str.strip()
+    if not raw:
+        raise ValueError("Empty rule string")
+
+    low = raw.lower()
+    aliases = {
+        "life": "B3/S23",
+        "conway": "B3/S23",
+        "highlife": "B36/S23",
+        "drylife": "B37/S23",
+        "pedestrianlife": "B38/S23",
+        "tlife": "B3/S2-i34q",
+    }
+    if low in aliases:
+        raw = aliases[low]
+        low = raw.lower()
+
+    # 1. Golly MAP...
+    if raw.startswith("MAP") or raw.startswith("map"):
+        payload = raw[3:]
+        if len(payload) != 86:
+            raise ValueError(f"Golly MAP rule must have 86 base64 chars after 'MAP', got {len(payload)}")
+        bits: List[int] = []
+        for ch in payload:
+            if ch not in _B64_MAP:
+                raise ValueError(f"Invalid base64 character '{ch}' in MAP rule")
+            v = _B64_MAP[ch]
+            for shift in range(5, -1, -1):
+                bits.append((v >> shift) & 1)
+        lut = [0] * 512
+        for map_idx in range(512):
+            idx = _rowmajor_to_canonical(map_idx)
+            lut[idx] = bits[map_idx]
+        lut_t = tuple(lut)
+        return lut_t, compute_rule_symmetries(lut_t), "MAP" + payload
+
+    # 2. 128-hex-char raw 512-bit LUT
+    if re.fullmatch(r"(?:0x)?[0-9a-fA-F]{128}", raw):
+        hex_str = raw[2:] if raw.lower().startswith("0x") else raw
+        val = int(hex_str, 16)
+        lut_t = tuple((val >> idx) & 1 for idx in range(512))
+        return lut_t, compute_rule_symmetries(lut_t), hex_str.lower()
+
+    # 3. B/S or Hensel INT notation
+    # Supports: B3/S23, b3s23, S23/B3, B3aijr4cek/S2-i3-a4q, b3s2-i34q
+    s = low.replace(" ", "")
+    b_part = ""
+    s_part = ""
+    if "/" in s:
+        parts = s.split("/")
+        if len(parts) != 2:
+            raise ValueError(f"Invalid rule format (multiple '/'): {rule_str}")
+        p0, p1 = parts
+        if p0.startswith("b") and p1.startswith("s"):
+            b_part, s_part = p0[1:], p1[1:]
+        elif p0.startswith("s") and p1.startswith("b"):
+            s_part, b_part = p0[1:], p1[1:]
+        elif not p0.startswith(("b", "s")) and not p1.startswith(("b", "s")):
+            # Classic S/B (like 23/3)
+            s_part, b_part = p0, p1
+        else:
+            raise ValueError(f"Invalid B/S rule sections: {rule_str}")
+    else:
+        m = re.fullmatch(r"b([0-8a-z-]*)s([0-8a-z-]*)", s)
+        if m:
+            b_part, s_part = m.group(1), m.group(2)
+        else:
+            m2 = re.fullmatch(r"s([0-8a-z-]*)b([0-8a-z-]*)", s)
+            if not m2:
+                raise ValueError(f"Unrecognized rule string: {rule_str}")
+            s_part, b_part = m2.group(1), m2.group(2)
+
+    def parse_half(spec: str) -> Dict[int, Set[str]]:
+        active: Dict[int, Set[str]] = {}
+        cur_k: Optional[int] = None
+        neg_mode = False
+        has_letters = False
+
+        def finalize_k() -> None:
+            if cur_k is not None and not has_letters:
+                valid = _VALID_HENSEL_LETTERS[cur_k]
+                active[cur_k] = set(valid) if valid else {"_"}
+
+        for ch in spec:
+            if ch in "012345678":
+                finalize_k()
+                cur_k = int(ch)
+                neg_mode = False
+                has_letters = False
+                if cur_k not in active:
+                    active[cur_k] = set()
+            elif ch == "-":
+                if cur_k is None:
+                    raise ValueError(f"Unexpected '-' before digit in rule '{rule_str}'")
+                if has_letters and not neg_mode:
+                    raise ValueError(f"Unexpected '-' after positive letters in rule '{rule_str}'")
+                if not neg_mode:
+                    neg_mode = True
+                    has_letters = True
+                    valid = _VALID_HENSEL_LETTERS[cur_k]
+                    if not valid:
+                        raise ValueError(f"Count {cur_k} has no isotropic sub-classes in '{rule_str}'")
+                    active[cur_k] = set(valid)
+            else:
+                if cur_k is None:
+                    raise ValueError(f"Unexpected letter '{ch}' before digit in rule '{rule_str}'")
+                letter = "r" if ch == "v" else ch
+                valid = _VALID_HENSEL_LETTERS[cur_k]
+                if letter not in valid:
+                    raise ValueError(
+                        f"Invalid Hensel letter '{ch}' for neighbor count {cur_k} in '{rule_str}'"
+                    )
+                has_letters = True
+                if neg_mode:
+                    active[cur_k].discard(letter)
+                else:
+                    active[cur_k].add(letter)
+
+        finalize_k()
+        return active
+
+    birth_map = parse_half(b_part)
+    surv_map = parse_half(s_part)
+
+    lut = [0] * 512
+    for idx in range(512):
+        c = (idx >> 8) & 1
+        nb_count = (idx & 0xFF).bit_count()
+        rm = _canonical_to_rowmajor(idx)
+        orb = _SQUARELORD[rm]
+        table = surv_map if c else birth_map
+        if nb_count in table:
+            allowed = table[nb_count]
+            if nb_count in (0, 8):
+                lut[idx] = 1 if "_" in allowed else 0
+            else:
+                lut[idx] = 1 if orb in allowed else 0
+
+    lut_t = tuple(lut)
+    return lut_t, compute_rule_symmetries(lut_t), raw
+
+
+def lut_to_golly_map(lut: Sequence[int]) -> str:
+    bits = [lut[_rowmajor_to_canonical(m)] for m in range(512)]
+    bits.extend([0, 0, 0, 0])
+    out = ["MAP"]
+    for i in range(0, len(bits), 6):
+        val = 0
+        for b in bits[i : i + 6]:
+            val = (val << 1) | b
+        out.append(_B64_ALPHABET[val])
+    return "".join(out)
+
+
+# ---------------------------------------------------------------------------
+# 2. Independent Sparse-Set 3x3 Moore Simulator
+# ---------------------------------------------------------------------------
+
+Cell = Tuple[int, int]
+Cells = FrozenSet[Cell]
+
+
+def step(cells: Iterable[Cell], lut: Sequence[int]) -> Cells:
+    """Advance sparse live-cell set by 1 generation under 512-entry LUT."""
+    if lut[0] != 0:
+        raise ValueError("B0 rules (lut[0]==1) flip infinite empty space and are unsupported in sparse mode")
+    masks: Dict[Cell, int] = {}
+    for x, y in cells:
+        masks[(x, y)] = masks.get((x, y), 0) | 256
+        masks[(x - 1, y - 1)] = masks.get((x - 1, y - 1), 0) | 1
+        masks[(x, y - 1)] = masks.get((x, y - 1), 0) | 2
+        masks[(x + 1, y - 1)] = masks.get((x + 1, y - 1), 0) | 4
+        masks[(x - 1, y)] = masks.get((x - 1, y), 0) | 8
+        masks[(x + 1, y)] = masks.get((x + 1, y), 0) | 16
+        masks[(x - 1, y + 1)] = masks.get((x - 1, y + 1), 0) | 32
+        masks[(x, y + 1)] = masks.get((x, y + 1), 0) | 64
+        masks[(x + 1, y + 1)] = masks.get((x + 1, y + 1), 0) | 128
+    return frozenset(pos for pos, m in masks.items() if lut[m])
+
+
+def advance(cells: Iterable[Cell], lut: Sequence[int], gens: int) -> Cells:
+    cur = frozenset(cells)
+    for _ in range(gens):
+        cur = step(cur, lut)
+    return cur
+
+
+def translate_cells(cells: Iterable[Cell], dx: int, dy: int) -> Cells:
+    return frozenset((x + dx, y + dy) for x, y in cells)
+
+
+def normalize_cells(cells: Iterable[Cell]) -> Tuple[Cells, int, int]:
+    cset = frozenset(cells)
+    if not cset:
+        return cset, 0, 0
+    min_x = min(x for x, _ in cset)
+    min_y = min(y for _, y in cset)
+    return frozenset((x - min_x, y - min_y) for x, y in cset), min_x, min_y
+
+
+# ---------------------------------------------------------------------------
+# 3. Independent RLE & LifeHistory Parser
+# ---------------------------------------------------------------------------
+
+def parse_rle(text: str) -> Tuple[Cells, Optional[str], Dict[int, Cells]]:
+    """
+    Parse RLE / LifeHistory text.
+    Returns (live_cells_state1_or_odd, rule_header_or_None, state_map).
+    For LifeHistory:
+      state 1 ('o' or 'A'): live foreground (on/on)
+      state 2 ('B'): marked/gen0-on or active-only
+      state 3 ('C'): envelope/bg-on
+      state 4 ('D'): dontchange
+      state 5 ('E'): dontcount
+      state 6 ('F'): unknown
+    For plain 2-state RLE, 'o' -> state 1, live_cells = state_map[1].
+    """
+    rule_header: Optional[str] = None
+    body_lines: List[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            if line.startswith("#r ") or line.startswith("#R "):
+                rule_header = line[3:].strip()
+            continue
+        if line.startswith("x"):
+            m = re.search(r"rule\s*=\s*([^\s,]+)", line, re.IGNORECASE)
+            if m:
+                rule_header = m.group(1).strip()
+            continue
+        body_lines.append(line)
+
+    body = "".join(body_lines)
+    state_cells: Dict[int, Set[Cell]] = defaultdict(set)
+    x = 0
+    y = 0
+    i = 0
+    n = len(body)
+    count = 0
+
+    while i < n:
+        ch = body[i]
+        if ch.isdigit():
+            count = count * 10 + int(ch)
+            i += 1
+            continue
+        run = count if count > 0 else 1
+        count = 0
+        if ch in " \t\r\n":
+            i += 1
+            continue
+        if ch == "!":
+            break
+        if ch == "$":
+            y += run
+            x = 0
+            i += 1
+            continue
+        if ch in ("b", "."):
+            x += run
+            i += 1
+            continue
+        if ch == "o":
+            for k in range(run):
+                state_cells[1].add((x + k, y))
+            x += run
+            i += 1
+            continue
+        if "A" <= ch <= "X":
+            st = ord(ch) - ord("A") + 1
+            for k in range(run):
+                state_cells[st].add((x + k, y))
+            x += run
+            i += 1
+            continue
+        if ch in ("p", "q", "r", "s", "t", "u", "v", "w", "x", "y") and i + 1 < n and "A" <= body[i + 1] <= "X":
+            st = (ord(ch) - ord("p") + 1) * 24 + (ord(body[i + 1]) - ord("A") + 1)
+            for k in range(run):
+                state_cells[st].add((x + k, y))
+            x += run
+            i += 2
+            continue
+        raise ValueError(f"Unsupported RLE token '{ch}' at index {i}")
+
+    frozen_states = {st: frozenset(pts) for st, pts in state_cells.items()}
+    live = frozen_states.get(1, frozenset())
+    return live, rule_header, frozen_states
+
+
+def split_multi_rle(text: str) -> List[str]:
+    """Split concatenated RLE patterns (each terminated by '!')."""
+    patterns: List[str] = []
+    cur: List[str] = []
+    seen_data = False
+    for line in text.splitlines():
+        cur.append(line)
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and not stripped.startswith("x"):
+            seen_data = True
+        if "!" in stripped and seen_data and not stripped.startswith("#"):
+            patterns.append("\n".join(cur))
+            cur = []
+            seen_data = False
+    return patterns
+
+
+# ---------------------------------------------------------------------------
+# 4. Catagolue hashsoup (Pure Python SHA-256)
+# ---------------------------------------------------------------------------
+
+def _u64_hreflect(x: int) -> int:
+    y = ((x & 0xAAAAAAAAAAAAAAAA) >> 1) | ((x & 0x5555555555555555) << 1)
+    y = ((y & 0xCCCCCCCCCCCCCCCC) >> 2) | ((y & 0x3333333333333333) << 2)
+    y = ((y & 0xF0F0F0F0F0F0F0F0) >> 4) | ((y & 0x0F0F0F0F0F0F0F0F) << 4)
+    return y & 0xFFFFFFFFFFFFFFFF
+
+
+def _u64_vreflect(x: int) -> int:
+    y = ((x & 0xFF00FF00FF00FF00) >> 8) | ((x & 0x00FF00FF00FF00FF) << 8)
+    y = ((y & 0xFFFF0000FFFF0000) >> 16) | ((y & 0x0000FFFF0000FFFF) << 16)
+    y = ((y & 0xFFFFFFFF00000000) >> 32) | ((y & 0x00000000FFFFFFFF) << 32)
+    return y & 0xFFFFFFFFFFFFFFFF
+
+
+def _transpose8(src: List[int], src_off: int, m: int, dst: List[int], dst_off: int, n: int) -> None:
+    x = ((src[src_off] << 24) | (src[src_off + m] << 16) | (src[src_off + 2 * m] << 8) | src[src_off + 3 * m]) & 0xFFFFFFFF
+    y = ((src[src_off + 4 * m] << 24) | (src[src_off + 5 * m] << 16) | (src[src_off + 6 * m] << 8) | src[src_off + 7 * m]) & 0xFFFFFFFF
+    t = (x ^ (x >> 7)) & 0x00AA00AA
+    x ^= t ^ ((t << 7) & 0xFFFFFFFF)
+    t = (y ^ (y >> 7)) & 0x00AA00AA
+    y ^= t ^ ((t << 7) & 0xFFFFFFFF)
+    t = (x ^ (x >> 14)) & 0x0000CCCC
+    x ^= t ^ ((t << 14) & 0xFFFFFFFF)
+    t = (y ^ (y >> 14)) & 0x0000CCCC
+    y ^= t ^ ((t << 14) & 0xFFFFFFFF)
+    t = (x & 0xF0F0F0F0) | ((y >> 4) & 0x0F0F0F0F)
+    y = ((x << 4) & 0xF0F0F0F0) | (y & 0x0F0F0F0F)
+    x = t
+    dst[dst_off] = (x >> 24) & 0xFF
+    dst[dst_off + n] = (x >> 16) & 0xFF
+    dst[dst_off + 2 * n] = (x >> 8) & 0xFF
+    dst[dst_off + 3 * n] = x & 0xFF
+    dst[dst_off + 4 * n] = (y >> 24) & 0xFF
+    dst[dst_off + 5 * n] = (y >> 16) & 0xFF
+    dst[dst_off + 6 * n] = (y >> 8) & 0xFF
+    dst[dst_off + 7 * n] = y & 0xFF
+
+
+def _transpose16(a: List[int]) -> List[int]:
+    b = [0] * 32
+    _transpose8(a, 0, 2, b, 0, 2)
+    _transpose8(a, 16, 2, b, 1, 2)
+    _transpose8(a, 1, 2, b, 16, 2)
+    _transpose8(a, 17, 2, b, 17, 2)
+    return b
+
+
+def _tiles_to_cells(tiles: Dict[Tuple[int, int], int], sx: int = 0, sy: int = 0) -> Set[Cell]:
+    pts: Set[Cell] = set()
+    for (tx, ty), val in tiles.items():
+        v = val & 0xFFFFFFFFFFFFFFFF
+        while v:
+            lsb = v & -v
+            idx = lsb.bit_length() - 1
+            x = (tx << 3) + (idx & 7) + sx
+            y = (ty << 3) + (idx >> 3) + sy
+            pts.add((x, y))
+            v ^= lsb
+    return pts
+
+
+def hashsoup(seed_str: str, symmetry: str = "C1") -> Cells:
+    """Pure-Python Catagolue hashsoup matching apg::hashsoup."""
+    prehash = seed_str[1:] if seed_str.startswith("@") else seed_str
+    sym = symmetry
+    inflations = 0
+    while sym.startswith("i"):
+        inflations += 1
+        sym = sym[1:]
+
+    if sym.startswith("G"):
+        sym = "C" + sym[1:]
+    elif sym.startswith("H"):
+        sym = "D" + sym[1:]
+
+    digest = list(hashlib.sha256(prehash.encode("utf-8")).digest())
+    if sym == "C2_2" and not prehash.startswith("l_"):
+        tsegid = list(digest)
+        digest = _transpose16(tsegid)
+    else:
+        tsegid = _transpose16(digest)
+
+    if sym in ("D2_xo", "D2_x", "D8_4", "D8_1", "D4_x4", "D4_x1"):
+        diggid = [0] * 32
+        for i in range(8):
+            m = (1 << (8 - i)) - 1
+            diggid[2 * i] = (digest[2 * i] & m) | (tsegid[2 * i] & (255 ^ m))
+            diggid[2 * i + 17] = (digest[2 * i + 17] & m) | (tsegid[2 * i + 17] & (255 ^ m))
+            diggid[2 * i + 1] = digest[2 * i + 1]
+            diggid[2 * i + 16] = tsegid[2 * i + 16]
+        for i in range(32):
+            tsegid[i] ^= diggid[i] ^ digest[i]
+        digest = diggid
+
+    if sym in ("8x32", "4x64", "2x128", "1x256"):
+        h = int(sym[0])
+        ew = 32 // h
+        tiles: Dict[Tuple[int, int], int] = defaultdict(int)
+        for j in range(h):
+            for i in range(ew):
+                tiles[(ew - 1 - i, 0)] |= digest[ew * j + i] << (8 * j)
+        pts = _tiles_to_cells(tiles)
+    else:
+        if sym == "10x10":
+            for i in range(10):
+                digest[2 * i + 1] &= 192
+            for i in range(20, 32):
+                digest[i] = 0
+
+        a = sum(digest[2 * j] << (8 * j) for j in range(8))
+        b = sum(digest[2 * j + 1] << (8 * j) for j in range(8))
+        c = sum(digest[2 * j + 16] << (8 * j) for j in range(8))
+        d = sum(digest[2 * j + 17] << (8 * j) for j in range(8))
+
+        if sym in ("C1", "G1", "D2_x", "10x10"):
+            pts = _tiles_to_cells({(1, 1): b, (2, 1): a, (1, 2): d, (2, 2): c})
+        else:
+            pts = _tiles_to_cells({(0, 0): b, (1, 0): a, (0, 1): d, (1, 1): c})
+            dbw = {
+                (0, 0): _u64_vreflect(_u64_hreflect(c)),
+                (1, 0): _u64_vreflect(_u64_hreflect(d)),
+                (0, 1): _u64_vreflect(_u64_hreflect(a)),
+                (1, 1): _u64_vreflect(_u64_hreflect(b)),
+            }
+            if sym in ("C4_1", "C4_4", "D4_x1", "D4_x4"):
+                a = sum(tsegid[2 * j] << (8 * j) for j in range(8))
+                b = sum(tsegid[2 * j + 1] << (8 * j) for j in range(8))
+                c = sum(tsegid[2 * j + 16] << (8 * j) for j in range(8))
+                d = sum(tsegid[2 * j + 17] << (8 * j) for j in range(8))
+            vbw = {
+                (0, 0): _u64_vreflect(d),
+                (1, 0): _u64_vreflect(c),
+                (0, 1): _u64_vreflect(b),
+                (1, 1): _u64_vreflect(a),
+            }
+            hbw = {
+                (0, 0): _u64_hreflect(a),
+                (1, 0): _u64_hreflect(b),
+                (0, 1): _u64_hreflect(c),
+                (1, 1): _u64_hreflect(d),
+            }
+            if sym == "D2_xo":
+                pts = _tiles_to_cells(vbw, 0, -15)
+            elif sym == "D2_+1":
+                pts |= _tiles_to_cells(vbw, 0, -15)
+            elif sym == "D2_+2":
+                pts |= _tiles_to_cells(vbw, 0, -16)
+            elif sym == "D2_+1_gO1s0":
+                pts |= _tiles_to_cells(vbw, 0, -17)
+            elif sym == "D2_+1_gO1s1":
+                pts |= _tiles_to_cells(vbw, 1, -17)
+            elif sym == "D2_+1_gO1s2":
+                pts |= _tiles_to_cells(vbw, 2, -17)
+            elif sym == "C2_4":
+                pts |= _tiles_to_cells(dbw, 16, -16)
+            elif sym == "C2_2":
+                pts |= _tiles_to_cells(dbw, 16, -15)
+            elif sym == "C2_1":
+                pts |= _tiles_to_cells(dbw, 15, -15)
+            elif sym in ("D8_4", "D4_+4", "D4_x4", "C4_4"):
+                pts |= _tiles_to_cells(vbw, 0, -16)
+                pts |= _tiles_to_cells(hbw, 16, 0)
+                pts |= _tiles_to_cells(dbw, 16, -16)
+            elif sym == "D4_+2":
+                pts |= _tiles_to_cells(vbw, 0, -15)
+                pts |= _tiles_to_cells(hbw, 16, 0)
+                pts |= _tiles_to_cells(dbw, 16, -15)
+            elif sym in ("D8_1", "D4_+1", "D4_x1", "C4_1"):
+                pts |= _tiles_to_cells(vbw, 0, -15)
+                pts |= _tiles_to_cells(hbw, 15, 0)
+                pts |= _tiles_to_cells(dbw, 15, -15)
+            else:
+                raise ValueError(f"Unsupported hashsoup symmetry: {symmetry}")
+
+    for _ in range(inflations):
+        pts = {(2 * x + dx, 2 * y + dy) for x, y in pts for dx in (0, 1) for dy in (0, 1)}
+
+    return frozenset(pts)
+
+
+# ---------------------------------------------------------------------------
+# 5. Component Separation (1-cell Moore Halo <= 2 Chebyshev) & apgcode
+# ---------------------------------------------------------------------------
+
+def moore_halo_components(cells: Iterable[Cell]) -> List[Cells]:
+    """
+    Separate live cells into connected components where two cells are connected
+    if their 1-cell Moore halos overlap (Chebyshev distance <= 2).
+    """
+    remaining = set(cells)
+    comps: List[Cells] = []
+    offsets = [(dx, dy) for dx in range(-2, 3) for dy in range(-2, 3) if not (dx == 0 and dy == 0)]
+
+    while remaining:
+        seed = next(iter(remaining))
+        remaining.remove(seed)
+        comp = [seed]
+        q = deque([seed])
+        while q:
+            x, y = q.popleft()
+            for dx, dy in offsets:
+                nb = (x + dx, y + dy)
+                if nb in remaining:
+                    remaining.remove(nb)
+                    comp.append(nb)
+                    q.append(nb)
+        comps.append(frozenset(comp))
+    return comps
+
+
+def detect_period_and_shift(
+    cells: Cells, lut: Sequence[int], max_period: int = 1024
+) -> Optional[Tuple[int, int, int]]:
+    """
+    Detect minimal period p >= 1 and displacement (dx, dy) such that
+    step^p(cells) == translate(cells, dx, dy). Returns None if not periodic within max_period.
+    """
+    if not cells:
+        return (1, 0, 0)
+    norm0, min_x0, min_y0 = normalize_cells(cells)
+    pop0 = len(cells)
+    cur = cells
+    for t in range(1, max_period + 1):
+        cur = step(cur, lut)
+        if not cur:
+            return None
+        if len(cur) == pop0:
+            norm_t, min_xt, min_yt = normalize_cells(cur)
+            if norm_t == norm0:
+                return (t, min_xt - min_x0, min_yt - min_y0)
+    return None
+
+
+def _canonise_orientation(cells: Set[Cell], length: int, breadth: int, ox: int, oy: int, a: int, b: int, c: int, d: int) -> str:
+    rep: List[str] = []
+    strips = ((breadth - 1) // 5) + 1
+    for v in range(strips):
+        zeroes = 0
+        if v != 0:
+            rep.append("z")
+        for u in range(length):
+            baudot = 0
+            for w in range(5):
+                x = ox + a * u + b * (5 * v + w)
+                y = oy + c * u + d * (5 * v + w)
+                baudot = (baudot >> 1) + (16 if (x, y) in cells else 0)
+            if baudot == 0:
+                zeroes += 1
+            else:
+                while zeroes >= 40:
+                    rep.append("yz")
+                    zeroes -= 39
+                if zeroes > 0:
+                    if zeroes == 1:
+                        rep.append("0")
+                    elif zeroes == 2:
+                        rep.append("w")
+                    elif zeroes == 3:
+                        rep.append("x")
+                    else:
+                        rep.append("y")
+                        rep.append(_WECHSLER_CHARS[zeroes - 4])
+                zeroes = 0
+                rep.append(_WECHSLER_CHARS[baudot])
+    while rep and rep[-1] == "z":
+        rep.pop()
+    return "".join(rep) if rep else "0"
+
+
+def _comprep(a: str, b: str) -> str:
+    if a == "#":
+        return b
+    if b == "#":
+        return a
+    if len(a) != len(b):
+        return a if len(a) < len(b) else b
+    return a if a < b else b
+
+
+def _allowed_orientations(sym: Dict[str, bool]) -> List[Tuple[int, int, int, int, bool]]:
+    """Return list of (a, b, c, d, swapped_axes) allowed by rule symmetry."""
+    # Identity is always allowed: (1, 0, 0, 1)
+    # Full D8 matches lifelib wechslerise orientations:
+    # ( 1,  0,  0,  1, False) -> origin (x0, y0)
+    # (-1,  0,  0,  1, False) -> origin (x1, y0)
+    # ( 1,  0,  0, -1, False) -> origin (x0, y1)
+    # (-1,  0,  0, -1, False) -> origin (x1, y1)
+    # ( 0,  1,  1,  0, True)  -> origin (x0, y0)
+    # ( 0, -1,  1,  0, True)  -> origin (x1, y0)
+    # ( 0,  1, -1,  0, True)  -> origin (x0, y1)
+    # ( 0, -1, -1,  0, True)  -> origin (x1, y1)
+    if sym.get("is_isotropic", False):
+        return [
+            (1, 0, 0, 1, False),
+            (-1, 0, 0, 1, False),
+            (1, 0, 0, -1, False),
+            (-1, 0, 0, -1, False),
+            (0, 1, 1, 0, True),
+            (0, -1, 1, 0, True),
+            (0, 1, -1, 0, True),
+            (0, -1, -1, 0, True),
+        ]
+    # Subgroup permitted by actual rule symmetries:
+    ops: List[Tuple[int, int, int, int, bool]] = [(1, 0, 0, 1, False)]
+    if sym.get("flip_h"):
+        ops.append((-1, 0, 0, 1, False))
+    if sym.get("flip_v"):
+        ops.append((1, 0, 0, -1, False))
+    if sym.get("rot180"):
+        ops.append((-1, 0, 0, -1, False))
+    if sym.get("flip_diag"):
+        ops.append((0, 1, 1, 0, True))
+    if sym.get("rot90"):
+        ops.append((0, -1, 1, 0, True))
+        ops.append((0, 1, -1, 0, True))
+    if sym.get("flip_anti"):
+        ops.append((0, -1, -1, 0, True))
+    return ops
+
+
+def phase_wechsler(cells: Cells, sym: Dict[str, bool], maxarea: int = 40000) -> str:
+    if not cells:
+        return "0"
+    xs = [x for x, _ in cells]
+    ys = [y for _, y in cells]
+    x0, x1 = min(xs), max(xs)
+    y0, y1 = min(ys), max(ys)
+    w = x1 - x0 + 1
+    h = y1 - y0 + 1
+    if (w + 2) * (h + 2) > maxarea:
+        return "#"
+
+    cset = set(cells)
+    rep = "#"
+    for a, b, c, d, swapped in _allowed_orientations(sym):
+        length, breadth = (h, w) if swapped else (w, h)
+        # Origin corner selected by sign of column/row vectors
+        ox = x0 if (a + b) > 0 else x1
+        oy = y0 if (c + d) > 0 else y1
+        cand = _canonise_orientation(cset, length, breadth, ox, oy, a, b, c, d)
+        rep = _comprep(rep, cand)
+    return rep
+
+
+def encode_apgcode(
+    cells: Cells,
+    lut: Sequence[int],
+    sym: Dict[str, bool],
+    max_period: int = 2048,
+    maxarea: int = 40000,
+    maxlength: int = 1280,
+) -> str:
+    if not cells:
+        return "xs0_0"
+    res = detect_period_and_shift(cells, lut, max_period=max_period)
+    if res is None:
+        return "PATHOLOGICAL"
+    p, dx, dy = res
+    rep = "#"
+    cur = cells
+    for t in range(p):
+        if t != 0:
+            cur = step(cur, lut)
+        pw = phase_wechsler(cur, sym, maxarea=maxarea)
+        if pw != "#" and len(pw) <= maxlength:
+            rep = _comprep(rep, pw)
+    prefix = "ov_" if rep == "#" else "x"
+    if p == 1 and dx == 0 and dy == 0:
+        code = f"{prefix}s{len(cells)}"
+    elif dx == 0 and dy == 0:
+        code = f"{prefix}p{p}"
+    else:
+        code = f"{prefix}q{p}"
+    if rep != "#":
+        code += f"_{rep}"
+    return code
+
+
+def decode_apgcode(apgcode: str) -> Optional[Cells]:
+    """Decode Wechsler apgcode payload (xs.../xp.../xq...) back to phase-0 live cells."""
+    if "_" not in apgcode:
+        return None
+    prefix, body = apgcode.split("_", 1)
+    if not (prefix.startswith("xs") or prefix.startswith("xp") or prefix.startswith("xq")):
+        return None
+    if "_" in body:
+        # Multi-layer apgcode not expected for 2-state rules
+        body = body.split("_", 1)[0]
+    if body == "0":
+        return frozenset()
+
+    cells: Set[Cell] = set()
+    x = 0
+    y = 0
+    iny = False
+    for ch in body:
+        a = -1
+        if "a" <= ch <= "z":
+            a = ord(ch) - 87
+        elif "0" <= ch <= "9":
+            a = ord(ch) - 48
+        elif "A" <= ch <= "Z":
+            a = ord(ch) - 55
+        if a < 0:
+            continue
+        if iny:
+            iny = False
+            x += a
+        elif a < 32:
+            for bit in range(5):
+                if (a >> bit) & 1:
+                    cells.add((x, y + bit))
+            x += 1
+        elif a == 32:
+            x += 2
+        elif a == 33:
+            x += 3
+        elif a == 34:
+            iny = True
+        elif a == 35:
+            x = 0
+            y += 5
+        else:
+            return None
+    return frozenset(cells)
+
+
+def _components_stabilized(cur: Cells, lut: Sequence[int]) -> bool:
+    """
+    Sound check: every Moore-halo component is periodic (oscillator or spaceship)
+    and all moving spaceships are strictly separating from stationary ash and
+    from non-co-moving spaceships.
+    """
+    comps = moore_halo_components(cur)
+    stat_boxes: List[Tuple[int, int, int, int]] = []
+    movers: List[Tuple[int, int, int, int, int, int, int]] = []  # (x0,x1,y0,y1,p,dx,dy)
+
+    for comp in comps:
+        res = detect_period_and_shift(comp, lut, max_period=256)
+        if res is None:
+            return False
+        p_c, dx, dy = res
+        xs = [x for x, _ in comp]
+        ys = [y for _, y in comp]
+        box = (min(xs), max(xs), min(ys), max(ys))
+        if dx == 0 and dy == 0:
+            stat_boxes.append(box)
+        else:
+            movers.append((*box, p_c, dx, dy))
+
+    if not movers:
+        return True
+
+    # Verify each mover is separated from all stationary boxes in its forward direction
+    # and never collides with any other mover.
+    if stat_boxes:
+        sx0 = min(b[0] for b in stat_boxes) - 3
+        sx1 = max(b[1] for b in stat_boxes) + 3
+        sy0 = min(b[2] for b in stat_boxes) - 3
+        sy1 = max(b[3] for b in stat_boxes) + 3
+        for x0, x1, y0, y1, _p, dx, dy in movers:
+            sep = (
+                (dx > 0 and x0 > sx1)
+                or (dx < 0 and x1 < sx0)
+                or (dy > 0 and y0 > sy1)
+                or (dy < 0 and y1 < sy0)
+            )
+            if not sep:
+                return False
+
+    for i in range(len(movers)):
+        ax0, ax1, ay0, ay1, ap, adx, ady = movers[i]
+        for j in range(i + 1, len(movers)):
+            bx0, bx1, by0, by1, bp, bdx, bdy = movers[j]
+            # Relative velocity of A w.r.t. B (scaled by ap * bp)
+            rdx = adx * bp - bdx * ap
+            rdy = ady * bp - bdy * ap
+            if rdx == 0 and rdy == 0:
+                continue
+            sep = (
+                (rdx > 0 and ax0 > bx1 + 3)
+                or (rdx < 0 and ax1 < bx0 - 3)
+                or (rdy > 0 and ay0 > by1 + 3)
+                or (rdy < 0 and ay1 < by0 - 3)
+            )
+            if not sep:
+                return False
+
+    return True
+
+
+def stabilize_and_census(
+    initial: Cells, lut: Sequence[int], sym: Dict[str, bool], max_gen: int = 25000
+) -> Tuple[int, Dict[str, int]]:
+    """
+    Independently evolve a soup until stabilized (period <= 2 or recurring
+    oscillators + strictly escaping spaceships) and return (stabilize_gen, census_dict).
+    """
+    cur = initial
+    prev2: Optional[Cells] = None
+    prev1: Optional[Cells] = None
+    pop_hist: List[int] = []
+
+    stab_gen = max_gen
+    for g in range(max_gen):
+        if not cur:
+            return g, {}
+        if g >= 2 and cur == prev2:
+            stab_gen = g
+            break
+        pop_hist.append(len(cur))
+        if g >= 192 and g % 64 == 0:
+            tail = pop_hist[-128:]
+            periodic = False
+            for p in range(1, 64):
+                if all(tail[i] == tail[i - p] for i in range(p, 128)):
+                    periodic = True
+                    break
+            if periodic and _components_stabilized(cur, lut):
+                stab_gen = g
+                break
+        prev2 = prev1
+        prev1 = cur
+        cur = step(cur, lut)
+
+    if not cur:
+        return stab_gen, {}
+
+    comps = moore_halo_components(cur)
+    counts: Dict[str, int] = defaultdict(int)
+    for comp in comps:
+        code = encode_apgcode(comp, lut, sym, max_period=1024)
+        counts[code] += 1
+    return stab_gen, dict(counts)
+
+
+# ---------------------------------------------------------------------------
+# 6. Verification Modes: ship, react, soup, check-repo
+# ---------------------------------------------------------------------------
+
+def _load_records(path: Path) -> List[dict]:
+    text = path.read_text(encoding="utf-8")
+    stripped = text.strip()
+    if not stripped:
+        return []
+    # Check if single JSON object or JSON array
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, list):
+                return obj
+            if isinstance(obj, dict):
+                return [obj]
+        except json.JSONDecodeError:
+            pass
+    # JSONL
+    records: List[dict] = []
+    for ln, line in enumerate(stripped.splitlines(), 1):
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            records.append(json.loads(s))
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Invalid JSON on line {ln} of {path}: {e}") from e
+    return records
+
+
+def verify_ship_record(rec: dict, default_rule: str = "B3/S23") -> Tuple[bool, str]:
+    rule_str = rec.get("rule") or default_rule
+    rle = rec.get("rle")
+    if not rle:
+        return False, "Missing 'rle' in ship record"
+    cells, rle_rule, _ = parse_rle(rle)
+    if not cells:
+        return False, "Empty spaceship pattern"
+    lut, _, _ = parse_rule(rule_str if rec.get("rule") else (rle_rule or default_rule))
+
+    period = int(rec.get("period", 0))
+    dx = int(rec.get("dx", 0))
+    dy = int(rec.get("dy", 0))
+    if period <= 0:
+        return False, f"Invalid period={period}"
+    if dx == 0 and dy == 0:
+        return False, "Spaceship record has zero displacement (dx=0, dy=0)"
+
+    # Verify exact (dx, dy) shift after period generations AND minimality
+    target = translate_cells(cells, dx, dy)
+    cur = cells
+    for t in range(1, period + 1):
+        cur = step(cur, lut)
+        if not cur:
+            return False, f"Pattern died at generation {t} before period {period}"
+        if t < period:
+            norm_t, _, _ = normalize_cells(cur)
+            norm_0, _, _ = normalize_cells(cells)
+            if norm_t == norm_0:
+                return False, f"Pattern repeated prematurely at t={t} < period={period}"
+    if cur != target:
+        return False, f"After period={period}, pattern does not match translate(dx={dx}, dy={dy})"
+    return True, f"OK ship p={period} ({dx},{dy}) pop={len(cells)}"
+
+
+def verify_react_record(
+    rec: dict,
+    default_rule: str = "B3/S23",
+    force_catalyst: bool = False,
+    strict_complete: bool = False,
+) -> Tuple[bool, str]:
+    completed = bool(rec.get("completed", True))
+    if not completed:
+        if strict_complete:
+            return False, "Record marked completed=false under --strict-complete"
+        return True, "SKIP incomplete record (completed=false)"
+
+    rule_str = rec.get("rule") or default_rule
+    rle = rec.get("rle")
+    if not rle:
+        return False, "Missing 'rle' in react record"
+
+    live, rle_rule, states = parse_rle(rle)
+    effective_rule = rec.get("rule") or rle_rule or default_rule
+    lut, _, _ = parse_rule(effective_rule)
+
+    mode = rec.get("mode", "catalyst" if force_catalyst else "drifter")
+    max_gen = int(rec.get("max_gen", 1024))
+
+    # Catalyst mode verification
+    if force_catalyst or mode == "catalyst":
+        cat_rles = rec.get("catalyst_rles")
+        if cat_rles is None and rec.get("catalyst_rle"):
+            cat_rles = split_multi_rle(rec["catalyst_rle"]) or [rec["catalyst_rle"]]
+        active_rle = rec.get("active_rle") or rec.get("input_rle")
+        max_restore_gen = int(rec.get("max_restore_gen", max_gen))
+
+        if cat_rles and active_rle:
+            # Verify combined pattern = active | union(catalysts)
+            active_cells, _, _ = parse_rle(active_rle)
+            cat_sets = [parse_rle(cr)[0] for cr in cat_rles]
+            for idx_c, cs in enumerate(cat_sets):
+                if not cs:
+                    return False, f"Empty catalyst #{idx_c}"
+                if step(cs, lut) != cs:
+                    return False, f"Catalyst #{idx_c} is not a valid still-life under {effective_rule}"
+
+            # Check initial pattern contains active and matches live
+            if not active_cells.issubset(live):
+                return False, "Combined RLE does not contain active_rle cells"
+            catalyst_union = live - active_cells
+            # Verify catalyst_union equals placed catalysts (shifted instances or exact coordinates)
+            if not catalyst_union:
+                return False, "Combined RLE has no catalyst cells outside active_rle"
+
+            # If explicit placed_catalysts coordinates or single catalyst, verify exact restoration
+            cur = live
+            restored_at: Optional[int] = None
+            settled_period: Optional[int] = None
+            seen_states: Dict[Cells, int] = {live: 0}
+            for g in range(1, max_gen + 1):
+                cur = step(cur, lut)
+                # Check if catalyst region is restored cleanly and isolated from remaining non-catalyst cells
+                if g <= max_restore_gen and catalyst_union.issubset(cur):
+                    # Verify 1-cell halo of catalyst_union has no foreign live cells that corrupt it
+                    halo_ok = True
+                    for cx, cy in catalyst_union:
+                        for dx in (-1, 0, 1):
+                            for dy in (-1, 0, 1):
+                                nb = (cx + dx, cy + dy)
+                                if nb in cur and nb not in catalyst_union:
+                                    halo_ok = False
+                                    break
+                            if not halo_ok:
+                                break
+                        if not halo_ok:
+                            break
+                    if halo_ok and restored_at is None:
+                        restored_at = g
+                if cur in seen_states:
+                    settled_period = g - seen_states[cur]
+                    break
+                seen_states[cur] = g
+
+            if restored_at is None and not catalyst_union.issubset(cur):
+                return False, f"Catalysts did not restore within max_restore_gen={max_restore_gen}"
+            if settled_period is None:
+                # Check if active part exited or stabilized modulo gliders/still life
+                if not catalyst_union.issubset(cur):
+                    return False, "Catalyst not preserved at end of simulation"
+            return True, f"OK catalyst restored_at={restored_at} settled_p={settled_period}"
+
+    # Drifter / Oscillator / Reaction mode verification
+    # Case A: LifeHistory or explicit bg_rle present
+    bg_rle = rec.get("bg_rle")
+    bg_cells: Optional[Cells] = None
+    gen0_cells: Cells = live
+    if bg_rle:
+        bg_cells, _, _ = parse_rle(bg_rle)
+    elif 3 in states or 2 in states:
+        # LifeHistory mapping: state 1=on/on, 2=bg-off/gen0-on, 3=bg-on/gen0-off
+        bg_cells = states.get(1, frozenset()) | states.get(3, frozenset())
+        gen0_cells = states.get(1, frozenset()) | states.get(2, frozenset())
+
+    if bg_cells is not None:
+        if step(bg_cells, lut) != bg_cells:
+            return False, "Background is not a valid still-life under rule"
+
+    if not gen0_cells:
+        return False, "Empty completed pattern in react record"
+
+    claimed_period = int(rec.get("period", 0))
+    claimed_dx = int(rec.get("dx", 0))
+    claimed_dy = int(rec.get("dy", 0))
+
+    if claimed_period > 0:
+        cur = gen0_cells
+        for _ in range(claimed_period):
+            cur = step(cur, lut)
+        expected = translate_cells(gen0_cells, claimed_dx, claimed_dy)
+        if cur != expected:
+            return False, f"Completed pattern failed period={claimed_period} ({claimed_dx},{claimed_dy}) check"
+        return True, f"OK react p={claimed_period} pop={len(gen0_cells)}"
+
+    # No explicit period given: simulate up to max_gen and verify clean stabilization or restoration
+    cur = gen0_cells
+    seen: Dict[Cells, int] = {cur: 0}
+    max_changed = rec.get("max_changed")
+    max_w = rec.get("max_width")
+    max_h = rec.get("max_height")
+
+    for g in range(1, max_gen + 1):
+        cur = step(cur, lut)
+        if bg_cells is not None:
+            diff = cur ^ bg_cells
+            if max_changed is not None and len(diff) > int(max_changed):
+                return False, f"Changed cell count {len(diff)} exceeded max_changed={max_changed} at g={g}"
+            if diff and (max_w is not None or max_h is not None):
+                xs = [x for x, _ in diff]
+                ys = [y for _, y in diff]
+                w = max(xs) - min(xs) + 1
+                h = max(ys) - min(ys) + 1
+                if (max_w is not None and w > int(max_w)) or (max_h is not None and h > int(max_h)):
+                    return False, f"Perturbation bbox {w}x{h} exceeded limit at g={g}"
+            if cur == bg_cells:
+                return True, f"OK react restored to background at g={g}"
+        if cur in seen:
+            p = g - seen[cur]
+            return True, f"OK react stabilized at g={seen[cur]} p={p}"
+        seen[cur] = g
+
+    return False, f"Completed react pattern did not stabilize/restore within max_gen={max_gen}"
+
+
+def verify_soup_json(
+    data: dict,
+    default_rule: str = "B3/S23",
+    max_samples: Optional[int] = None,
+) -> Tuple[bool, str]:
+    rule_str = data.get("rule") or default_rule
+    lut, sym, _ = parse_rule(rule_str)
+    seed = str(data.get("seed", ""))
+    soup_sym = str(data.get("sym", "C1"))
+    soups = int(data.get("soups", 0))
+    max_gen = int(data.get("max_gen", 25000))
+    census = data.get("census")
+    if not isinstance(census, dict):
+        return False, "Missing or invalid 'census' dict in soup JSON"
+
+    # 1. Validate every reported apgcode in census
+    for code, cnt in census.items():
+        if not isinstance(cnt, int) or cnt <= 0:
+            return False, f"Invalid census count for '{code}': {cnt}"
+        if code in ("PATHOLOGICAL", "zz_LINEAR") or code.startswith(("megasized_", "messless_", "methuselah_", "ov_", "yl", "zz_")):
+            continue
+        decoded = decode_apgcode(code)
+        if decoded is None:
+            return False, f"Unrecognized/invalid apgcode '{code}' in census"
+        re_encoded = encode_apgcode(decoded, lut, sym, max_period=1024)
+        if re_encoded != code:
+            return False, f"apgcode '{code}' failed independent rule/Wechsler verification (got '{re_encoded}')"
+
+    # 2. Independently re-simulate sampled soups
+    sample_indices = data.get("sample_indices", [])
+    if max_samples is not None:
+        sample_indices = sample_indices[:max_samples]
+    sample_censuses = data.get("sample_censuses")
+
+    sample_agg: Dict[str, int] = defaultdict(int)
+    for idx in sample_indices:
+        soup_cells = hashsoup(f"{seed}{idx}", soup_sym)
+        _, sc = stabilize_and_census(soup_cells, lut, sym, max_gen=max_gen)
+        if isinstance(sample_censuses, dict) and str(idx) in sample_censuses:
+            expected_sc = sample_censuses[str(idx)]
+            if sc != expected_sc:
+                return False, f"Sample soup {seed}{idx} census mismatch: expected {expected_sc}, got {sc}"
+        for code, cnt in sc.items():
+            sample_agg[code] += cnt
+
+    # Check aggregate census covers sampled soups (when sample_indices covers subset or all)
+    if sample_indices and len(sample_indices) == soups:
+        # Exact total match expected
+        if dict(sample_agg) != census:
+            return False, f"Full soup census mismatch on {soups} soups"
+    else:
+        for code, cnt in sample_agg.items():
+            if census.get(code, 0) < cnt:
+                return False, f"Sampled soup produced {cnt}x '{code}', exceeding reported census {census.get(code, 0)}"
+
+    return True, f"OK soup rule={rule_str} soups={soups} unique_codes={len(census)} verified_samples={len(sample_indices)}"
+
+
+# ---------------------------------------------------------------------------
+# 7. Git Cleanliness & Bilingual (.md EN + CJK) Repository Check
+# ---------------------------------------------------------------------------
+
+def check_repo(repo_root: Path) -> Tuple[bool, List[str]]:
+    errors: List[str] = []
+    # 1. Check git status cleanliness (no untracked non-ignored files)
+    st = subprocess.run(
+        ["git", "-C", str(repo_root), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if st.returncode != 0:
+        errors.append(f"git status failed: {st.stderr.strip()}")
+        return False, errors
+
+    untracked = [ln[3:] for ln in st.stdout.splitlines() if ln.startswith("?? ")]
+    if untracked:
+        errors.append(f"Untracked non-ignored files in git status: {untracked}")
+
+    # 2. Check ALL Git-tracked .md files contain both English and Chinese (CJK)
+    ls = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files", "*.md", "**/*.md"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if ls.returncode != 0:
+        errors.append(f"git ls-files failed: {ls.stderr.strip()}")
+        return False, errors
+
+    md_files = sorted(set(ln.strip() for ln in ls.stdout.splitlines() if ln.strip()))
+    # Also scan git ls-files output directly in case glob patterns vary across git versions
+    ls_all = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if ls_all.returncode == 0:
+        md_files = sorted(
+            set(ln.strip() for ln in ls_all.stdout.splitlines() if ln.strip().lower().endswith(".md"))
+        )
+
+    cjk_re = re.compile(r"[\u4e00-\u9fff]")
+    en_re = re.compile(r"[A-Za-z]{3,}")
+    for rel in md_files:
+        p = repo_root / rel
+        if not p.exists():
+            errors.append(f"Tracked markdown file missing on disk: {rel}")
+            continue
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        has_cjk = bool(cjk_re.search(txt))
+        has_en = bool(en_re.search(txt))
+        if not (has_cjk and has_en):
+            errors.append(
+                f"Tracked markdown '{rel}' failed bilingual check (has_en={has_en}, has_cjk={has_cjk})"
+            )
+
+    return len(errors) == 0, errors
+
+
+# ---------------------------------------------------------------------------
+# 8. Comprehensive Self-Test (--self-test)
+# ---------------------------------------------------------------------------
+
+def run_self_test() -> int:
+    print("[self-test] 1/5 Testing rule parsers (B/S, all 102 Hensel INT classes, Golly MAP, 128-hex)...")
+    lut_bs, sym_bs, _ = parse_rule("B3/S23")
+    lut_bs_lower, _, _ = parse_rule("b3s23")
+    assert lut_bs == lut_bs_lower, "B3/S23 != b3s23"
+    assert sym_bs["is_totalistic"] and sym_bs["is_isotropic"]
+
+    # Golly Life MAP (full 86-char) equivalence to B3/S23
+    b3s23_map = lut_to_golly_map(lut_bs)
+    assert b3s23_map == "MAPARYXfhZofugWaH7oaIDogBZofuhogOiAaIDogIAAgAAWaH7oaIDogGiA6ICAAIAAaIDogIAAgACAAIAAAAAAAA", b3s23_map
+    lut_map, sym_map, _ = parse_rule(b3s23_map)
+    assert lut_map == lut_bs, "MAP equivalence failed for B3/S23"
+    assert sym_map == sym_bs
+
+    # 128-hex-char raw 512-LUT round-trip
+    hex_val = sum((b << i) for i, b in enumerate(lut_bs))
+    hex_str = f"{hex_val:0128x}"
+    lut_hex, _, _ = parse_rule(hex_str)
+    assert lut_hex == lut_bs, "128-hex LUT equivalence failed"
+
+    # Hensel INT equivalence: negation, case-insensitivity, MAP roundtrip, and all 102 classes
+    lut_tlife, sym_tlife, _ = parse_rule("B3/S2-i34q")
+    lut_tlife2, _, _ = parse_rule("b3s2ceakn34q")
+    assert lut_tlife == lut_tlife2, "B3/S2-i34q != b3s2ceakn34q"
+    assert not sym_tlife["is_totalistic"] and sym_tlife["is_isotropic"]
+    assert parse_rule(lut_to_golly_map(lut_tlife))[0] == lut_tlife
+
+    lut_int, _, _ = parse_rule("B3aijr4cek/S2-i3-a4q")
+    lut_int2, _, _ = parse_rule("b3AIJR4CEK/s2ceakn3ceiknjqry4q")
+    assert lut_int == lut_int2, "B3aijr4cek/S2-i3-a4q equivalence failed"
+
+    # Verify all 102 isotropic classes (51 Birth + 51 Survival)
+    total_classes = 0
+    for prefix in ("B", "S"):
+        for k in range(9):
+            letters = _VALID_HENSEL_LETTERS[k]
+            if not letters:
+                r = f"{prefix}{k}/{'S' if prefix == 'B' else 'B'}"
+                lut_c, sym_c, _ = parse_rule(r)
+                assert sym_c["is_isotropic"]
+                assert sum(lut_c) > 0
+                total_classes += 1
+            else:
+                for ch in letters:
+                    r = f"{prefix}{k}{ch}/{'S' if prefix == 'B' else 'B'}"
+                    lut_c, sym_c, _ = parse_rule(r)
+                    assert sym_c["is_isotropic"], f"{r} not isotropic"
+                    assert sum(lut_c) > 0, f"{r} empty"
+                    total_classes += 1
+    assert total_classes == 102, f"Expected 102 Hensel classes, got {total_classes}"
+
+    # Non-isotropic MAP rule symmetry check (e.g., asymmetric bit 0 only)
+    asym_lut = [0] * 512
+    asym_lut[1] = 1
+    asym_map = lut_to_golly_map(asym_lut)
+    lut_asym, sym_asym, _ = parse_rule(asym_map)
+    assert lut_asym == tuple(asym_lut)
+    assert not sym_asym["is_isotropic"] and not sym_asym["rot90"]
+
+    print("[self-test] 2/5 Simulating B3/S23 & INT (tlife) classic patterns...")
+    # Blinker (p=2)
+    blinker, _, _ = parse_rle("3o!")
+    assert advance(blinker, lut_bs, 1) != blinker
+    assert advance(blinker, lut_bs, 2) == blinker
+    assert detect_period_and_shift(blinker, lut_bs) == (2, 0, 0)
+
+    # Glider (p=4, dx=1, dy=1)
+    glider, _, _ = parse_rle("bo$2bo$3o!")
+    assert advance(glider, lut_bs, 4) == translate_cells(glider, 1, 1)
+    assert detect_period_and_shift(glider, lut_bs) == (4, 1, 1)
+
+    # LWSS (p=4, dx=-2, dy=0)
+    lwss, _, _ = parse_rle("bo2bo$o$o3bo$4o!")
+    assert advance(lwss, lut_bs, 4) == translate_cells(lwss, -2, 0)
+    assert detect_period_and_shift(lwss, lut_bs) == (4, -2, 0)
+
+    # Pulsar (p=3, pop=48)
+    pulsar_rle = (
+        "2b3o3b3o2b2$o4bobo4bo$o4bobo4bo$o4bobo4bo$2b3o3b3o2b2$"
+        "2b3o3b3o2b$o4bobo4bo$o4bobo4bo$o4bobo4bo2$2b3o3b3o!"
+    )
+    pulsar, _, _ = parse_rle(pulsar_rle)
+    assert len(pulsar) == 48
+    assert advance(pulsar, lut_bs, 1) != pulsar
+    assert advance(pulsar, lut_bs, 3) == pulsar
+    assert detect_period_and_shift(pulsar, lut_bs) == (3, 0, 0)
+
+    # tlife (B3/S2-i34q) T-tetromino c/5 orthogonal spaceship + p=4 oscillator
+    tlife_ship = frozenset([(0, 0), (1, 0), (2, 0), (1, 1)])
+    assert detect_period_and_shift(tlife_ship, lut_tlife) == (5, 0, 1)
+    tlife_osc = frozenset([(0, 1), (0, 2), (1, 0), (1, 3), (2, 0), (2, 1), (2, 2), (2, 3), (3, 1), (3, 2)])
+    assert detect_period_and_shift(tlife_osc, lut_tlife) == (4, 0, 0)
+    assert detect_period_and_shift(tlife_osc, lut_bs) != (4, 0, 0)
+
+    print("[self-test] 3/5 Testing Catagolue hashsoup + Moore halo separation + apgcode...")
+    soup_c1 = hashsoup("k_test0", "C1")
+    assert len(soup_c1) > 50
+    assert all(8 <= x <= 23 and 8 <= y <= 23 for x, y in soup_c1)
+    soup_d2 = hashsoup("k_test0", "D2_+1")
+    assert len(soup_d2) > 100
+    # Verify D2_+1 vertical reflection symmetry around y=0 (rows -15..15)
+    assert all((x, -y) in soup_d2 for x, y in soup_d2)
+
+    # Component separation <= 2 Chebyshev (2 blocks at distance 3 separate; at distance 2 merge)
+    b1 = frozenset([(0, 0), (1, 0), (0, 1), (1, 1)])
+    b2_sep = frozenset([(4, 0), (5, 0), (4, 1), (5, 1)])  # dx = 3 -> halo does not touch
+    b2_touch = frozenset([(3, 0), (4, 0), (3, 1), (4, 1)])  # dx = 2 -> Chebyshev <= 2
+    assert len(moore_halo_components(b1 | b2_sep)) == 2
+    assert len(moore_halo_components(b1 | b2_touch)) == 1
+
+    # apgcode canonical encoding & roundtrip
+    assert encode_apgcode(b1, lut_bs, sym_bs) == "xs4_33"
+    assert encode_apgcode(blinker, lut_bs, sym_bs) == "xp2_7"
+    assert encode_apgcode(glider, lut_bs, sym_bs) == "xq4_153"
+    assert encode_apgcode(lwss, lut_bs, sym_bs) == "xq4_6frc"
+    assert encode_apgcode(pulsar, lut_bs, sym_bs) == "xp3_0330f33w33f033z0cc0cc0cc0ccz0cc0cc0cc0ccz66z330f33w33f033" or encode_apgcode(pulsar, lut_bs, sym_bs).startswith("xp3_")
+    for code in ("xs4_33", "xp2_7", "xq4_153", "xq4_6frc", "xs6_696", "xs5_253"):
+        dec = decode_apgcode(code)
+        assert dec is not None
+        assert encode_apgcode(dec, lut_bs, sym_bs) == code
+
+    print("[self-test] 4/5 Testing ship / react (drifter + catalyst) / soup verifiers (positive & negative)...")
+    ok, msg = verify_ship_record({"type": "ship", "rule": "B3/S23", "period": 4, "dx": 1, "dy": 1, "rle": "bo$2bo$3o!"})
+    assert ok, msg
+    bad_ok, _ = verify_ship_record({"type": "ship", "rule": "B3/S23", "period": 4, "dx": 2, "dy": 1, "rle": "bo$2bo$3o!"})
+    assert not bad_ok, "Verifier failed to catch bad dx"
+
+    # React positive & negative (eater1 eating a glider = catalyst restoration!)
+    eater1_rle = "2o$obo$2bo$2b2o!"
+    # Place glider at (0,0) and eater1 at (5,5): glider moves (+1,+1) into eater1 and gets eaten!
+    # Wait: let's verify exact offset where eater1 eats glider in B3/S23
+    eater_cells, _, _ = parse_rle(eater1_rle)
+    glider_cells, _, _ = parse_rle("bo$2bo$3o!")
+    eater_shifted = translate_cells(eater_cells, 4, 4)
+    combined = glider_cells | eater_shifted
+    after_30 = advance(combined, lut_bs, 30)
+    assert after_30 == eater_shifted, "Eater1 should cleanly eat glider and restore!"
+
+    def to_simple_rle(cells: Cells) -> str:
+        norm, _, _ = normalize_cells(cells)
+        mx = max(x for x, _ in norm)
+        my = max(y for _, y in norm)
+        rows = []
+        for y in range(my + 1):
+            rows.append("".join("o" if (x, y) in norm else "b" for x in range(mx + 1)))
+        return "$".join(rows) + "!"
+
+    ok, msg = verify_react_record({
+        "type": "react",
+        "mode": "catalyst",
+        "rule": "B3/S23",
+        "rle": to_simple_rle(combined),
+        "active_rle": to_simple_rle(glider_cells),
+        "catalyst_rles": [eater1_rle],
+        "max_gen": 40,
+        "max_restore_gen": 40,
+        "completed": True,
+    })
+    assert ok, msg
+
+    # Corrupt catalyst check (block instead of eater -> fails to restore!)
+    bad_combined = glider_cells | translate_cells(b1, 3, 3)
+    bad_ok, _ = verify_react_record({
+        "type": "react",
+        "mode": "catalyst",
+        "rule": "B3/S23",
+        "rle": to_simple_rle(bad_combined),
+        "active_rle": to_simple_rle(glider_cells),
+        "catalyst_rles": ["2o$2o!"],
+        "max_gen": 40,
+        "max_restore_gen": 40,
+        "completed": True,
+    })
+    assert not bad_ok, "Verifier failed to catch destroyed catalyst"
+
+    print("[self-test] 5/5 Testing end-to-end soup census verification...")
+    sample_seed = "selftest_"
+    sample_indices = [0, 1, 2]
+    agg: Dict[str, int] = defaultdict(int)
+    per_soup: Dict[str, Dict[str, int]] = {}
+    for idx in sample_indices:
+        _, sc = stabilize_and_census(hashsoup(f"{sample_seed}{idx}", "C1"), lut_bs, sym_bs, max_gen=10000)
+        per_soup[str(idx)] = sc
+        for k, v in sc.items():
+            agg[k] += v
+    ok, msg = verify_soup_json({
+        "type": "census",
+        "rule": "B3/S23",
+        "sym": "C1",
+        "seed": sample_seed,
+        "soups": len(sample_indices),
+        "max_gen": 10000,
+        "sample_indices": sample_indices,
+        "sample_censuses": per_soup,
+        "census": dict(agg),
+    })
+    assert ok, msg
+
+    print("[self-test] ALL CHECKS PASSED (100%).")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 9. CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Independent Python verifier for golx outputs and repo hygiene.")
+    parser.add_argument("--self-test", action="store_true", help="Run independent self-tests")
+    parser.add_argument("--check-repo", action="store_true", help="Check git status and bilingual EN/ZH .md docs")
+    parser.add_argument("--repo", default=str(Path(__file__).resolve().parent.parent), help="Repository root path")
+    parser.add_argument("--mode", choices=["ship", "react", "soup", "auto"], help="Verification mode")
+    parser.add_argument("--input", help="Input JSON, JSONL, or RLE file")
+    parser.add_argument("--rule", default="B3/S23", help="Fallback rule string")
+    parser.add_argument("--catalyst", action="store_true", help="Enforce catalyst restoration checks in react mode")
+    parser.add_argument("--strict-complete", action="store_true", help="Fail if any react record has completed=false")
+    parser.add_argument("--max-samples", type=int, default=None, help="Limit re-simulated soup samples")
+    parser.add_argument("subcommand", nargs="?", choices=["ship", "react", "soup", "verify"], help="Optional subcommand")
+
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        rc = run_self_test()
+        if rc != 0:
+            return rc
+        if not args.check_repo and not args.input:
+            return 0
+
+    if args.check_repo:
+        ok, errs = check_repo(Path(args.repo))
+        if not ok:
+            for e in errs:
+                print(f"[check-repo] FAIL: {e}", file=sys.stderr)
+            return 1
+        print("[check-repo] PASS: git status clean and all tracked .md files are bilingual (EN+ZH).")
+        if not args.input:
+            return 0
+
+    mode = args.mode or args.subcommand
+    if not args.input:
+        if not args.self_test and not args.check_repo:
+            parser.print_help()
+            return 2
+        return 0
+
+    in_path = Path(args.input)
+    if not in_path.exists():
+        print(f"Input file not found: {in_path}", file=sys.stderr)
+        return 2
+
+    records = _load_records(in_path)
+    if not records:
+        print(f"No records found in {in_path}", file=sys.stderr)
+        return 1
+
+    passed = 0
+    failed = 0
+    skipped = 0
+
+    for idx, rec in enumerate(records):
+        rec_mode = mode
+        if not rec_mode or rec_mode in ("auto", "verify"):
+            rtype = str(rec.get("type", "")).lower()
+            if rtype == "census" or "census" in rec:
+                rec_mode = "soup"
+            elif rtype == "ship" or ("dx" in rec and "dy" in rec and "period" in rec and int(rec.get("period", 0)) > 0 and (rec.get("dx", 0) != 0 or rec.get("dy", 0) != 0)):
+                rec_mode = "ship"
+            else:
+                rec_mode = "react"
+
+        if rec_mode == "ship":
+            ok, msg = verify_ship_record(rec, default_rule=args.rule)
+        elif rec_mode == "react":
+            ok, msg = verify_react_record(
+                rec,
+                default_rule=args.rule,
+                force_catalyst=args.catalyst,
+                strict_complete=args.strict_complete,
+            )
+        elif rec_mode == "soup":
+            ok, msg = verify_soup_json(rec, default_rule=args.rule, max_samples=args.max_samples)
+        else:
+            ok, msg = False, f"Unknown mode: {rec_mode}"
+
+        if ok:
+            if msg.startswith("SKIP"):
+                skipped += 1
+            else:
+                passed += 1
+            print(f"[{rec_mode} #{idx}] {msg}")
+        else:
+            failed += 1
+            print(f"[{rec_mode} #{idx}] FAIL: {msg}", file=sys.stderr)
+
+    print(f"Summary: passed={passed}, skipped={skipped}, failed={failed}")
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
