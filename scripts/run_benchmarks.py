@@ -416,7 +416,7 @@ def bench_b3_ship_c3(
                 is_empty_b3a = (not raw_b3a) or (json.loads(raw_b3a) == [])
             except Exception:
                 is_empty_b3a = False
-            ver = {"passed": True, "stdout": "0 ships (exhausted cleanly)"} if is_empty_b3a else verify_output("ship", golx_json)
+            ver = {"passed": False, "stderr": "0 ships found in B3a"} if is_empty_b3a else verify_output("ship", golx_json)
         else:
             ver = {"passed": False, "stderr": err_g}
 
@@ -773,10 +773,13 @@ def bench_b7_react_int(
     lh_in = artifacts_dir / "B7_a5_spark.rle"
     lh_in.write_text("x = 1, y = 1, rule = LifeHistory\nC!\n", encoding="utf-8")
 
-    # Check if golx react supports --skip-stable / --skip-fizzle / --min-period (added by M2-C/M3-A)
+    # Check if golx react supports --skip-stable / --skip-fizzle / --min-period / --skip-maxgen
     _, help_out, help_err, _ = run_cmd([str(golx_bin), "react", "--help"])
-    has_filter_flags = "--skip-stable" in (help_out + help_err)
+    help_txt = help_out + help_err
+    has_filter_flags = "--skip-stable" in help_txt
     extra_filter = ["--skip-stable", "--skip-fizzle", "--min-period", "4"] if has_filter_flags else []
+    if "--skip-maxgen" in help_txt:
+        extra_filter.append("--skip-maxgen")
 
     for t in threads_list:
         g_out = artifacts_dir / f"B7_a5_c0_t{t}.jsonl"
@@ -787,7 +790,7 @@ def bench_b7_react_int(
             "--input", str(lh_in),
             "--max-changed", "6",
             "--max-size", "4x4",
-            "--max-gen", "60",
+            "--max-gen", "200",
             "--complete", "0",
             "--max-outcomes", "0",
             "--max-time", str(max_t),
@@ -835,7 +838,7 @@ def bench_b7_react_int(
         "--input", str(lh_in),
         "--max-changed", "6",
         "--max-size", "4x4",
-        "--max-gen", "60",
+        "--max-gen", "200",
         "--complete", "0",
         "--max-outcomes", "20",
         "--max-time", "15",
@@ -891,7 +894,7 @@ def bench_b7_react_int(
         "--input", str(lh_in),
         "--max-changed", "6",
         "--max-size", "4x4",
-        "--max-gen", "60",
+        "--max-gen", "200",
         "--complete", "1",
         "--drop-incomplete",
         "--max-outcomes", "16",

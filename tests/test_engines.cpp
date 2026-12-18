@@ -179,6 +179,49 @@ void test_soup_engine() {
         CHECK(r0_bs.census.count("xp2_s01110szw222") == 1 && r0_bs.census.at("xp2_s01110szw222") == 2);
         CHECK(r0_bs.census.count("xp2_70ggg07") == 0);
     }
+
+    // Regression (Gate 2 Reviewer Test A): allow_glider_peeling=false with Stage B peeling /
+    // approaching glider ray clearance must match brute-force single-grid SparseTileGrid census.
+    {
+        SoupConfig cfg_peel;
+        cfg_peel.soups = 10;
+        cfg_peel.seed = "bench_B1_t1_";
+        cfg_peel.symmetry = "C1";
+        cfg_peel.threads = 1;
+        cfg_peel.stage_a_max_gen = 64;
+        cfg_peel.max_gen = 4000;
+        cfg_peel.allow_glider_peeling = false;
+        cfg_peel.sample_count = 10;
+
+        const SoupResult r_peel = run_soup_search(cfg_peel, life, cr_life);
+        CHECK(r_peel.soups_completed == 10);
+        CHECK(r_peel.stage_b_promoted >= 8);
+
+        std::map<std::string, uint64_t> brute_census;
+        for (uint64_t i = 0; i < cfg_peel.soups; ++i) {
+            const SoupSeed seed_bits = hashsoup(cfg_peel.seed + std::to_string(i), cfg_peel.symmetry);
+            Pattern2D seed_pat;
+            seed_pat.width = seed_bits.width;
+            seed_pat.height = seed_bits.height;
+            for (int r = 0; r < seed_bits.height; ++r) {
+                for (int c = 0; c < seed_bits.width; ++c) {
+                    if ((seed_bits.rows[static_cast<size_t>(r)] >> c) & 1ULL) {
+                        seed_pat.cells.emplace_back(c, r);
+                    }
+                }
+            }
+            SparseTileGrid sgrid(&cr_life);
+            sgrid.load_pattern(seed_pat, 0, 0);
+            sgrid.step(cfg_peel.max_gen);
+            Pattern2D final_pat = sgrid.to_pattern();
+            auto comps = extract_moore_components(final_pat);
+            for (const auto& c : comps) {
+                const std::string code = encode_apgcode(c.pattern, cr_life, 256);
+                if (!code.empty()) brute_census[code] += 1;
+            }
+        }
+        CHECK(r_peel.census == brute_census);
+    }
 }
 
 void test_ship_engine() {
@@ -423,6 +466,37 @@ void test_react_engine() {
         for (const auto& rec : res.records) {
             CHECK(rec.period <= 5);
         }
+    }
+
+    // 6. Regression (Gate 2 Reviewer Test B): --complete 1 with min_period > 0 keeps max_gen
+    // (period == 0) outcomes when skip_maxgen == false.
+    {
+        const RuleSpec a5 = parse_rule("B3/S23-a5");
+        const CompiledRule cr_a5(a5);
+        ReactConfig cfg;
+        cfg.mode = ReactMode::Drifter;
+        cfg.input_text = "x = 1, y = 1, rule = LifeHistory\nC!\n";
+        cfg.max_changed = 6;
+        cfg.max_width = 4;
+        cfg.max_height = 4;
+        cfg.max_gen = 4;
+        cfg.complete_background = true;
+        cfg.drop_incomplete = true;
+        cfg.skip_stable = true;
+        cfg.skip_fizzle = true;
+        cfg.min_period = 2;
+        cfg.max_outcomes = 16;
+        cfg.max_time_sec = 5.0;
+
+        ReactResult res = run_react_search(cfg, a5, cr_a5);
+        bool saw_maxgen = false;
+        for (const auto& rec : res.records) {
+            if (rec.period == 0) {
+                saw_maxgen = true;
+                CHECK(rec.completed);
+            }
+        }
+        CHECK(saw_maxgen);
     }
 }
 

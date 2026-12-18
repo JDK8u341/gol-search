@@ -1287,7 +1287,6 @@ struct alignas(64) Tile24 {
     uint8_t nbr_nz_mask = 0;
     uint8_t dirty_mask = 0xFFu;
     uint8_t rim_wm = 0;
-    uint8_t dt8_wm = 0xFFu;
     bool active = false;
     bool queued = false;
     bool r1_nz = false;
@@ -1580,7 +1579,6 @@ struct FastSparseGrid24 {
             if (or_s != 0)          wm |= (1u << 6);
             if (or_s & 0x0F000000U) wm |= (1u << 7);
             tiles[tid].rim_wm = wm;
-            tiles[tid].dt8_wm = 0xFFu;
 
             const int32_t tx = tiles[tid].tx;
             const int32_t ty = tiles[tid].ty;
@@ -1879,38 +1877,6 @@ inline uint8_t compute_tile24_wm_branchless(__m512i vt, __m512i vb, __m512i mw, 
         if (s_or & 0x0F000000U) wm |= 128u;
     }
     return static_cast<uint8_t>(wm);
-}
-
-__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2"), always_inline))
-inline uint8_t compute_tile24_dt8_wm_512(__m512i vt, __m512i vb) {
-    const __m512i zero = _mm512_setzero_si512();
-    const __m512i mt = _mm512_mask_mov_epi32(zero, 0xFFF0u, vt);
-    const __m512i mb = _mm512_mask_mov_epi32(zero, 0x0FFFu, vb);
-    const __m256i n8 = _mm512_extracti64x4_epi64(mt, 0);
-    const __m256i n8b = _mm512_extracti64x4_epi64(mt, 1);
-    const __m128i n8_or = _mm_or_si128(_mm256_extracti128_si256(n8, 1), _mm256_castsi256_si128(n8b));
-    const __m256i s8a = _mm512_extracti64x4_epi64(mb, 0);
-    const __m256i s8b = _mm512_extracti64x4_epi64(mb, 1);
-    const __m128i s8_or = _mm_or_si128(_mm256_extracti128_si256(s8a, 1), _mm256_castsi256_si128(s8b));
-    const __m512i all512 = _mm512_or_si512(mt, mb);
-    const __m256i all256 = _mm256_or_si256(_mm512_castsi512_si256(all512), _mm512_extracti64x4_epi64(all512, 1));
-    const __m128i all128 = _mm_or_si128(_mm256_castsi256_si128(all256), _mm256_extracti128_si256(all256, 1));
-    const __m128i n2 = _mm_or_si128(n8_or, _mm_srli_si128(n8_or, 8));
-    const uint32_t nw = static_cast<uint32_t>(_mm_cvtsi128_si32(n2) | _mm_extract_epi32(n2, 1));
-    const __m128i s2 = _mm_or_si128(s8_or, _mm_srli_si128(s8_or, 8));
-    const uint32_t sw = static_cast<uint32_t>(_mm_cvtsi128_si32(s2) | _mm_extract_epi32(s2, 1));
-    const __m128i a2 = _mm_or_si128(all128, _mm_srli_si128(all128, 8));
-    const uint32_t aw = static_cast<uint32_t>(_mm_cvtsi128_si32(a2) | _mm_extract_epi32(a2, 1));
-    uint8_t wm = 0;
-    if (nw & 0x00000FF0U) wm |= (1u << 0);
-    if (nw != 0)           wm |= (1u << 1);
-    if (nw & 0x0FF00000U) wm |= (1u << 2);
-    if (aw & 0x00000FF0U) wm |= (1u << 3);
-    if (aw & 0x0FF00000U) wm |= (1u << 4);
-    if (sw & 0x00000FF0U) wm |= (1u << 5);
-    if (sw != 0)           wm |= (1u << 6);
-    if (sw & 0x0FF00000U) wm |= (1u << 7);
-    return wm;
 }
 
 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vpopcntdq,avx2"), always_inline))
@@ -2380,15 +2346,6 @@ static inline uint8_t compute_tile24_wm_rows(const uint32_t r[32]) {
 }
 
 __attribute__((target("avx2"), always_inline))
-inline uint32_t fold_nz_tile24_avx2(__m256i x0, __m256i x1, __m256i x2, __m256i x3,
-                                     __m256i m_top, __m256i m_bot, __m256i mask24) {
-    const __m256i c = _mm256_or_si256(
-        _mm256_or_si256(_mm256_and_si256(x0, m_top), _mm256_and_si256(x3, m_bot)),
-        _mm256_or_si256(x1, x2));
-    return _mm256_testz_si256(c, mask24) ? 0u : 1u;
-}
-
-__attribute__((target("avx2"), always_inline))
 inline uint8_t compute_tile24_wm_ymm(__m256i v0, __m256i v1, __m256i v2, __m256i v3) {
     const __m128i n4 = _mm256_extracti128_si256(v0, 1);
     const __m128i s4 = _mm256_castsi256_si128(v3);
@@ -2439,30 +2396,6 @@ inline uint16_t popcnt_tile24_avx2(__m256i c0, __m256i c1, __m256i c2, __m256i c
     const __m128i s128 = _mm_add_epi64(_mm256_castsi256_si128(sad), _mm256_extracti128_si256(sad, 1));
     const __m128i s64 = _mm_add_epi64(s128, _mm_srli_si128(s128, 8));
     return static_cast<uint16_t>(_mm_cvtsi128_si32(s64));
-}
-
-__attribute__((target("avx2"), always_inline))
-inline uint8_t compute_tile24_dt8_wm_ymm(__m256i r0, __m256i r1, __m256i r2, __m256i r3) {
-    const __m128i n8 = _mm_or_si128(_mm256_extracti128_si256(r0, 1), _mm256_castsi256_si128(r1));
-    const __m128i s8 = _mm_or_si128(_mm256_extracti128_si256(r2, 1), _mm256_castsi256_si128(r3));
-    const __m256i a256 = _mm256_or_si256(_mm256_or_si256(r0, r1), _mm256_or_si256(r2, r3));
-    const __m128i a128 = _mm_or_si128(_mm256_castsi256_si128(a256), _mm256_extracti128_si256(a256, 1));
-    const __m128i n2 = _mm_or_si128(n8, _mm_srli_si128(n8, 8));
-    const uint32_t nw = static_cast<uint32_t>(_mm_cvtsi128_si32(n2) | _mm_extract_epi32(n2, 1));
-    const __m128i s2 = _mm_or_si128(s8, _mm_srli_si128(s8, 8));
-    const uint32_t sw = static_cast<uint32_t>(_mm_cvtsi128_si32(s2) | _mm_extract_epi32(s2, 1));
-    const __m128i a2 = _mm_or_si128(a128, _mm_srli_si128(a128, 8));
-    const uint32_t aw = static_cast<uint32_t>(_mm_cvtsi128_si32(a2) | _mm_extract_epi32(a2, 1));
-    uint8_t wm = 0;
-    if (nw & 0x00000FF0U) wm |= (1u << 0);
-    if (nw != 0)           wm |= (1u << 1);
-    if (nw & 0x0FF00000U) wm |= (1u << 2);
-    if (aw & 0x00000FF0U) wm |= (1u << 3);
-    if (aw & 0x0FF00000U) wm |= (1u << 4);
-    if (sw & 0x00000FF0U) wm |= (1u << 5);
-    if (sw != 0)           wm |= (1u << 6);
-    if (sw & 0x0FF00000U) wm |= (1u << 7);
-    return wm;
 }
 
 __attribute__((target("avx2"), always_inline))
@@ -4563,7 +4496,6 @@ struct WorkerContext {
                 }
                 t.dirty_mask = 0xFFu;
                 t.rim_wm = compute_tile24_rim_scalar(t.row, t.r1);
-                t.dt8_wm = 0xFFu;
                 for (int d = 0; d < 8; ++d) {
                     const int32_t ni = t.nbr[d];
                     if (ni >= 0) g.tiles[static_cast<uint32_t>(ni)].dirty_mask |= static_cast<uint8_t>(1u << (7 - d));
@@ -4702,7 +4634,6 @@ struct WorkerContext {
             std::memset(t.r1, 0, sizeof(t.r1));
             t.r1_nz = false;
             t.rim_wm = 0;
-            t.dt8_wm = 0;
             t.dirty_mask = 0xFFu;
             for (int d = 0; d < 8; ++d) {
                 const int32_t ni = t.nbr[d];
@@ -4997,7 +4928,6 @@ struct WorkerContext {
             }
             t.r1_nz = any_r1;
             t.rim_wm = compute_tile24_rim_scalar(t.row, t.r1);
-            t.dt8_wm = 0xFFu;
             if (o.new_pop != 0 || t.r1_nz) {
                 g.mark_next_active(o.tid);
             } else if (!t.queued) {
@@ -5350,9 +5280,9 @@ struct WorkerContext {
                                 const int64_t steps = static_cast<int64_t>(tg - pg.gen_peeled) >> 2;
                                 const int64_t px0 = pg.x0 + steps * pg.dx;
                                 const int64_t py0 = pg.y0 + steps * pg.dy;
-                                const int64_t gx_gap = std::max<int64_t>(0, std::max(act_x0 - (px0 + 2), px0 - act_x1));
-                                const int64_t gy_gap = std::max<int64_t>(0, std::max(act_y0 - (py0 + 2), py0 - act_y1));
-                                const int64_t gap = std::max(gx_gap, gy_gap);
+                                const int64_t gx_gap = (pg.dx > 0) ? (px0 - act_x1) : (act_x0 - (px0 + 2));
+                                const int64_t gy_gap = (pg.dy > 0) ? (py0 - act_y1) : (act_y0 - (py0 + 2));
+                                const int64_t gap = std::max<int64_t>(0, std::max(gx_gap, gy_gap));
                                 if (gap > 8) {
                                     const int sg = static_cast<int>(((gap - 6) / 5) * 4);
                                     if (sg < min_safe_gens) min_safe_gens = sg;

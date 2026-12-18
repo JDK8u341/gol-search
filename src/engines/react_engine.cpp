@@ -910,7 +910,7 @@ struct DrifterShared {
     std::atomic<int> idle_workers{0};
     std::atomic<int> active_workers{0};
     std::atomic<int> num_threads{1};
-    uint64_t restart_slice_nodes = 131072ULL;
+    uint64_t restart_slice_nodes = 524288ULL;
     uint64_t restart_round = 0;
     size_t round_donations = 0;
     bool all_done = false;
@@ -941,6 +941,7 @@ public:
         uint8_t active_val = 0;
         bool tried_second = false;
         bool donated = false;
+        bool descendant_donated = false;
         uint64_t saved_rng = 1;
     };
 
@@ -1004,7 +1005,7 @@ public:
     size_t last_local_outcomes = 0;
     std::deque<std::vector<uint8_t>> local_queue;
     uint64_t slice_start_nodes = 0;
-    uint64_t cur_slice_len = 131072ULL;
+    uint64_t cur_slice_len = 524288ULL;
     uint64_t slice_end_nodes = std::numeric_limits<uint64_t>::max();
     size_t local_round_donations = 0;
     int eff_max_gen = 64;
@@ -2840,7 +2841,7 @@ public:
     inline bool should_stop() {
         if (shared.stop.load(std::memory_order_relaxed)) return true;
         if (enable_restarts && local_nodes >= slice_end_nodes) {
-            if (local_outcomes >= last_local_outcomes + 10) {
+            if (local_outcomes >= last_local_outcomes + 6) {
                 last_local_outcomes = local_outcomes;
                 slice_end_nodes = local_nodes + 524288ULL;
             } else {
@@ -3027,7 +3028,9 @@ public:
             }
             undo_to(saved_trail);
             if (slice_aborted) {
+                bool any_donated = choices.back().donated || choices.back().descendant_donated;
                 choices.pop_back();
+                if (any_donated && !choices.empty()) choices.back().descendant_donated = true;
                 return true;
             }
 
@@ -3042,13 +3045,20 @@ public:
                 }
                 undo_to(saved_trail);
                 if (slice_aborted) {
+                    bool any_donated = choices.back().donated || choices.back().descendant_donated;
                     choices.pop_back();
+                    if (any_donated && !choices.empty()) choices.back().descendant_donated = true;
                     return true;
                 }
             }
+            was_donated = choices.back().donated;
+            bool desc_donated = choices.back().descendant_donated;
             choices.pop_back();
+            if ((was_donated || desc_donated) && !choices.empty()) {
+                choices.back().descendant_donated = true;
+            }
 
-            if (!found_any && check_nogood && !was_donated && !forced_by_prefix && !should_stop()) {
+            if (!found_any && check_nogood && !was_donated && !desc_donated && !forced_by_prefix && !should_stop()) {
                 nogood[ng_idx] = NogoodSlot{sig1, sig2};
             }
             return found_any;
@@ -3116,8 +3126,7 @@ public:
         }
 
         if (next_gen >= eff_max_gen) {
-            const bool suppress_maxgen = shared.setup.skip_maxgen ||
-                                         (shared.setup.min_period >= 2 && shared.setup.skip_stable && shared.setup.skip_fizzle);
+            const bool suppress_maxgen = shared.setup.skip_maxgen;
             if (eff_max_gen >= shared.setup.max_gen && !suppress_maxgen) {
                 emit_outcome(next_gen, 0, next_gen, false, false);
                 return true;
@@ -3143,7 +3152,7 @@ void run_drifter_with_dim(DrifterShared& shared, int H, int W, int shift_r, int 
     shared.num_threads.store(nthreads, std::memory_order_relaxed);
     const bool use_restarts = !shared.cfg->complete_background &&
                               (shared.cfg->max_time_sec > 0.0 || shared.cfg->max_outcomes > 0);
-    constexpr uint64_t kRestartSliceNodes = 1572864ULL;
+    constexpr uint64_t kRestartSliceNodes = 524288ULL;
 
     if (nthreads == 1) {
         DrifterWorker<N> worker(shared, H, W, shift_r, shift_c, shared.setup.seed);
@@ -3193,7 +3202,7 @@ void run_drifter_with_dim(DrifterShared& shared, int H, int W, int shift_r, int 
                         worker.choices.clear();
                         worker.slice_aborted = false;
                         worker.restart_attempt = round;
-                        const uint64_t init_slice = (round == 0 && task.empty()) ? 4194304ULL : cur_slice_nodes;
+                        const uint64_t init_slice = (round == 0 && task.empty()) ? 1048576ULL : cur_slice_nodes;
                         worker.cur_slice_len = cur_slice_nodes;
                         worker.slice_start_nodes = worker.local_nodes;
                         worker.last_local_outcomes = worker.local_outcomes;
