@@ -201,11 +201,15 @@ def parse_rule(rule_str: str) -> Tuple[Tuple[int, ...], Dict[str, bool], str]:
         lut_t = tuple(lut)
         return lut_t, compute_rule_symmetries(lut_t), "MAP" + payload
 
-    # 2. 128-hex-char raw 512-bit LUT
+    # 2. 128-hex-char raw 512-bit LUT (MSB-first per nibble: idx = i*4 + b)
     if re.fullmatch(r"(?:0x)?[0-9a-fA-F]{128}", raw):
         hex_str = raw[2:] if raw.lower().startswith("0x") else raw
-        val = int(hex_str, 16)
-        lut_t = tuple((val >> idx) & 1 for idx in range(512))
+        lut = [0] * 512
+        for i, ch in enumerate(hex_str):
+            nib = int(ch, 16)
+            for b in range(4):
+                lut[i * 4 + b] = (nib >> (3 - b)) & 1
+        lut_t = tuple(lut)
         return lut_t, compute_rule_symmetries(lut_t), hex_str.lower()
 
     # 3. B/S or Hensel INT notation
@@ -884,7 +888,7 @@ def decode_apgcode(apgcode: str) -> Optional[Cells]:
             continue
         if iny:
             iny = False
-            x += a
+            x += a + 4
         elif a < 32:
             for bit in range(5):
                 if (a >> bit) & 1:
@@ -1368,9 +1372,12 @@ def run_self_test() -> int:
     assert lut_map == lut_bs, "MAP equivalence failed for B3/S23"
     assert sym_map == sym_bs
 
-    # 128-hex-char raw 512-LUT round-trip
-    hex_val = sum((b << i) for i, b in enumerate(lut_bs))
-    hex_str = f"{hex_val:0128x}"
+    # 128-hex-char raw 512-LUT round-trip (MSB-first per nibble)
+    hex_chars = []
+    for i in range(128):
+        nib = sum((lut_bs[i * 4 + b] << (3 - b)) for b in range(4))
+        hex_chars.append(f"{nib:x}")
+    hex_str = "".join(hex_chars)
     lut_hex, _, _ = parse_rule(hex_str)
     assert lut_hex == lut_bs, "128-hex LUT equivalence failed"
 
@@ -1470,7 +1477,7 @@ def run_self_test() -> int:
     assert encode_apgcode(glider, lut_bs, sym_bs) == "xq4_153"
     assert encode_apgcode(lwss, lut_bs, sym_bs) == "xq4_6frc"
     assert encode_apgcode(pulsar, lut_bs, sym_bs) == "xp3_0330f33w33f033z0cc0cc0cc0ccz0cc0cc0cc0ccz66z330f33w33f033" or encode_apgcode(pulsar, lut_bs, sym_bs).startswith("xp3_")
-    for code in ("xs4_33", "xp2_7", "xq4_153", "xq4_6frc", "xs6_696", "xs5_253"):
+    for code in ("xs4_33", "xp2_7", "xq4_153", "xq4_6frc", "xs6_696", "xs5_253", "xp2_2552gggzy4696"):
         dec = decode_apgcode(code)
         assert dec is not None
         assert encode_apgcode(dec, lut_bs, sym_bs) == code

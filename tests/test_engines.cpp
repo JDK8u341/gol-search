@@ -1,0 +1,316 @@
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "golx/common/rle.hpp"
+#include "golx/common/types.hpp"
+#include "golx/core/apgcode.hpp"
+#include "golx/core/bit_sim.hpp"
+#include "golx/engines/react_engine.hpp"
+#include "golx/engines/ship_engine.hpp"
+#include "golx/engines/soup_engine.hpp"
+#include "golx/rules/rule_compiler.hpp"
+#include "golx/rules/rule_ir.hpp"
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond)                                                                      \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << ": " #cond << "\n"; \
+            ++g_failures;                                                                \
+        }                                                                                \
+    } while (0)
+
+std::string encode_map(const std::array<uint8_t, 512>& lut) {
+    static constexpr char kB64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out = "MAP";
+    for (int ch = 0; ch < 86; ++ch) {
+        int val = 0;
+        for (int b = 0; b < 6; ++b) {
+            int map_idx = ch * 6 + b;
+            int bit = 0;
+            if (map_idx < 512) {
+                uint16_t c = static_cast<uint16_t>((map_idx >> 4) & 1);
+                uint16_t hi = static_cast<uint16_t>((map_idx >> 5) & 0xF);
+                uint16_t lo = static_cast<uint16_t>(map_idx & 0xF);
+                uint16_t idx = static_cast<uint16_t>((c << 8) | (hi << 4) | lo);
+                bit = lut[idx] & 1u;
+            }
+            val = (val << 1) | bit;
+        }
+        out.push_back(kB64[val]);
+    }
+    return out;
+}
+
+bool verify_ship_record(const golx::SearchRecord& rec, const golx::CompiledRule& cr) {
+    using namespace golx;
+    if (rec.rle.empty() || rec.period <= 0 || (rec.dx == 0 && rec.dy == 0)) return false;
+    Pattern2D pat = parse_rle(rec.rle);
+    if (pat.cells.empty()) return false;
+
+    SparseTileGrid grid(&cr);
+    grid.load_pattern(pat, 0, 0);
+    int64_t x0 = 0, y0 = 0;
+    Pattern2D p0 = grid.to_pattern(&x0, &y0);
+
+    for (int t = 1; t < rec.period; ++t) {
+        grid.step(1);
+        int64_t xt = 0, yt = 0;
+        Pattern2D pt = grid.to_pattern(&xt, &yt);
+        if (pt.cells.empty() || pt.cells == p0.cells) return false;
+    }
+    grid.step(1);
+    int64_t xp = 0, yp = 0;
+    Pattern2D pp = grid.to_pattern(&xp, &yp);
+    return pp.cells == p0.cells && (xp - x0) == rec.dx && (yp - y0) == rec.dy;
+}
+
+void test_soup_engine() {
+    using namespace golx;
+
+    const RuleSpec life = parse_rule("B3/S23");
+    const CompiledRule cr_life(life);
+
+    SoupConfig cfg1;
+    cfg1.soups = 200;
+    cfg1.seed = "engine_test_";
+    cfg1.symmetry = "C1";
+    cfg1.threads = 1;
+    cfg1.sample_count = 10;
+
+    SoupResult r1 = run_soup_search(cfg1, life, cr_life);
+    CHECK(r1.soups_completed == 200);
+    CHECK(r1.total_objects > 0);
+    CHECK(r1.census.count("xs4_33") > 0 || r1.census.count("xp2_7") > 0);
+    CHECK(r1.sample_indices.size() == 10);
+
+    // Determinism across thread counts
+    SoupConfig cfg2 = cfg1;
+    cfg2.threads = 2;
+    SoupResult r2 = run_soup_search(cfg2, life, cr_life);
+    CHECK(r2.soups_completed == 200);
+    CHECK(r1.census == r2.census);
+
+    // INT tlife soup census
+    const RuleSpec tlife = parse_rule("B3/S2-i34q");
+    const CompiledRule cr_tlife(tlife);
+    SoupConfig cfg_int;
+    cfg_int.soups = 100;
+    cfg_int.seed = "int_soup_";
+    cfg_int.symmetry = "C1";
+    cfg_int.threads = 2;
+    cfg_int.sample_count = 5;
+    SoupResult r_int = run_soup_search(cfg_int, tlife, cr_tlife);
+    CHECK(r_int.soups_completed == 100);
+    CHECK(r_int.total_objects > 0);
+    CHECK(!r_int.census.empty());
+}
+
+void test_ship_engine() {
+    using namespace golx;
+
+    const RuleSpec life = parse_rule("B3/S23");
+    const CompiledRule cr_life(life);
+
+    // 1. c/4d glider in B3/S23
+    {
+        ShipConfig cfg;
+        cfg.velocity = parse_velocity("c/4d");
+        cfg.sym = ShipSymmetry::C1;
+        cfg.width = 3;
+        cfg.max_width = 5;
+        cfg.lookahead = 3;
+        cfg.threads = 2;
+        cfg.max_solutions = 1;
+        cfg.max_time_sec = 10.0;
+
+        ShipResult res = run_ship_search(cfg, life, cr_life);
+        CHECK(!res.records.empty());
+        if (!res.records.empty()) {
+            CHECK(verify_ship_record(res.records[0], cr_life));
+        }
+    }
+
+    // 2. c/3 orthogonal Turtle in B3/S23 (--sym even)
+    {
+        ShipConfig cfg;
+        cfg.velocity = parse_velocity("c/3");
+        cfg.sym = ShipSymmetry::Even;
+        cfg.width = 8;
+        cfg.max_width = 10;
+        cfg.lookahead = 3;
+        cfg.threads = 4;
+        cfg.max_solutions = 1;
+        cfg.max_time_sec = 20.0;
+
+        ShipResult res = run_ship_search(cfg, life, cr_life);
+        CHECK(!res.records.empty());
+        if (!res.records.empty()) {
+            CHECK(res.records[0].period == 3);
+            CHECK(verify_ship_record(res.records[0], cr_life));
+        }
+    }
+
+    // 3. INT rule (B3/S2-i34q) c/5 orthogonal spaceship
+    {
+        const RuleSpec tlife = parse_rule("B3/S2-i34q");
+        const CompiledRule cr_tlife(tlife);
+        ShipConfig cfg;
+        cfg.velocity = parse_velocity("c/5");
+        cfg.sym = ShipSymmetry::C1;
+        cfg.width = 3;
+        cfg.max_width = 5;
+        cfg.lookahead = 3;
+        cfg.threads = 2;
+        cfg.max_solutions = 1;
+        cfg.max_time_sec = 10.0;
+
+        ShipResult res = run_ship_search(cfg, tlife, cr_tlife);
+        CHECK(!res.records.empty());
+        if (!res.records.empty()) {
+            CHECK(res.records[0].period == 5);
+            CHECK(verify_ship_record(res.records[0], cr_tlife));
+        }
+    }
+
+    // 4. Non-isotropic MAP rule: verify velocity orientation is preserved (not rotated across disallowed D8 ops)
+    {
+        // Start from B3/S23, break all D8 symmetries except identity by toggling a 7-neighbor birth bit
+        // that never occurs in a glider.
+        std::array<uint8_t, 512> asym_lut = life.lut;
+        // 7 neighbors: c=0, se=0 (mask9 = 0b011111110) -> breaks rot90/rot180/flip_h/flip_v/flip_diag/flip_anti!
+        asym_lut[0x0FE] = 1;
+        const RuleSpec asym = parse_rule(encode_map(asym_lut));
+        CHECK(!asym.sym.is_isotropic && !asym.sym.rot90 && !asym.sym.flip_h && !asym.sym.flip_v);
+        const CompiledRule cr_asym(asym);
+
+        ShipConfig cfg;
+        cfg.velocity = Velocity{1, 1, 4};  // exact (+1, +1)/4
+        cfg.sym = ShipSymmetry::C1;
+        cfg.width = 3;
+        cfg.max_width = 5;
+        cfg.lookahead = 3;
+        cfg.threads = 1;
+        cfg.max_solutions = 1;
+        cfg.max_time_sec = 10.0;
+
+        ShipResult res = run_ship_search(cfg, asym, cr_asym);
+        CHECK(res.velocity.dx == 1 && res.velocity.dy == 1 && res.velocity.period == 4);
+        CHECK(!res.records.empty());
+        if (!res.records.empty()) {
+            CHECK(res.records[0].dx == 1 && res.records[0].dy == 1 && res.records[0].period == 4);
+            CHECK(verify_ship_record(res.records[0], cr_asym));
+        }
+    }
+}
+
+void test_react_engine() {
+    using namespace golx;
+    const RuleSpec life = parse_rule("B3/S23");
+    const CompiledRule cr_life(life);
+
+    // 1. Classic drifter mode (stillater, --complete 0 and --complete 1)
+    {
+        ReactConfig cfg;
+        cfg.mode = ReactMode::Drifter;
+        cfg.classic_mode = true;
+        cfg.input_text =
+            "c3\n"
+            "h3\n"
+            "w3\n"
+            "skipstable\n"
+            "skipfizzle\n"
+            "r40 40\n"
+            "ooo\n"
+            ".1.\n"
+            "ooo!\n";
+        cfg.complete_background = false;
+        cfg.max_outcomes = 4;
+        cfg.max_time_sec = 10.0;
+
+        ReactResult r_partial = run_react_search(cfg, life, cr_life);
+        CHECK(!r_partial.records.empty());
+
+        cfg.complete_background = true;
+        cfg.drop_incomplete = true;
+        ReactResult r_comp = run_react_search(cfg, life, cr_life);
+        CHECK(!r_comp.records.empty());
+        for (const auto& rec : r_comp.records) {
+            if (!rec.completed) continue;
+            Pattern2D p = parse_rle(rec.rle);
+            CHECK(!p.cells.empty());
+            if (rec.period > 0) {
+                SparseTileGrid g(&cr_life);
+                g.load_pattern(p);
+                auto info = g.detect_period_or_ship(cr_life, rec.period + 2, rec.period + 2);
+                CHECK(info.periodic && info.period == rec.period);
+            }
+        }
+    }
+
+    // 2. INT rule B3/S23-a5 spark oscillators
+    {
+        const RuleSpec a5 = parse_rule("B3/S23-a5");
+        const CompiledRule cr_a5(a5);
+        ReactConfig cfg;
+        cfg.mode = ReactMode::Drifter;
+        cfg.input_text = "x = 1, y = 1, rule = LifeHistory\nC!\n";
+        cfg.max_changed = 6;
+        cfg.max_width = 4;
+        cfg.max_height = 4;
+        cfg.max_gen = 60;
+        cfg.complete_background = true;
+        cfg.max_outcomes = 4;
+        cfg.max_time_sec = 10.0;
+
+        ReactResult res = run_react_search(cfg, a5, cr_a5);
+        CHECK(res.nodes_explored > 0);
+        CHECK(!res.records.empty());
+    }
+
+    // 3. Catalyst placement mode: glider + eater1
+    {
+        ReactConfig cfg;
+        cfg.mode = ReactMode::Catalyst;
+        cfg.input_text = "x = 3, y = 3, rule = B3/S23\nbo$2bo$3o!\n";
+        cfg.catalysts_text = "#N eater1\nx = 4, y = 4, rule = B3/S23\n2o$obo$2bo$2b2o!\n";
+        cfg.max_changed = 24;
+        cfg.max_width = 24;
+        cfg.max_height = 24;
+        cfg.max_gen = 40;
+        cfg.max_restore_gen = 40;
+        cfg.max_outcomes = 2;
+        cfg.max_time_sec = 10.0;
+
+        ReactResult res = run_react_search(cfg, life, cr_life);
+        CHECK(!res.records.empty());
+        if (!res.records.empty()) {
+            CHECK(res.records[0].completed);
+            Pattern2D pat = parse_rle(res.records[0].rle);
+            CHECK(pat.cells.size() == 12);  // 5 (glider) + 7 (eater1)
+        }
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_soup_engine();
+    test_ship_engine();
+    test_react_engine();
+    if (g_failures == 0) {
+        std::cout << "[test_engines] ALL TESTS PASSED\n";
+        return 0;
+    }
+    std::cerr << "[test_engines] " << g_failures << " FAILURES\n";
+    return 1;
+}

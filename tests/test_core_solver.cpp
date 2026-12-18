@@ -1,0 +1,307 @@
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "golx/common/cpu_features.hpp"
+#include "golx/common/hashsoup.hpp"
+#include "golx/common/rle.hpp"
+#include "golx/common/types.hpp"
+#include "golx/core/apgcode.hpp"
+#include "golx/core/bit_sim.hpp"
+#include "golx/rules/rule_compiler.hpp"
+#include "golx/rules/rule_ir.hpp"
+#include "golx/solver/mini_cdcl.hpp"
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond)                                                                      \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << ": " #cond << "\n"; \
+            ++g_failures;                                                                \
+        }                                                                                \
+    } while (0)
+
+std::string encode_map(const std::array<uint8_t, 512>& lut) {
+    static constexpr char kB64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out = "MAP";
+    for (int ch = 0; ch < 86; ++ch) {
+        int val = 0;
+        for (int b = 0; b < 6; ++b) {
+            int map_idx = ch * 6 + b;
+            int bit = 0;
+            if (map_idx < 512) {
+                uint16_t c = static_cast<uint16_t>((map_idx >> 4) & 1);
+                uint16_t hi = static_cast<uint16_t>((map_idx >> 5) & 0xF);
+                uint16_t lo = static_cast<uint16_t>(map_idx & 0xF);
+                uint16_t idx = static_cast<uint16_t>((c << 8) | (hi << 4) | lo);
+                bit = lut[idx] & 1u;
+            }
+            val = (val << 1) | bit;
+        }
+        out.push_back(kB64[val]);
+    }
+    return out;
+}
+
+void test_hashsoup_parity() {
+    using namespace golx;
+
+    // Cross-checked against independent Python Catagolue SHA-256 hashsoup("k_test0", "C1")
+    const SoupSeed s_c1 = hashsoup("k_test0", "C1");
+    CHECK(s_c1.width == 16 && s_c1.height == 16);
+    static constexpr uint64_t kExpectedC1[16] = {
+        0x7828, 0xdbdc, 0x977c, 0x9d5b, 0x3003, 0xfb5d, 0x8a7b, 0xaaf3,
+        0x2d06, 0xdd34, 0xccd2, 0x71a4, 0xa113, 0x8333, 0x284f, 0x3db2,
+    };
+    int pop = 0;
+    for (int y = 0; y < 16; ++y) {
+        CHECK(s_c1.rows[static_cast<size_t>(y)] == kExpectedC1[y]);
+        pop += std::popcount(s_c1.rows[static_cast<size_t>(y)]);
+    }
+    CHECK(pop == 131);
+
+    // D2_+1: 16 wide x 31 tall, vertical reflection symmetry around row 15
+    const SoupSeed s_d2 = hashsoup("k_test0", "D2_+1");
+    CHECK(s_d2.width == 16 && s_d2.height == 31);
+    for (int y = 0; y < 31; ++y) {
+        CHECK(s_d2.rows[static_cast<size_t>(y)] == s_d2.rows[static_cast<size_t>(30 - y)]);
+    }
+
+    // D4_+1: 31 wide x 31 tall, horizontal and vertical reflection symmetry
+    const SoupSeed s_d4 = hashsoup("k_test0", "D4_+1");
+    CHECK(s_d4.width == 31 && s_d4.height == 31);
+    for (int y = 0; y < 31; ++y) {
+        uint64_t row = s_d4.rows[static_cast<size_t>(y)];
+        CHECK(row == s_d4.rows[static_cast<size_t>(30 - y)]);
+        for (int x = 0; x < 31; ++x) {
+            bool b_left = ((row >> x) & 1ULL) != 0;
+            bool b_right = ((row >> (30 - x)) & 1ULL) != 0;
+            CHECK(b_left == b_right);
+        }
+    }
+}
+
+void test_batch_grid_8x64() {
+    using namespace golx;
+    const CpuFeatures cpu = detect_cpu_features();
+    const RuleSpec life = parse_rule("B3/S23");
+    const CompiledRule cr_life(life, cpu);
+
+    const Pattern2D block = parse_rle("2o$2o!");
+    const Pattern2D blinker = parse_rle("3o!");
+    const Pattern2D glider = parse_rle("bo$2bo$3o!");
+    const Pattern2D lwss = parse_rle("bo2bo$o$o3bo$4o!");
+
+    BatchGrid8x64 bg;
+    bg.clear();
+    bg.load_pattern(0, block, true);
+    bg.load_pattern(1, blinker, true);
+    bg.load_pattern(2, glider, true);
+    bg.load_pattern(3, lwss, true);
+    bg.load_seed(4, hashsoup("batch_test", "C1"));
+    // Lane 5: empty
+    bg.set_lane_active(5, true);
+    // Lane 6: border touching at (0, 10)
+    Pattern2D border_pat;
+    border_pat.width = 2;
+    border_pat.height = 2;
+    border_pat.cells = {{0, 10}, {1, 10}, {0, 11}, {1, 11}};
+    bg.load_pattern(6, border_pat, false);
+    // Lane 7: inactive
+    bg.set_lane_active(7, false);
+
+    bg.step(cr_life, cpu, 2);
+    uint8_t p2 = 0, border = 0, empty = 0;
+    bg.check_status(p2, border, empty);
+    CHECK((p2 & (1u << 0)) != 0);     // block p1 -> p2 stable
+    CHECK((p2 & (1u << 1)) != 0);     // blinker p2 -> p2 stable
+    CHECK((p2 & (1u << 2)) == 0);     // glider moves
+    CHECK((empty & (1u << 5)) != 0);  // lane 5 empty
+    CHECK((border & (1u << 6)) != 0); // lane 6 touches border
+
+    // Also test tlife (B3/S2-i34q) T-tetromino c/5 in BatchGrid8x64
+    const RuleSpec tlife = parse_rule("B3/S2-i34q");
+    const CompiledRule cr_tlife(tlife, cpu);
+    bg.clear();
+    const Pattern2D t_ship = parse_rle("3o$bo!");
+    bg.load_pattern(0, t_ship, true);
+    int min_x0 = 0, min_y0 = 0;
+    Pattern2D p0 = bg.to_pattern(0, &min_x0, &min_y0);
+    bg.step(cr_tlife, cpu, 5);
+    int min_x5 = 0, min_y5 = 0;
+    Pattern2D p5 = bg.to_pattern(0, &min_x5, &min_y5);
+    CHECK(p0.cells == p5.cells);
+    CHECK(min_x5 - min_x0 == 0 && min_y5 - min_y0 == 1);
+}
+
+void test_sparse_tile_grid_and_components() {
+    using namespace golx;
+    const RuleSpec life = parse_rule("B3/S23");
+    const CompiledRule cr_life(life);
+
+    // Place glider at (30, 30) so it crosses tile seam (31 -> 32) and negative-to-positive seams
+    const Pattern2D glider = parse_rle("bo$2bo$3o!");
+    SparseTileGrid grid(&cr_life);
+    grid.load_pattern(glider, 30, 30);
+    auto info_g = grid.detect_period_or_ship(cr_life, 64, 64);
+    CHECK(info_g.periodic && info_g.period == 4 && info_g.dx == 1 && info_g.dy == 1);
+
+    // Step across tile boundary for 100 gens -> should shift (+25, +25)
+    grid.clear();
+    grid.load_pattern(glider, -3, -3);
+    grid.step(100);
+    int64_t mx = 0, my = 0;
+    Pattern2D after100 = grid.to_pattern(&mx, &my);
+    CHECK(after100.cells == glider.cells);
+    CHECK(mx == 22 && my == 22);
+
+    // LWSS across negative tile coords
+    const Pattern2D lwss = parse_rle("bo2bo$o$o3bo$4o!");
+    grid.clear();
+    grid.load_pattern(lwss, -1, -1);
+    auto info_l = grid.detect_period_or_ship(cr_life, 64, 64);
+    CHECK(info_l.periodic && info_l.period == 4 && info_l.dx == -2 && info_l.dy == 0);
+
+    // Pulsar p=3
+    const Pattern2D pulsar = parse_rle(
+        "2b3o3b3o2b2$o4bobo4bo$o4bobo4bo$o4bobo4bo$2b3o3b3o2b2$"
+        "2b3o3b3o2b$o4bobo4bo$o4bobo4bo$o4bobo4bo2$2b3o3b3o!");
+    grid.clear();
+    grid.load_pattern(pulsar, 0, 0);
+    auto info_p = grid.detect_period_or_ship(cr_life, 64, 64);
+    CHECK(info_p.periodic && info_p.period == 3 && info_p.dx == 0 && info_p.dy == 0);
+
+    // tlife T-tetromino c/5
+    const RuleSpec tlife = parse_rule("B3/S2-i34q");
+    const CompiledRule cr_tlife(tlife);
+    SparseTileGrid tgrid(&cr_tlife);
+    tgrid.load_pattern(parse_rle("3o$bo!"), 0, 0);
+    auto info_t = tgrid.detect_period_or_ship(cr_tlife, 64, 64);
+    CHECK(info_t.periodic && info_t.period == 5 && info_t.dx == 0 && info_t.dy == 1);
+
+    // Moore halo component separation (<= 2 Chebyshev)
+    Pattern2D two_sep;
+    two_sep.cells = {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {4, 0}, {5, 0}, {4, 1}, {5, 1}};
+    CHECK(extract_moore_components(two_sep).size() == 2);
+
+    Pattern2D two_halo_touch;
+    two_halo_touch.cells = {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {3, 0}, {4, 0}, {3, 1}, {4, 1}};
+    auto comps = extract_moore_components(two_halo_touch);
+    CHECK(comps.size() == 1);
+    auto split = split_pseudo_components(comps[0].pattern, life, &cr_life, 64);
+    CHECK(split.size() == 2);
+}
+
+void test_apgcode_and_fast_cache() {
+    using namespace golx;
+    const RuleSpec life = parse_rule("B3/S23");
+    const CompiledRule cr_life(life);
+
+    CHECK(encode_apgcode(parse_rle("2o$2o!"), cr_life) == "xs4_33");
+    CHECK(encode_apgcode(parse_rle("3o!"), cr_life) == "xp2_7");
+    CHECK(encode_apgcode(parse_rle("bo$2bo$3o!"), cr_life) == "xq4_153");
+    CHECK(encode_apgcode(parse_rle("bo2bo$o$o3bo$4o!"), cr_life) == "xq4_6frc");
+    CHECK(encode_apgcode(parse_rle("b2o$o2bo$b2o!"), cr_life) == "xs6_696");
+    CHECK(encode_apgcode(parse_rle("bo$obo$obo$bo!"), cr_life) == "xs6_696" ||
+          encode_apgcode(parse_rle("2o$obo$bo!"), cr_life) == "xs5_253");
+
+    // Symmetry-gated Wechsler encoding on non-isotropic MAP rule
+    std::array<uint8_t, 512> asym_lut{};
+    asym_lut[1] = 1;  // breaks flip_h
+    const RuleSpec asym = parse_rule(encode_map(asym_lut));
+    CHECK(!asym.sym.flip_h && !asym.sym.is_isotropic);
+    Pattern2D pat_l = parse_rle("o$o$2o!");
+    Pattern2D pat_r = parse_rle("bo$bo$2o!");
+    CHECK(encode_wechsler(pat_l, life.sym) == encode_wechsler(pat_r, life.sym));
+    CHECK(encode_wechsler(pat_l, asym.sym) != encode_wechsler(pat_r, asym.sym));
+
+    // FastAshCache hit/miss test
+    FastAshCache cache(1024);
+    cache.preseed(life, &cr_life);
+    const Pattern2D block = parse_rle("2o$2o!");
+    const Pattern2D blinker = parse_rle("3o!");
+    CHECK(cache.get_or_encode(block, life, &cr_life) == "xs4_33");
+    CHECK(cache.get_or_encode(blinker, life, &cr_life) == "xp2_7");
+    CHECK(cache.hits() >= 2);
+}
+
+void test_mini_cdcl_and_cell_encoder() {
+    using namespace golx;
+
+    // Basic incremental assumption solving & reset
+    MiniCDCL sat(3);
+    sat.add_clause({1, 2});
+    sat.add_clause({-1, 3});
+    sat.add_clause({-2, -3});
+    CHECK(sat.solve());
+    CHECK(sat.solve({1}));
+    CHECK(sat.value(3) == 1);
+    CHECK(sat.value(2) == -1);
+    CHECK(!sat.solve({1, 2}));
+    CHECK(sat.solve({-1}));
+
+    sat.reset(2);
+    sat.add_clause({1});
+    sat.add_clause({-1});
+    CHECK(!sat.solve());
+
+    // Verify CellTransitionEncoder on B3/S23 (prime implicants) AND dense XOR MAP (Tseitin CNF)
+    std::array<uint8_t, 512> xor_lut{};
+    for (uint16_t m = 1; m < 512; ++m) {
+        xor_lut[m] = static_cast<uint8_t>(std::popcount(m) & 1);
+    }
+
+    const std::vector<RuleSpec> enc_rules = {
+        parse_rule("B3/S23"),
+        parse_rule("B3/S2-i34q"),
+        parse_rule(encode_map(xor_lut)),
+    };
+
+    for (const RuleSpec& spec : enc_rules) {
+        const CompiledRule cr(spec);
+        if (spec.kind == RuleKind::GeneralMAP) {
+            CHECK(cr.tri_tables().use_tseitin_cnf());
+        }
+        CellTransitionEncoder enc(cr);
+        MiniCDCL s(10);
+        std::array<int, 9> in_vars{1, 2, 3, 4, 5, 6, 7, 8, 9};
+        enc.encode(s, in_vars, 10);
+
+        for (uint16_t m = 0; m < 512; ++m) {
+            std::vector<int> assump;
+            assump.reserve(10);
+            for (int k = 0; k < 9; ++k) {
+                assump.push_back(((m >> k) & 1u) ? in_vars[k] : -in_vars[k]);
+            }
+            CHECK(s.solve(assump));
+            int expected = eval_lut(spec, m) ? 1 : -1;
+            CHECK(s.value(10) == expected);
+
+            assump.push_back(expected > 0 ? -10 : 10);
+            CHECK(!s.solve(assump));
+        }
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_hashsoup_parity();
+    test_batch_grid_8x64();
+    test_sparse_tile_grid_and_components();
+    test_apgcode_and_fast_cache();
+    test_mini_cdcl_and_cell_encoder();
+    if (g_failures == 0) {
+        std::cout << "[test_core_solver] ALL TESTS PASSED\n";
+        return 0;
+    }
+    std::cerr << "[test_core_solver] " << g_failures << " FAILURES\n";
+    return 1;
+}
