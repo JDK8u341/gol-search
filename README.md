@@ -199,13 +199,13 @@ printf 'x = 3, y = 1, rule = B3/S23\n3o!\n' | ./build/golx verify --max-gen 128
 ### English
 1. **Unit & Integration Tests**: `ctest --test-dir build --output-on-failure` verifies rule parsing/compilation across `B/S`, 102 Hensel INT classes, and random `MAP` rules, bit-exact AVX-512/AVX2/scalar equivalence, `MiniCDCL`, `apgcode`, and all three engines.
 2. **Independent Oracle Verification**: `python3 tests/verify_results.py --self-test` tests the zero-C++-dependency Python verifier, and `--input <file.json>` validates actual `golx` outputs.
-3. **Controlled Baseline Benchmarks (`B1`–`B7`)**: See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for instructions on cloning/building `apgmera`, `ikpx2`, `dr`, and `drift` (`scripts/setup_baselines.ps1` + `scripts/setup_baselines.sh`) and running reproducible equal-thread (`T=1`, `T=8`) comparisons locally or on a clean cloud instance.
+3. **Controlled Baseline Benchmarks (`B1`–`B7`, commit `aee53cb`)**: See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for setup (`scripts/setup_baselines.{ps1,sh}`) and verified equal-thread measurements on Colab Standard CPU VM (Broadwell AVX2, `T=1,2`) and local Ryzen 7 8745H (Zen 4 AVX-512, `T=1,8`): **`7.09x`–`7.52x`** on INT `soup` (`B2`), **`28.33x`–`59.75x`** on `ship` (`B3`–`B5`), **`1.52x`–`10.65x`** on `B3/S23` `react` (`B6`), **`1.40x`–`3.27x`** on INT `react` (`B7`), and **`1.189x`** (`20k T=8` AVX-512) / **`0.987x`** (`100k T=8` AVX-512) / **`0.824x`–`0.929x`** (`T=1` & Colab AVX2) on `B3/S23` `soup` (`B1`), with **100%** independent verification pass rate.
 4. **Algorithmic Deep Dive**: See [docs/ALGORITHM.md](docs/ALGORITHM.md) for the mathematical and architectural design of all three engines and the universal multi-rule compiler.
 
 ### 中文
 1. **单元与集成测试**：执行 `ctest --test-dir build --output-on-failure` 可验证 `B/S`、全部 102 类 Hensel INT 与随机 `MAP` 规则的解析编译、AVX-512/AVX2/标量逐比特一致性、`MiniCDCL`、`apgcode` 以及三大搜索引擎。
 2. **独立外部验证**：`python3 tests/verify_results.py --self-test` 可运行零 C++ 共享代码的独立 Python 验证器自测；`--input <file.json>` 可对 `golx` 实际输出结果进行 100% 合法性检验。
-3. **受控基线基准测试（`B1`–`B7`）**：请参阅 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) 获取拉取与构建 `apgmera`、`ikpx2`、`dr`、`drift`（`scripts/setup_baselines.ps1` + `scripts/setup_baselines.sh`）以及在本地或干净云实例上复现同线程（`T=1`、`T=8`）对比测试的完整步骤。
+3. **受控基线基准测试（`B1`–`B7`，提交 `aee53cb`）**：请参阅 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) 获取基线拉取编译步骤与 Colab 标准 CPU 虚拟机（Broadwell AVX2，`T=1,2`）及本地 Ryzen 7 8745H（Zen 4 AVX-512，`T=1,8`）实测结果：INT 随机汤（`B2`）**`7.09x`–`7.52x`**、飞船搜索（`B3`–`B5`）**`28.33x`–`59.75x`**、`B3/S23` 局部反应（`B6`）**`1.52x`–`10.65x`**、INT 火花振荡器（`B7`）**`1.40x`–`3.27x`**；`B3/S23` 随机汤（`B1`）在 AVX-512 `T=8` 下达 **`1.189x`**（`20k`）/ **`0.987x`**（`100k`），单线程与 Colab AVX2 下为 **`0.824x`–`0.929x`**，全部输出通过率 **100%**。
 4. **核心算法原理**：请参阅 [docs/ALGORITHM.md](docs/ALGORITHM.md) 了解通用多规则编译器与三大专用引擎的数学建模与数据结构设计。
 
 ---
