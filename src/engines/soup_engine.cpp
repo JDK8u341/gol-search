@@ -1340,10 +1340,28 @@ struct alignas(64) Tile24 {
     uint8_t nbr_nz_mask = 0;
     uint8_t dirty_mask = 0xFFu;
     uint8_t rim_wm = 0;
+    uint8_t dt8_wm = 0xFFu;
     bool active = false;
     bool queued = false;
     bool r1_nz = false;
 };
+
+static constexpr std::array<uint8_t, 256> kDirtyToRim = []() {
+    std::array<uint8_t, 256> lut{};
+    for (int dm = 0; dm < 256; ++dm) {
+        uint8_t r = 0;
+        if (dm & 0x01) r |= 0x0Bu; // NW -> NW,N,W
+        if (dm & 0x02) r |= 0x07u; // N  -> NW,N,NE
+        if (dm & 0x04) r |= 0x16u; // NE -> N,NE,E
+        if (dm & 0x08) r |= 0x29u; // W  -> NW,W,SW
+        if (dm & 0x10) r |= 0x94u; // E  -> NE,E,SE
+        if (dm & 0x20) r |= 0x68u; // SW -> W,SW,S
+        if (dm & 0x40) r |= 0xE0u; // S  -> SW,S,SE
+        if (dm & 0x80) r |= 0xD0u; // SE -> E,S,SE
+        lut[dm] = r;
+    }
+    return lut;
+}();
 
 static inline uint8_t compute_tile24_rim_scalar(const uint32_t row[32], const uint32_t r1[32]) {
     uint32_t or_n = 0, or_s = 0, or_all = 0;
@@ -1615,6 +1633,7 @@ struct FastSparseGrid24 {
             if (or_s != 0)          wm |= (1u << 6);
             if (or_s & 0x0F000000U) wm |= (1u << 7);
             tiles[tid].rim_wm = wm;
+            tiles[tid].dt8_wm = 0xFFu;
 
             const int32_t tx = tiles[tid].tx;
             const int32_t ty = tiles[tid].ty;
@@ -1707,6 +1726,7 @@ struct FastSparseGrid24 {
             if (or_s != 0)          wm |= (1u << 6);
             if (or_s & 0x0F000000U) wm |= (1u << 7);
             tiles[tid].rim_wm = wm;
+            tiles[tid].dt8_wm = 0xFFu;
 
             const int32_t tx = tiles[tid].tx;
             const int32_t ty = tiles[tid].ty;
@@ -1781,15 +1801,11 @@ struct FastSparseGrid24 {
 };
 
 #if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2"), always_inline))
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vpopcntdq,avx2"), always_inline))
 inline bool update_tile24_boundary_avx512(const FastSparseGrid24& g, Tile24& t) {
     const uint8_t dm = t.dirty_mask;
     if (dm == 0) {
-        if (t.pop != 0 || t.r1_nz) return true;
-        if (t.nbr_nz_mask == 0) return false;
-        const __m512i rt = _mm512_load_si512(t.row);
-        const __m512i rb = _mm512_load_si512(t.row + 16);
-        return (_mm512_test_epi32_mask(rt, rt) | _mm512_test_epi32_mask(rb, rb)) != 0;
+        return (t.pop != 0 || t.r1_nz);
     }
 
     if ((dm & 0x18u) == 0) {
@@ -1967,8 +1983,12 @@ inline bool update_tile24_boundary_avx512(const FastSparseGrid24& g, Tile24& t) 
     _mm512_store_si512(t.row + 16, r_bot);
     t.dirty_mask = 0;
 
-    return (t.pop != 0 || t.r1_nz) ||
-           (_mm512_test_epi32_mask(r_top, r_top) | _mm512_test_epi32_mask(r_bot, r_bot)) != 0;
+    if (t.pop != 0 || t.r1_nz) return true;
+    const uint32_t nz = _mm512_test_epi32_mask(r_top, r_top) | _mm512_test_epi32_mask(r_bot, r_bot);
+    if (nz == 0) return false;
+    const uint32_t hpop = static_cast<uint32_t>(_mm512_reduce_add_epi32(
+        _mm512_add_epi32(_mm512_popcnt_epi32(r_top), _mm512_popcnt_epi32(r_bot))));
+    return hpop >= 3;
 }
 
 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2"), always_inline))
@@ -2003,6 +2023,38 @@ inline uint8_t compute_tile24_wm_branchless(__m512i vt, __m512i vb, __m512i mw, 
         if (s_or & 0x0F000000U) wm |= 128u;
     }
     return static_cast<uint8_t>(wm);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2"), always_inline))
+inline uint8_t compute_tile24_dt8_wm_512(__m512i vt, __m512i vb) {
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i mt = _mm512_mask_mov_epi32(zero, 0xFFF0u, vt);
+    const __m512i mb = _mm512_mask_mov_epi32(zero, 0x0FFFu, vb);
+    const __m256i n8 = _mm512_extracti64x4_epi64(mt, 0);
+    const __m256i n8b = _mm512_extracti64x4_epi64(mt, 1);
+    const __m128i n8_or = _mm_or_si128(_mm256_extracti128_si256(n8, 1), _mm256_castsi256_si128(n8b));
+    const __m256i s8a = _mm512_extracti64x4_epi64(mb, 0);
+    const __m256i s8b = _mm512_extracti64x4_epi64(mb, 1);
+    const __m128i s8_or = _mm_or_si128(_mm256_extracti128_si256(s8a, 1), _mm256_castsi256_si128(s8b));
+    const __m512i all512 = _mm512_or_si512(mt, mb);
+    const __m256i all256 = _mm256_or_si256(_mm512_castsi512_si256(all512), _mm512_extracti64x4_epi64(all512, 1));
+    const __m128i all128 = _mm_or_si128(_mm256_castsi256_si128(all256), _mm256_extracti128_si256(all256, 1));
+    const __m128i n2 = _mm_or_si128(n8_or, _mm_srli_si128(n8_or, 8));
+    const uint32_t nw = static_cast<uint32_t>(_mm_cvtsi128_si32(n2) | _mm_extract_epi32(n2, 1));
+    const __m128i s2 = _mm_or_si128(s8_or, _mm_srli_si128(s8_or, 8));
+    const uint32_t sw = static_cast<uint32_t>(_mm_cvtsi128_si32(s2) | _mm_extract_epi32(s2, 1));
+    const __m128i a2 = _mm_or_si128(all128, _mm_srli_si128(all128, 8));
+    const uint32_t aw = static_cast<uint32_t>(_mm_cvtsi128_si32(a2) | _mm_extract_epi32(a2, 1));
+    uint8_t wm = 0;
+    if (nw & 0x00000FF0U) wm |= (1u << 0);
+    if (nw != 0)           wm |= (1u << 1);
+    if (nw & 0x0FF00000U) wm |= (1u << 2);
+    if (aw & 0x00000FF0U) wm |= (1u << 3);
+    if (aw & 0x0FF00000U) wm |= (1u << 4);
+    if (sw & 0x00000FF0U) wm |= (1u << 5);
+    if (sw != 0)           wm |= (1u << 6);
+    if (sw & 0x0FF00000U) wm |= (1u << 7);
+    return wm;
 }
 
 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vpopcntdq,avx2"), always_inline))
@@ -2059,6 +2111,7 @@ inline bool eval_tile24_4gen_inplace_2zmm_avx512(Tile24& __restrict t,
     const __m512i mw = _mm512_set1_epi32(0x000000F0U);
     const __m512i me = _mm512_set1_epi32(0x0F000000U);
     out_dt_wm = compute_tile24_wm_branchless(dt_top, dt_bot, mw, me);
+    t.dt8_wm = compute_tile24_dt8_wm_512(dt_top, dt_bot);
 
     const __m512i c_v3t = _mm512_and_si512(_mm512_maskz_mov_epi32(0xFFF0u, v3_top), mask24);
     const __m512i c_v3b = _mm512_and_si512(_mm512_maskz_mov_epi32(0x0FFFu, v3_bot), mask24);
@@ -2169,6 +2222,7 @@ inline void eval_tile24_4gen_inplace_2zmm_pair_avx512(Tile24& __restrict ta,
                  _mm512_mask_test_epi32_mask(0x0FFFu, dt_bot_a, dt_bot_a)) != 0;
     if (out_act_a) {
         out_dt_a = compute_tile24_wm_branchless(dt_top_a, dt_bot_a, mw, me);
+        ta.dt8_wm = compute_tile24_dt8_wm_512(dt_top_a, dt_bot_a);
         const __m512i c_v3t = _mm512_and_si512(_mm512_maskz_mov_epi32(0xFFF0u, v3_top_a), mask24);
         const __m512i c_v3b = _mm512_and_si512(_mm512_maskz_mov_epi32(0x0FFFu, v3_bot_a), mask24);
         _mm512_store_si512(ta.r1, c_v3t);
@@ -2189,6 +2243,7 @@ inline void eval_tile24_4gen_inplace_2zmm_pair_avx512(Tile24& __restrict ta,
                  _mm512_mask_test_epi32_mask(0x0FFFu, dt_bot_b, dt_bot_b)) != 0;
     if (out_act_b) {
         out_dt_b = compute_tile24_wm_branchless(dt_top_b, dt_bot_b, mw, me);
+        tb.dt8_wm = compute_tile24_dt8_wm_512(dt_top_b, dt_bot_b);
         const __m512i c_v3t = _mm512_and_si512(_mm512_maskz_mov_epi32(0xFFF0u, v3_top_b), mask24);
         const __m512i c_v3b = _mm512_and_si512(_mm512_maskz_mov_epi32(0x0FFFu, v3_bot_b), mask24);
         _mm512_store_si512(tb.r1, c_v3t);
@@ -2226,10 +2281,10 @@ inline __m256i b3s23_eval_256(__m256i c, __m256i hsn, __m256i hsc, __m256i hss,
     const __m256i c1a = fa_carry_256(hsn, hsc, hss);
     const __m256i s12 = fa_sum_256(hcn, hcc, hcs);
     const __m256i c12 = fa_carry_256(hcn, hcc, hcs);
-    const __m256i eq1 = _mm256_andnot_si256(c12, _mm256_xor_si256(c1a, s12));
-    const __m256i eq2 = _mm256_or_si256(
-        _mm256_andnot_si256(c12, _mm256_and_si256(c1a, s12)),
-        _mm256_andnot_si256(_mm256_or_si256(c1a, s12), c12));
+    const __m256i x   = _mm256_xor_si256(c1a, s12);
+    const __m256i a   = _mm256_and_si256(c1a, s12);
+    const __m256i eq1 = _mm256_andnot_si256(c12, x);
+    const __m256i eq2 = _mm256_andnot_si256(_mm256_and_si256(c12, x), _mm256_xor_si256(c12, a));
     const __m256i p3  = _mm256_and_si256(b0, eq1);
     const __m256i p4c = _mm256_and_si256(_mm256_andnot_si256(b0, eq2), c);
     return _mm256_or_si256(p3, p4c);
@@ -2312,16 +2367,7 @@ __attribute__((target("avx2")))
 inline bool update_tile24_boundary_avx2(const FastSparseGrid24& g, Tile24& t) {
     const uint8_t dm = t.dirty_mask;
     if (dm == 0) {
-        if (t.pop != 0 || t.r1_nz) return true;
-        if (t.nbr_nz_mask == 0) return false;
-        const __m256i a0 = _mm256_or_si256(
-            _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row)),
-            _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 8)));
-        const __m256i a1 = _mm256_or_si256(
-            _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 16)),
-            _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 24)));
-        const __m256i a = _mm256_or_si256(a0, a1);
-        return !_mm256_testz_si256(a, a);
+        return (t.pop != 0 || t.r1_nz);
     }
 
     if (dm & 0x07u) {
@@ -2466,7 +2512,84 @@ inline uint32_t fold_nz_tile24_avx2(__m256i x0, __m256i x1, __m256i x2, __m256i 
     return _mm256_testz_si256(c, mask24) ? 0u : 1u;
 }
 
-__attribute__((target("avx2,popcnt"), always_inline))
+__attribute__((target("avx2"), always_inline))
+inline uint8_t compute_tile24_wm_ymm(__m256i v0, __m256i v1, __m256i v2, __m256i v3) {
+    const __m128i n4 = _mm256_extracti128_si256(v0, 1);
+    const __m128i s4 = _mm256_castsi256_si128(v3);
+    const __m256i all256 = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
+    const __m128i a4 = _mm_or_si128(_mm256_castsi256_si128(all256), _mm256_extracti128_si256(all256, 1));
+    const __m128i n2 = _mm_or_si128(n4, _mm_shuffle_epi32(n4, 0x4E));
+    const __m128i s2 = _mm_or_si128(s4, _mm_shuffle_epi32(s4, 0x4E));
+    const __m128i a2 = _mm_or_si128(a4, _mm_shuffle_epi32(a4, 0x4E));
+    const uint32_t n_or = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_or_si128(n2, _mm_shuffle_epi32(n2, 0xB1)))) & 0x0FFFFFF0U;
+    const uint32_t s_or = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_or_si128(s2, _mm_shuffle_epi32(s2, 0xB1)))) & 0x0FFFFFF0U;
+    const uint32_t a_or = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_or_si128(a2, _mm_shuffle_epi32(a2, 0xB1)))) & 0x0FFFFFF0U;
+    uint32_t wm = 0;
+    if (n_or != 0) {
+        wm |= 2u;
+        if (n_or & 0x000000F0U) wm |= 1u;
+        if (n_or & 0x0F000000U) wm |= 4u;
+    }
+    if (a_or & 0x000000F0U) wm |= 8u;
+    if (a_or & 0x0F000000U) wm |= 16u;
+    if (s_or != 0) {
+        wm |= 64u;
+        if (s_or & 0x000000F0U) wm |= 32u;
+        if (s_or & 0x0F000000U) wm |= 128u;
+    }
+    return static_cast<uint8_t>(wm);
+}
+
+__attribute__((target("avx2"), always_inline))
+inline uint16_t popcnt_tile24_avx2(__m256i c0, __m256i c1, __m256i c2, __m256i c3, __m256i zero) {
+    const __m256i lut = _mm256_setr_epi8(
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
+    const __m256i lo = _mm256_set1_epi8(0x0F);
+    const __m256i p0 = _mm256_add_epi8(
+        _mm256_shuffle_epi8(lut, _mm256_and_si256(c0, lo)),
+        _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(c0, 4), lo)));
+    const __m256i p1 = _mm256_add_epi8(
+        _mm256_shuffle_epi8(lut, _mm256_and_si256(c1, lo)),
+        _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(c1, 4), lo)));
+    const __m256i p2 = _mm256_add_epi8(
+        _mm256_shuffle_epi8(lut, _mm256_and_si256(c2, lo)),
+        _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(c2, 4), lo)));
+    const __m256i p3 = _mm256_add_epi8(
+        _mm256_shuffle_epi8(lut, _mm256_and_si256(c3, lo)),
+        _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(c3, 4), lo)));
+    const __m256i sum_b = _mm256_add_epi8(_mm256_add_epi8(p0, p1), _mm256_add_epi8(p2, p3));
+    const __m256i sad = _mm256_sad_epu8(sum_b, zero);
+    const __m128i s128 = _mm_add_epi64(_mm256_castsi256_si128(sad), _mm256_extracti128_si256(sad, 1));
+    const __m128i s64 = _mm_add_epi64(s128, _mm_srli_si128(s128, 8));
+    return static_cast<uint16_t>(_mm_cvtsi128_si32(s64));
+}
+
+__attribute__((target("avx2"), always_inline))
+inline uint8_t compute_tile24_dt8_wm_ymm(__m256i r0, __m256i r1, __m256i r2, __m256i r3) {
+    const __m128i n8 = _mm_or_si128(_mm256_extracti128_si256(r0, 1), _mm256_castsi256_si128(r1));
+    const __m128i s8 = _mm_or_si128(_mm256_extracti128_si256(r2, 1), _mm256_castsi256_si128(r3));
+    const __m256i a256 = _mm256_or_si256(_mm256_or_si256(r0, r1), _mm256_or_si256(r2, r3));
+    const __m128i a128 = _mm_or_si128(_mm256_castsi256_si128(a256), _mm256_extracti128_si256(a256, 1));
+    const __m128i n2 = _mm_or_si128(n8, _mm_srli_si128(n8, 8));
+    const uint32_t nw = static_cast<uint32_t>(_mm_cvtsi128_si32(n2) | _mm_extract_epi32(n2, 1));
+    const __m128i s2 = _mm_or_si128(s8, _mm_srli_si128(s8, 8));
+    const uint32_t sw = static_cast<uint32_t>(_mm_cvtsi128_si32(s2) | _mm_extract_epi32(s2, 1));
+    const __m128i a2 = _mm_or_si128(a128, _mm_srli_si128(a128, 8));
+    const uint32_t aw = static_cast<uint32_t>(_mm_cvtsi128_si32(a2) | _mm_extract_epi32(a2, 1));
+    uint8_t wm = 0;
+    if (nw & 0x00000FF0U) wm |= (1u << 0);
+    if (nw != 0)           wm |= (1u << 1);
+    if (nw & 0x0FF00000U) wm |= (1u << 2);
+    if (aw & 0x00000FF0U) wm |= (1u << 3);
+    if (aw & 0x0FF00000U) wm |= (1u << 4);
+    if (sw & 0x00000FF0U) wm |= (1u << 5);
+    if (sw != 0)           wm |= (1u << 6);
+    if (sw & 0x0FF00000U) wm |= (1u << 7);
+    return wm;
+}
+
+__attribute__((target("avx2"), always_inline))
 inline bool eval_tile24_4gen_inplace_4ymm_avx2(Tile24& __restrict t,
                                                uint32_t& any1, uint32_t& any2, uint32_t& any3, uint32_t& any4,
                                                uint8_t& out_dt_wm, uint8_t& out_v4_wm, uint16_t& out_pop) {
@@ -2480,28 +2603,26 @@ inline bool eval_tile24_4gen_inplace_4ymm_avx2(Tile24& __restrict t,
     __m256i r2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 16));
     __m256i r3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 24));
 
-    alignas(32) uint32_t v1_buf[32];
-    alignas(32) uint32_t v2_buf[32];
-    alignas(32) uint32_t v3_buf[32];
+    alignas(32) uint32_t v_buf[32];
 
     // g+1
     b3s23_step32_avx2(r0, r1, r2, r3, zero);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(v1_buf), r0);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(v1_buf + 8), r1);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(v1_buf + 16), r2);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(v1_buf + 24), r3);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(v_buf), r0);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(v_buf + 8), r1);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(v_buf + 16), r2);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(v_buf + 24), r3);
     __m256i dt0 = _mm256_xor_si256(r0, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.r1)));
     __m256i dt1 = _mm256_xor_si256(r1, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.r1 + 8)));
     __m256i dt2 = _mm256_xor_si256(r2, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.r1 + 16)));
     __m256i dt3 = _mm256_xor_si256(r3, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.r1 + 24)));
     any1 |= fold_nz_tile24_avx2(dt0, dt1, dt2, dt3, m_top, m_bot, mask24);
 
-    // g+2
+    // g+2 (kept in u0..u3 registers!)
     b3s23_step32_avx2(r0, r1, r2, r3, zero);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(v2_buf), r0);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(v2_buf + 8), r1);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(v2_buf + 16), r2);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(v2_buf + 24), r3);
+    const __m256i u0 = r0;
+    const __m256i u1 = r1;
+    const __m256i u2 = r2;
+    const __m256i u3 = r3;
     {
         const __m256i d2_0 = _mm256_xor_si256(r0, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row)));
         const __m256i d2_1 = _mm256_xor_si256(r1, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 8)));
@@ -2514,18 +2635,18 @@ inline bool eval_tile24_4gen_inplace_4ymm_avx2(Tile24& __restrict t,
         dt3 = _mm256_or_si256(dt3, d2_3);
     }
 
-    // g+3
+    // g+3 (reuse v_buf to save v3 after computing d3)
     b3s23_step32_avx2(r0, r1, r2, r3, zero);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(v3_buf), r0);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(v3_buf + 8), r1);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(v3_buf + 16), r2);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(v3_buf + 24), r3);
     {
-        const __m256i d3_0 = _mm256_xor_si256(r0, _mm256_load_si256(reinterpret_cast<const __m256i*>(v1_buf)));
-        const __m256i d3_1 = _mm256_xor_si256(r1, _mm256_load_si256(reinterpret_cast<const __m256i*>(v1_buf + 8)));
-        const __m256i d3_2 = _mm256_xor_si256(r2, _mm256_load_si256(reinterpret_cast<const __m256i*>(v1_buf + 16)));
-        const __m256i d3_3 = _mm256_xor_si256(r3, _mm256_load_si256(reinterpret_cast<const __m256i*>(v1_buf + 24)));
+        const __m256i d3_0 = _mm256_xor_si256(r0, _mm256_load_si256(reinterpret_cast<const __m256i*>(v_buf)));
+        const __m256i d3_1 = _mm256_xor_si256(r1, _mm256_load_si256(reinterpret_cast<const __m256i*>(v_buf + 8)));
+        const __m256i d3_2 = _mm256_xor_si256(r2, _mm256_load_si256(reinterpret_cast<const __m256i*>(v_buf + 16)));
+        const __m256i d3_3 = _mm256_xor_si256(r3, _mm256_load_si256(reinterpret_cast<const __m256i*>(v_buf + 24)));
         any3 |= fold_nz_tile24_avx2(d3_0, d3_1, d3_2, d3_3, m_top, m_bot, mask24);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(v_buf), r0);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(v_buf + 8), r1);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(v_buf + 16), r2);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(v_buf + 24), r3);
         dt0 = _mm256_or_si256(dt0, _mm256_xor_si256(r0, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.r1))));
         dt1 = _mm256_or_si256(dt1, _mm256_xor_si256(r1, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.r1 + 8))));
         dt2 = _mm256_or_si256(dt2, _mm256_xor_si256(r2, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.r1 + 16))));
@@ -2534,65 +2655,59 @@ inline bool eval_tile24_4gen_inplace_4ymm_avx2(Tile24& __restrict t,
 
     // g+4
     b3s23_step32_avx2(r0, r1, r2, r3, zero);
-    {
-        const __m256i d4_0 = _mm256_xor_si256(r0, _mm256_load_si256(reinterpret_cast<const __m256i*>(v2_buf)));
-        const __m256i d4_1 = _mm256_xor_si256(r1, _mm256_load_si256(reinterpret_cast<const __m256i*>(v2_buf + 8)));
-        const __m256i d4_2 = _mm256_xor_si256(r2, _mm256_load_si256(reinterpret_cast<const __m256i*>(v2_buf + 16)));
-        const __m256i d4_3 = _mm256_xor_si256(r3, _mm256_load_si256(reinterpret_cast<const __m256i*>(v2_buf + 24)));
-        any4 |= fold_nz_tile24_avx2(d4_0, d4_1, d4_2, d4_3, m_top, m_bot, mask24);
-    }
+    any4 |= fold_nz_tile24_avx2(_mm256_xor_si256(r0, u0), _mm256_xor_si256(r1, u1),
+                                _mm256_xor_si256(r2, u2), _mm256_xor_si256(r3, u3),
+                                m_top, m_bot, mask24);
+
+    const __m256i m0 = _mm256_and_si256(mask24, m_top);
+    const __m256i m3 = _mm256_and_si256(mask24, m_bot);
     const __m256i o0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row));
     const __m256i o1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 8));
     const __m256i o2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 16));
     const __m256i o3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 24));
-    dt0 = _mm256_and_si256(_mm256_or_si256(dt0, _mm256_xor_si256(r0, o0)), _mm256_and_si256(mask24, m_top));
+    dt0 = _mm256_and_si256(_mm256_or_si256(dt0, _mm256_xor_si256(r0, o0)), m0);
     dt1 = _mm256_and_si256(_mm256_or_si256(dt1, _mm256_xor_si256(r1, o1)), mask24);
     dt2 = _mm256_and_si256(_mm256_or_si256(dt2, _mm256_xor_si256(r2, o2)), mask24);
-    dt3 = _mm256_and_si256(_mm256_or_si256(dt3, _mm256_xor_si256(r3, o3)), _mm256_and_si256(mask24, m_bot));
+    dt3 = _mm256_and_si256(_mm256_or_si256(dt3, _mm256_xor_si256(r3, o3)), m3);
 
     const __m256i dt_any = _mm256_or_si256(_mm256_or_si256(dt0, dt1), _mm256_or_si256(dt2, dt3));
     if (_mm256_testz_si256(dt_any, dt_any)) {
         return false;
     }
 
-    alignas(32) uint32_t dt_buf[32];
-    _mm256_store_si256(reinterpret_cast<__m256i*>(dt_buf), dt0);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(dt_buf + 8), dt1);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(dt_buf + 16), dt2);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(dt_buf + 24), dt3);
-    out_dt_wm = compute_tile24_wm_rows(dt_buf);
+    out_dt_wm = compute_tile24_wm_ymm(dt0, dt1, dt2, dt3);
+    t.dt8_wm = compute_tile24_dt8_wm_ymm(dt0, dt1, dt2, dt3);
 
-    const __m256i c3_0 = _mm256_and_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(v3_buf)), _mm256_and_si256(mask24, m_top));
-    const __m256i c3_1 = _mm256_and_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(v3_buf + 8)), mask24);
-    const __m256i c3_2 = _mm256_and_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(v3_buf + 16)), mask24);
-    const __m256i c3_3 = _mm256_and_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(v3_buf + 24)), _mm256_and_si256(mask24, m_bot));
+    const __m256i c3_0 = _mm256_and_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(v_buf)), m0);
+    const __m256i c3_1 = _mm256_and_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(v_buf + 8)), mask24);
+    const __m256i c3_2 = _mm256_and_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(v_buf + 16)), mask24);
+    const __m256i c3_3 = _mm256_and_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(v_buf + 24)), m3);
     _mm256_store_si256(reinterpret_cast<__m256i*>(t.r1), c3_0);
     _mm256_store_si256(reinterpret_cast<__m256i*>(t.r1 + 8), c3_1);
     _mm256_store_si256(reinterpret_cast<__m256i*>(t.r1 + 16), c3_2);
     _mm256_store_si256(reinterpret_cast<__m256i*>(t.r1 + 24), c3_3);
 
-    const __m256i m0 = _mm256_and_si256(mask24, m_top);
-    const __m256i m3 = _mm256_and_si256(mask24, m_bot);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(t.row),      _mm256_or_si256(_mm256_andnot_si256(m0, o0), _mm256_and_si256(r0, m0)));
-    _mm256_store_si256(reinterpret_cast<__m256i*>(t.row + 8),  _mm256_or_si256(_mm256_andnot_si256(mask24, o1), _mm256_and_si256(r1, mask24)));
-    _mm256_store_si256(reinterpret_cast<__m256i*>(t.row + 16), _mm256_or_si256(_mm256_andnot_si256(mask24, o2), _mm256_and_si256(r2, mask24)));
-    _mm256_store_si256(reinterpret_cast<__m256i*>(t.row + 24), _mm256_or_si256(_mm256_andnot_si256(m3, o3), _mm256_and_si256(r3, m3)));
+    const __m256i c4_0 = _mm256_and_si256(r0, m0);
+    const __m256i c4_1 = _mm256_and_si256(r1, mask24);
+    const __m256i c4_2 = _mm256_and_si256(r2, mask24);
+    const __m256i c4_3 = _mm256_and_si256(r3, m3);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(t.row),      _mm256_or_si256(_mm256_andnot_si256(m0, o0), c4_0));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(t.row + 8),  _mm256_or_si256(_mm256_andnot_si256(mask24, o1), c4_1));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(t.row + 16), _mm256_or_si256(_mm256_andnot_si256(mask24, o2), c4_2));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(t.row + 24), _mm256_or_si256(_mm256_andnot_si256(m3, o3), c4_3));
 
-    uint32_t pop_s = 0;
-    for (int y = 4; y < 28; y += 2) {
-        const uint64_t pair = (static_cast<uint64_t>(t.row[y] & 0x0FFFFFF0U) << 32) |
-                              static_cast<uint64_t>(t.row[y + 1] & 0x0FFFFFF0U);
-        pop_s += static_cast<uint32_t>(__builtin_popcountll(pair));
-    }
-    out_pop = static_cast<uint16_t>(pop_s);
+    const uint16_t pop_s = popcnt_tile24_avx2(c4_0, c4_1, c4_2, c4_3, zero);
+    out_pop = pop_s;
     if (pop_s != 0) {
         t.r1_nz = true;
     } else {
         const __m256i c3_any = _mm256_or_si256(_mm256_or_si256(c3_0, c3_1), _mm256_or_si256(c3_2, c3_3));
         t.r1_nz = !_mm256_testz_si256(c3_any, c3_any);
     }
-    t.rim_wm = compute_tile24_rim_scalar(t.row, t.r1);
-    out_v4_wm = (pop_s == 0) ? 0u : (((out_dt_wm & static_cast<uint8_t>(~t.nbr_nz_mask)) != 0) ? compute_tile24_wm_rows(t.row) : 0xFFu);
+    t.rim_wm = compute_tile24_wm_ymm(
+        _mm256_or_si256(c4_0, c3_0), _mm256_or_si256(c4_1, c3_1),
+        _mm256_or_si256(c4_2, c3_2), _mm256_or_si256(c4_3, c3_3));
+    out_v4_wm = (pop_s == 0) ? 0u : (((out_dt_wm & static_cast<uint8_t>(~t.nbr_nz_mask)) != 0) ? compute_tile24_wm_ymm(c4_0, c4_1, c4_2, c4_3) : 0xFFu);
     return true;
 }
 #endif
@@ -4056,15 +4171,16 @@ struct WorkerContext {
             g.pop_hist[g.pop_count++ & 31] = g.live_pop;
             return;
         }
-        const size_t pre_n = g.active_tiles.size();
-        for (size_t i = 0; i < pre_n; ++i) {
+        for (size_t i = 0; i < g.active_tiles.size(); ++i) {
             const uint32_t tid = g.active_tiles[i];
             const uint8_t rw = g.tiles[tid].rim_wm;
             if (rw == 0) continue;
             const int32_t tx = g.tiles[tid].tx;
             const int32_t ty = g.tiles[tid].ty;
-            for (int d = 0; d < 8; ++d) {
-                if ((rw & (1u << d)) == 0) continue;
+            uint32_t m = rw;
+            while (m != 0) {
+                const int d = ctz32(m);
+                m &= (m - 1);
                 const int32_t ni = g.tiles[tid].nbr[d];
                 if (ni >= 0) {
                     if (!g.tiles[static_cast<uint32_t>(ni)].queued) {
@@ -4218,16 +4334,17 @@ struct WorkerContext {
                 finish_stage_b_grid(g, false);
                 continue;
             }
-            // Sound 8-cell rim pre-wake before 8-gen batch
-            const size_t pre_n = g.active_tiles.size();
-            for (size_t i = 0; i < pre_n; ++i) {
+            // Sound transitive 8-cell rim pre-wake before 8-gen batch
+            for (size_t i = 0; i < g.active_tiles.size(); ++i) {
                 const uint32_t tid = g.active_tiles[i];
                 const uint8_t rw = g.tiles[tid].rim_wm;
                 if (rw == 0) continue;
                 const int32_t tx = g.tiles[tid].tx;
                 const int32_t ty = g.tiles[tid].ty;
-                for (int d = 0; d < 8; ++d) {
-                    if ((rw & (1u << d)) == 0) continue;
+                uint32_t m = rw;
+                while (m != 0) {
+                    const int d = ctz32(m);
+                    m &= (m - 1);
                     const int32_t ni = g.tiles[tid].nbr[d];
                     if (ni >= 0) {
                         if (!g.tiles[static_cast<uint32_t>(ni)].queued) {
@@ -4502,6 +4619,7 @@ struct WorkerContext {
                 }
                 t.dirty_mask = 0xFFu;
                 t.rim_wm = compute_tile24_rim_scalar(t.row, t.r1);
+                t.dt8_wm = 0xFFu;
                 for (int d = 0; d < 8; ++d) {
                     const int32_t ni = t.nbr[d];
                     if (ni >= 0) g.tiles[static_cast<uint32_t>(ni)].dirty_mask |= static_cast<uint8_t>(1u << (7 - d));
@@ -4639,6 +4757,7 @@ struct WorkerContext {
             std::memset(t.r1, 0, sizeof(t.r1));
             t.r1_nz = false;
             t.rim_wm = 0;
+            t.dt8_wm = 0;
             t.dirty_mask = 0xFFu;
             for (int d = 0; d < 8; ++d) {
                 const int32_t ni = t.nbr[d];
@@ -4794,15 +4913,16 @@ struct WorkerContext {
     }
 
     void step1_grid24(FastSparseGrid24& g) {
-        const size_t pre_n = g.active_tiles.size();
-        for (size_t i = 0; i < pre_n; ++i) {
+        for (size_t i = 0; i < g.active_tiles.size(); ++i) {
             const uint32_t tid = g.active_tiles[i];
             const uint8_t rw = g.tiles[tid].rim_wm;
             if (rw == 0) continue;
             const int32_t tx = g.tiles[tid].tx;
             const int32_t ty = g.tiles[tid].ty;
-            for (int d = 0; d < 8; ++d) {
-                if ((rw & (1u << d)) == 0) continue;
+            uint32_t m = rw;
+            while (m != 0) {
+                const int d = ctz32(m);
+                m &= (m - 1);
                 const int32_t ni = g.tiles[tid].nbr[d];
                 if (ni >= 0) {
                     if (!g.tiles[static_cast<uint32_t>(ni)].queued) {
@@ -4907,6 +5027,7 @@ struct WorkerContext {
             }
             t.r1_nz = any_r1;
             t.rim_wm = compute_tile24_rim_scalar(t.row, t.r1);
+            t.dt8_wm = 0xFFu;
             if (o.new_pop != 0 || t.r1_nz) {
                 g.mark_next_active(o.tid);
             } else if (!t.queued) {
@@ -5133,16 +5254,18 @@ struct WorkerContext {
                 return;
             }
 
-            // Sound 4-cell rim pre-wake before 4-gen batch
-            const size_t pre_n = g.active_tiles.size();
-            for (size_t i = 0; i < pre_n; ++i) {
+            // Sound transitive 4-cell rim pre-wake before 4-gen batch
+            for (size_t i = 0; i < g.active_tiles.size(); ++i) {
                 const uint32_t tid = g.active_tiles[i];
-                const uint8_t rw = g.tiles[tid].rim_wm;
+                const Tile24& t = g.tiles[tid];
+                const uint8_t rw = t.rim_wm & (t.dt8_wm | kDirtyToRim[t.dirty_mask]);
                 if (rw == 0) continue;
                 const int32_t tx = g.tiles[tid].tx;
                 const int32_t ty = g.tiles[tid].ty;
-                for (int d = 0; d < 8; ++d) {
-                    if ((rw & (1u << d)) == 0) continue;
+                uint32_t m = rw;
+                while (m != 0) {
+                    const int d = ctz32(m);
+                    m &= (m - 1);
                     const int32_t ni = g.tiles[tid].nbr[d];
                     if (ni >= 0) {
                         if (!g.tiles[static_cast<uint32_t>(ni)].queued) {
@@ -5387,7 +5510,7 @@ struct WorkerContext {
             }
         }
 
-        const int eff_a2_max = std::min(cfg.max_gen, std::max(cfg.stage_a_max_gen, 320));
+        const int eff_a2_max = std::min(cfg.max_gen, (cfg.stage_a_max_gen >= 256) ? 512 : cfg.stage_a_max_gen);
         constexpr uint64_t kLeftBorderMask  = 0x0000000000000003ULL;
         constexpr uint64_t kRightBorderMask = 0xC000000000000000ULL;
 
@@ -5468,7 +5591,7 @@ struct WorkerContext {
 
                     if (p2_eq && !border) {
                         ++stage_a_stabilized;
-                        if (lane_steps[l] >= 2) {
+                        if (lane_steps[l] >= 1) {
                             uint64_t diff_odd = 0;
                             for (int y = sy0; y <= sy1; ++y) {
                                 diff_odd |= (p1[y * 16 + l] ^ p3[y * 16 + l]) |
@@ -5509,7 +5632,12 @@ struct WorkerContext {
                                 }
                                 extract_ash_64x64(rows64, lane_soup[l], true);
                             } else {
-                                stage_b_grid24.load_128x128(cl_out, cr_out, nullptr, nullptr, lane_gen[l], lane_soup[l]);
+                                uint64_t pl_out[128], pr_out[128];
+                                for (int y = 0; y < 128; ++y) {
+                                    pl_out[y] = p1[y * 16 + l];
+                                    pr_out[y] = p1[y * 16 + 8 + l];
+                                }
+                                stage_b_grid24.load_128x128(cl_out, cr_out, pl_out, pr_out, lane_gen[l], lane_soup[l]);
                                 for (uint32_t tid : stage_b_grid24.active_tiles) {
                                     stage_b_grid24.tiles[tid].active = false;
                                 }

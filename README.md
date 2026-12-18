@@ -207,3 +207,14 @@ printf 'x = 3, y = 1, rule = B3/S23\n3o!\n' | ./build/golx verify --max-gen 128
 2. **独立外部验证**：`python3 tests/verify_results.py --self-test` 可运行零 C++ 共享代码的独立 Python 验证器自测；`--input <file.json>` 可对 `golx` 实际输出结果进行 100% 合法性检验。
 3. **受控基线基准测试（`B1`–`B7`）**：请参阅 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) 获取拉取与构建 `apgmera`、`ikpx2`、`dr`、`drift`（`scripts/setup_baselines.ps1` + `scripts/setup_baselines.sh`）以及在本地或干净云实例上复现同线程（`T=1`、`T=8`）对比测试的完整步骤。
 4. **核心算法原理**：请参阅 [docs/ALGORITHM.md](docs/ALGORITHM.md) 了解通用多规则编译器与三大专用引擎的数学建模与数据结构设计。
+
+---
+
+## 6. License / 开源协议
+
+### English
+`golx` (`gol_search`) is released under the **Apache License, Version 2.0**. See the [LICENSE](LICENSE) file in the repository root for full terms and conditions.
+
+### 中文
+`golx`（`gol_search`）基于 **Apache License 2.0** 协议开源发布，完整授权条款请参阅仓库根目录下的 [LICENSE](LICENSE) 文件。
+

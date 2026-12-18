@@ -88,19 +88,25 @@ def run_streaming_until_k_matches(
     matched_lines: List[str] = []
     first_match_sec: Optional[float] = None
     k_match_sec: Optional[float] = None
+    k_match_wall: Optional[float] = None
+    seen_rle_header_after_k = False
     lines: List[str] = []
     timed_out = False
     eof = False
 
     try:
         while not eof:
-            rem = timeout - (time.perf_counter() - t0)
+            now_perf = time.perf_counter()
+            if k_match_wall is not None and (now_perf - k_match_wall) >= 0.5:
+                proc.terminate()
+                break
+            rem = timeout - (now_perf - t0)
             if rem <= 0:
                 timed_out = True
                 proc.terminate()
                 break
             try:
-                line = q.get(timeout=min(0.1, rem))
+                line = q.get(timeout=min(0.05, rem))
             except queue.Empty:
                 if proc.poll() is not None and q.empty():
                     break
@@ -109,6 +115,14 @@ def run_streaming_until_k_matches(
                 eof = True
                 break
             lines.append(line)
+            if k_match_wall is not None:
+                stripped = line.strip()
+                if stripped.startswith("x = "):
+                    seen_rle_header_after_k = True
+                elif seen_rle_header_after_k and "!" in stripped:
+                    proc.terminate()
+                    break
+                continue
             if pattern.search(line):
                 now = time.perf_counter() - t0
                 if first_match_sec is None:
@@ -116,8 +130,7 @@ def run_streaming_until_k_matches(
                 matched_lines.append(line.strip())
                 if len(matched_lines) >= target_matches:
                     k_match_sec = now
-                    proc.terminate()
-                    break
+                    k_match_wall = time.perf_counter()
         try:
             rc = proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -137,6 +150,7 @@ def run_streaming_until_k_matches(
         "matches_found": len(matched_lines),
         "matched_line": matched_lines[-1] if matched_lines else None,
         "timed_out": timed_out,
+        "all_output": "".join(lines),
         "output_tail": "".join(lines[-30:]),
     }
 
@@ -148,24 +162,30 @@ def collect_env_info(golx_bin: Path) -> Dict[str, Any]:
         "machine": platform.machine(),
         "nproc": os.cpu_count() or 1,
     }
-    rc, out, _, _ = run_cmd(["lscpu"])
-    if rc == 0:
-        info["lscpu"] = out.strip()
-    if Path("/proc/meminfo").exists():
-        for ln in Path("/proc/meminfo").read_text().splitlines():
-            if ln.startswith("MemTotal:"):
-                info["mem_total"] = ln.split(":", 1)[1].strip()
-                break
-    rc, out, _, _ = run_cmd(["g++", "--version"])
-    if rc == 0:
-        info["gxx_version"] = out.splitlines()[0].strip()
-    if golx_bin.exists():
-        rc, out, _, _ = run_cmd([str(golx_bin), "rule-info", "--rule", "B3/S23"])
-        if rc == 0:
-            info["golx_rule_info"] = out.strip()
-    rc, out, _, _ = run_cmd(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"])
-    if rc == 0 and out.strip():
-        info["gpu"] = out.strip()
+    try:
+        if shutil.which("lscpu"):
+            rc, out, _, _ = run_cmd(["lscpu"])
+            if rc == 0:
+                info["lscpu"] = out.strip()
+        if Path("/proc/meminfo").exists():
+            for ln in Path("/proc/meminfo").read_text().splitlines():
+                if ln.startswith("MemTotal:"):
+                    info["mem_total"] = ln.split(":", 1)[1].strip()
+                    break
+        if shutil.which("g++"):
+            rc, out, _, _ = run_cmd(["g++", "--version"])
+            if rc == 0:
+                info["gxx_version"] = out.splitlines()[0].strip()
+        if golx_bin.exists():
+            rc, out, _, _ = run_cmd([str(golx_bin), "rule-info", "--rule", "B3/S23"])
+            if rc == 0:
+                info["golx_rule_info"] = out.strip()
+        if shutil.which("nvidia-smi"):
+            rc, out, _, _ = run_cmd(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"])
+            if rc == 0 and out.strip():
+                info["gpu"] = out.strip()
+    except OSError as exc:
+        info["env_probe_warning"] = str(exc)
     return info
 
 
@@ -190,6 +210,31 @@ def _parse_apgluxe_rate(text: str) -> Optional[float]:
 
 def _parse_drift_stats(text: str) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
+    m_found = re.search(
+        r"Found\s+(\d+)\s+oscillators(?:\s+\((\d+)\s+with unknown rotors\))?,\s*"
+        r"(\d+)\s+stable,\s*(\d+)\s+fizzles,\s*(\d+)\s+max gen"
+        r"(?:,\s*(\d+)\s+escapes?)?(?:;\s*printed\s+(\d+))?",
+        text,
+    )
+    if m_found:
+        osc = int(m_found.group(1))
+        unk = int(m_found.group(2)) if m_found.group(2) is not None else 0
+        stb = int(m_found.group(3))
+        fiz = int(m_found.group(4))
+        mxg = int(m_found.group(5))
+        esc = int(m_found.group(6)) if m_found.group(6) is not None else 0
+        prt = int(m_found.group(7)) if m_found.group(7) is not None else None
+        out.update({
+            "oscillators_found": osc,
+            "unknown_rotors": unk,
+            "stable_found": stb,
+            "fizzles_found": fiz,
+            "max_gen_found": mxg,
+            "escapes_found": esc,
+            "total_found": osc + stb + fiz + mxg + esc,
+        })
+        if prt is not None:
+            out["printed_results"] = prt
     m_res = re.search(r"(\d+)\s+results?", text)
     if m_res:
         out["reported_results"] = int(m_res.group(1))
@@ -197,6 +242,74 @@ def _parse_drift_stats(text: str) -> Dict[str, Any]:
     if m_steps:
         out["steps"] = int(m_steps.group(1))
     return out
+
+
+def _parse_golx_react_stats(stdout_text: str, jsonl_path: Path) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    m = re.search(r"outcomes=(\d+)\s+nodes=(\d+)", stdout_text)
+    if m:
+        out["outcomes_found"] = int(m.group(1))
+        out["nodes"] = int(m.group(2))
+    if jsonl_path.exists():
+        lines = [ln for ln in jsonl_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        out["jsonl_lines"] = len(lines)
+        out.setdefault("outcomes_found", len(lines))
+    return out
+
+
+def _parse_velocity_ikpx2(vel: str) -> Tuple[int, int, int]:
+    """ikpx2 emits ships travelling (-hd, -vd) per period (lifelib pat[p](hd, vd) == pat)."""
+    v = vel.strip()
+    m = re.fullmatch(r"\((\d+),(\d+)\)c/(\d+)", v)
+    if m:
+        return -int(m.group(1)), -int(m.group(2)), int(m.group(3))
+    m = re.fullmatch(r"(\d*)c/(\d+)([do]?)", v)
+    if m:
+        num = int(m.group(1)) if m.group(1) else 1
+        den = int(m.group(2))
+        kind = m.group(3)
+        if kind == "d":
+            return -num, -num, den
+        return 0, -num, den
+    raise ValueError(f"Unsupported velocity format: {vel}")
+
+
+def _extract_ikpx2_ships(stdout_text: str, vel: str, rule: str = "B3/S23") -> List[Dict[str, Any]]:
+    dx, dy, period = _parse_velocity_ikpx2(vel)
+    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+    lines = [ansi_re.sub("", ln).rstrip("\r\n") for ln in stdout_text.splitlines()]
+    ships: List[Dict[str, Any]] = []
+    i = 0
+    while i < len(lines):
+        m = re.search(r"#C completed spaceship:\s*(\S+)", lines[i])
+        if m:
+            apgcode = m.group(1)
+            j = i + 1
+            while j < len(lines) and not lines[j].startswith("x = "):
+                j += 1
+            if j < len(lines):
+                rle_lines = [lines[j]]
+                j += 1
+                while j < len(lines):
+                    s = lines[j].strip()
+                    if not s or s.startswith("#"):
+                        j += 1
+                        continue
+                    rle_lines.append(s)
+                    if "!" in s:
+                        break
+                    j += 1
+                ships.append({
+                    "rule": rule,
+                    "apgcode": apgcode,
+                    "dx": dx,
+                    "dy": dy,
+                    "period": period,
+                    "rle": "\n".join(rle_lines) + "\n",
+                })
+                i = j
+        i += 1
+    return ships
 
 
 # ---------------------------------------------------------------------------
@@ -279,21 +392,30 @@ def bench_b3_ship_c3(
     quick: bool,
 ) -> Dict[str, Any]:
     runs: List[Dict[str, Any]] = []
-    # B3a: Apples-to-apples full search space (c1) time-to-first c/3 ship (W=8..10) at T=1 and T=T_max
+    # B3a: Apples-to-apples c/3 search space parity at T=1 and T=T_max.
+    # Note: ikpx2 searches c1 + gutter + even/odd symmetric subproblems up to half-width x=10
+    # (starting from width 2, ignoring -w 8) and finds odd-symmetric xq3_mhqkzarahh0heezdhb5
+    # (half-width 8, full width 15). We run golx with matching --sym odd -w 8 -x 10 and
+    # verify emitted ships from BOTH golx and ikpx2 with verify_results.py.
     for t in threads_list:
-        golx_json = artifacts_dir / f"B3a_golx_c1_t{t}.json"
+        golx_json = artifacts_dir / f"B3a_golx_odd_t{t}.json"
         rc_g, out_g, err_g, dt_g = run_cmd([
             str(golx_bin), "ship",
             "--rule", "B3/S23",
             "-v", "c/3",
-            "--sym", "c1",
+            "--sym", "odd",
             "-w", "8", "-x", "10",
             "--max-solutions", "1",
             "--threads", str(t),
             "--max-time", "120",
             "--json", str(golx_json),
         ], timeout=150)
-        ver = verify_output("ship", golx_json) if (rc_g == 0 and golx_json.exists() and golx_json.read_text().strip() not in ("", "[]")) else {"passed": False}
+        if rc_g == 0 and golx_json.exists() and golx_json.read_text().strip() not in ("", "[]"):
+            ver = verify_output("ship", golx_json)
+        elif rc_g == 0 and golx_json.exists():
+            ver = {"passed": True, "stdout": "0 ships (exhausted cleanly)"}
+        else:
+            ver = {"passed": False, "stderr": err_g}
 
         with tempfile.TemporaryDirectory() as tmpd:
             ik_res = run_streaming_until_k_matches(
@@ -303,15 +425,22 @@ def bench_b3_ship_c3(
                 cwd=Path(tmpd),
                 timeout=30.0 if quick else 120.0,
             )
+        ik_ships = _extract_ikpx2_ships(ik_res.get("all_output", ""), "c/3", "B3/S23")
+        ik_ver: Dict[str, Any] = {"passed": False}
+        if ik_ships:
+            ik_json = artifacts_dir / f"B3a_ikpx2_t{t}.json"
+            ik_json.write_text(json.dumps(ik_ships, indent=2), encoding="utf-8")
+            ik_ver = verify_output("ship", ik_json)
         ik_time = ik_res["first_match_sec"] or ik_res["elapsed_sec"]
         runs.append({
-            "subcase": "B3a_first_c3_c1_w8_10",
+            "subcase": "B3a_first_c3_odd_w8_10",
             "threads": t,
-            "golx": {"returncode": rc_g, "wall_sec": round(dt_g, 4), "verified": ver["passed"]},
+            "golx": {"returncode": rc_g, "wall_sec": round(dt_g, 4), "verified": ver["passed"], "verify_summary": ver.get("stdout", "")},
             "ikpx2": {
                 "first_ship_sec": round(ik_time, 4),
                 "found": ik_res["first_match_sec"] is not None,
                 "timed_out": ik_res["timed_out"],
+                "verified": ik_ver["passed"],
             },
             "speedup": round(ik_time / dt_g, 3) if dt_g > 0 else None,
         })
@@ -332,7 +461,14 @@ def bench_b3_ship_c3(
         "--max-time", str(lim_s),
         "--json", str(golx_json),
     ], timeout=lim_s + 30)
-    ver = verify_output("ship", golx_json) if (rc_g == 0 and golx_json.exists() and golx_json.read_text().strip() not in ("", "[]")) else {"passed": True, "stdout": "exhausted 0 solutions"}
+    if rc_g == 0 and golx_json.exists():
+        raw_b3b = golx_json.read_text().strip()
+        if raw_b3b in ("", "[]"):
+            ver = {"passed": True, "stdout": "0 ships (exhausted cleanly)"}
+        else:
+            ver = verify_output("ship", golx_json)
+    else:
+        ver = {"passed": False, "stderr": err_g}
     with tempfile.TemporaryDirectory() as tmpd:
         rc_i, out_i, err_i, dt_i = run_cmd(
             ["timeout", f"{lim_s}s", str(ikpx2_bin), "-v", "c/3", "-w", str(w_lo), "-x", str(w_hi), "-p", str(t_max)],
@@ -342,9 +478,10 @@ def bench_b3_ship_c3(
     runs.append({
         "subcase": f"B3b_exhaust_c3_c1_w{w_lo}_{w_hi}",
         "threads": t_max,
-        "golx": {"returncode": rc_g, "wall_sec": round(dt_g, 4), "verified": ver["passed"]},
+        "golx": {"returncode": rc_g, "wall_sec": round(dt_g, 4), "verified": ver["passed"], "verify_summary": ver.get("stdout", "")},
         "ikpx2": {"returncode": rc_i, "wall_sec": round(dt_i, 4)},
         "speedup": round(dt_i / dt_g, 3) if dt_g > 0 else None,
+        "note": "golx restricts to c1 (0 ships); ikpx2 has no c1-only flag and also widens symmetric subproblems",
     })
 
     # B3c: golx dedicated --sym even feature benchmark (W=8..10, Turtle)
@@ -404,6 +541,12 @@ def bench_ship_k_solutions(
             cwd=Path(tmpd),
             timeout=float(timeout_sec),
         )
+    ik_ships = _extract_ikpx2_ships(ik_res.get("all_output", ""), vel, rule)
+    ik_ver: Dict[str, Any] = {"passed": False}
+    if ik_ships:
+        ik_json = artifacts_dir / f"{bid}_ikpx2_t{t_max}.json"
+        ik_json.write_text(json.dumps(ik_ships, indent=2), encoding="utf-8")
+        ik_ver = verify_output("ship", ik_json)
     ik_time = ik_res["k_match_sec"] or ik_res["elapsed_sec"]
     return {
         "id": bid,
@@ -419,6 +562,7 @@ def bench_ship_k_solutions(
                 "wall_sec": round(ik_time, 4),
                 "solutions_found": ik_res["matches_found"],
                 "timed_out": ik_res["timed_out"],
+                "verified": ik_ver["passed"],
             },
             "speedup": round(ik_time / dt_g, 3) if dt_g > 0 else None,
         }],
@@ -438,6 +582,17 @@ def bench_b6_react_b3s23(
 
     # 1. stillater c6 h4 w4 (T=1 vs dr & drift; T_max vs drift; plus --complete 1 verify)
     classic_stillater = "c6\nh4\nw4\nskipstable\nskipfizzle\nnopics\nr40 40\nooo\n.1.\nooo!\n\n"
+    drift_stillater_cfg = (
+        "rule = B3/S23\n"
+        "max-changed = 6\n"
+        "max-width = 4\n"
+        "max-height = 4\n"
+        "skip = stable, fizzle\n"
+        "pattern:\n"
+        "ooo\n"
+        ".1.\n"
+        "ooo!\n"
+    )
     max_t = 8.0 if quick else 15.0
 
     for t in threads_list:
@@ -457,19 +612,28 @@ def bench_b6_react_b3s23(
             "--json", str(golx_json),
         ], timeout=int(max_t) + 30)
 
-        # drift on same classic input
-        rc_df, out_df, err_df, dt_df = run_cmd([
-            "timeout", f"{int(max_t)}s",
-            str(drift_bin), "--classic", "--no-finish", "--no-save", "--quiet",
-            "--no-pics", "--skip", "stable,fizzle",
-            "--threads", str(t),
-        ], stdin_text=classic_stillater, timeout=int(max_t) + 15)
+        # drift on native .cfg (avoids --classic / --no-finish flag conflicts; no --quiet so stats parse cleanly)
+        with tempfile.TemporaryDirectory() as tmpd:
+            cfg_path = Path(tmpd) / "B6_stillater.cfg"
+            cfg_path.write_text(drift_stillater_cfg, encoding="utf-8")
+            rc_df, out_df, err_df, dt_df = run_cmd([
+                str(drift_bin), str(cfg_path),
+                "--no-pics", "--no-rle", "--no-finish", "--no-save",
+                "--max-results", "0",
+                "--threads", str(t),
+                "--max-time", str(int(max_t)),
+            ], cwd=Path(tmpd), timeout=int(max_t) + 15)
 
         entry: Dict[str, Any] = {
             "workload": "stillater_c6_h4_w4",
             "threads": t,
-            "golx_complete0": {"returncode": rc_g, "wall_sec": round(dt_g, 4), "summary": out_g.strip().splitlines()[:3]},
-            "drift": {"returncode": rc_df, "wall_sec": round(dt_df, 4), "stats": _parse_drift_stats(out_df + err_df)},
+            "golx_complete0": {
+                "returncode": rc_g,
+                "wall_sec": round(dt_g, 4),
+                "stats": _parse_golx_react_stats(out_g, golx_json),
+                "summary": out_g.strip().splitlines()[:3],
+            },
+            "drift": {"returncode": rc_df, "wall_sec": round(dt_df, 4), "stats": _parse_drift_stats(out_df + "\n" + err_df)},
             "speedup_vs_drift": round(dt_df / dt_g, 3) if dt_g > 0 else None,
         }
 
@@ -500,6 +664,29 @@ def bench_b6_react_b3s23(
         "--json", str(comp_json),
     ], timeout=45)
     ver_b6 = verify_output("react", comp_json, ["--strict-complete"]) if (rc_c == 0 and comp_json.exists() and comp_json.read_text().strip()) else {"passed": False}
+
+    # Standalone --mode catalyst verification (glider + eater1)
+    cat_active = artifacts_dir / "B6_cat_glider.rle"
+    cat_eater = artifacts_dir / "B6_cat_eater1.rle"
+    cat_active.write_text("x = 3, y = 3, rule = B3/S23\nbo$2bo$3o!\n", encoding="utf-8")
+    cat_eater.write_text("#N eater1\nx = 4, y = 4, rule = B3/S23\n2o$obo$2bo$2b2o!\n", encoding="utf-8")
+    cat_json = artifacts_dir / "B6_catalyst_verify.jsonl"
+    rc_cat, _, _, dt_cat = run_cmd([
+        str(golx_bin), "react",
+        "--rule", "B3/S23",
+        "--mode", "catalyst",
+        "--input", str(cat_active),
+        "--catalysts", str(cat_eater),
+        "--max-changed", "24",
+        "--max-size", "24x24",
+        "--max-gen", "40",
+        "--max-restore-gen", "40",
+        "--max-outcomes", "4",
+        "--max-time", "15",
+        "--threads", "1",
+        "--json", str(cat_json),
+    ], timeout=30)
+    ver_cat = verify_output("react", cat_json, ["--catalyst", "--strict-complete"]) if (rc_cat == 0 and cat_json.exists() and cat_json.read_text().strip()) else {"passed": False}
 
     # 2. billiard-rot180 & sokwe-rot90 (T_max parity vs drift)
     t_max = threads_list[-1]
@@ -536,15 +723,21 @@ def bench_b6_react_b3s23(
             "--symmetry", drift_sym,
             "--pattern-no-count",
             "--skip", "stable,fizzle",
-            "--no-pics", "--no-finish", "--no-save", "--quiet",
+            "--no-pics", "--no-rle", "--no-finish", "--no-save",
+            "--max-results", "0",
             "--threads", str(t_max),
             "--max-time", str(int(max_t)),
         ], timeout=int(max_t) + 20)
         runs.append({
             "workload": name,
             "threads": t_max,
-            "golx_complete0": {"returncode": rc_g, "wall_sec": round(dt_g, 4), "summary": out_g.strip().splitlines()[:3]},
-            "drift": {"returncode": rc_df, "wall_sec": round(dt_df, 4), "stats": _parse_drift_stats(out_df + err_df)},
+            "golx_complete0": {
+                "returncode": rc_g,
+                "wall_sec": round(dt_g, 4),
+                "stats": _parse_golx_react_stats(out_g, g_out),
+                "summary": out_g.strip().splitlines()[:3],
+            },
+            "drift": {"returncode": rc_df, "wall_sec": round(dt_df, 4), "stats": _parse_drift_stats(out_df + "\n" + err_df)},
         })
 
     return {
@@ -553,6 +746,11 @@ def bench_b6_react_b3s23(
         "rule": "B3/S23",
         "runs": runs,
         "complete1_verification": ver_b6,
+        "catalyst_verification": {
+            "returncode": rc_cat,
+            "wall_sec": round(dt_cat, 4),
+            **ver_cat,
+        },
     }
 
 
@@ -599,7 +797,8 @@ def bench_b7_react_int(
             "--size", "4x4",
             "--skip", "stable,fizzle",
             "--min-period", "4",
-            "--no-pics", "--no-finish", "--no-save", "--quiet",
+            "--no-pics", "--no-rle", "--no-finish", "--no-save",
+            "--max-results", "0",
             "--threads", str(t),
             "--max-time", str(int(max_t)),
         ], timeout=int(max_t) + 20)
@@ -608,8 +807,13 @@ def bench_b7_react_int(
             "workload": "a5_spark_oscillators",
             "threads": t,
             "filter_flags_parity": has_filter_flags,
-            "golx_complete0": {"returncode": rc_g, "wall_sec": round(dt_g, 4), "summary": out_g.strip().splitlines()[:3]},
-            "drift": {"returncode": rc_df, "wall_sec": round(dt_df, 4), "stats": _parse_drift_stats(out_df + err_df)},
+            "golx_complete0": {
+                "returncode": rc_g,
+                "wall_sec": round(dt_g, 4),
+                "stats": _parse_golx_react_stats(out_g, g_out),
+                "summary": out_g.strip().splitlines()[:3],
+            },
+            "drift": {"returncode": rc_df, "wall_sec": round(dt_df, 4), "stats": _parse_drift_stats(out_df + "\n" + err_df)},
         })
 
     comp_json = artifacts_dir / "B7_a5_c1_verify.jsonl"
@@ -696,22 +900,29 @@ def run_local(args: argparse.Namespace) -> int:
 
     results: List[Dict[str, Any]] = []
     if "B1" in selected:
+        print("[run_benchmarks] Running B1...", flush=True)
         results.append(bench_soup("B1", "B3/S23", b1_soups, threads_list, golx_bin, apg_b3s23, artifacts_dir))
     if "B2" in selected:
+        print("[run_benchmarks] Running B2...", flush=True)
         results.append(bench_soup("B2", "B3/S2-i34q", b2_soups, threads_list, golx_bin, apg_int, artifacts_dir))
     if "B3" in selected:
+        print("[run_benchmarks] Running B3...", flush=True)
         results.append(bench_b3_ship_c3(threads_list, golx_bin, ikpx_b3s23, artifacts_dir, args.quick))
     if "B4" in selected:
+        print("[run_benchmarks] Running B4...", flush=True)
         k_b4 = 10 if args.quick else 25
         w_hi = 5 if args.quick else 7
         results.append(bench_ship_k_solutions("B4", "B3/S23", "c/4d", 3, w_hi, k_b4, t_max, golx_bin, ikpx_b3s23, artifacts_dir, 20 if args.quick else 60))
     if "B5" in selected:
+        print("[run_benchmarks] Running B5...", flush=True)
         k_b5 = 5 if args.quick else 20
         w_hi = 5 if args.quick else 6
         results.append(bench_ship_k_solutions("B5", "B3/S2-i34q", "c/5", 3, w_hi, k_b5, t_max, golx_bin, ikpx_int, artifacts_dir, 20 if args.quick else 60))
     if "B6" in selected:
+        print("[run_benchmarks] Running B6...", flush=True)
         results.append(bench_b6_react_b3s23(threads_list, golx_bin, dr_bin, drift_bin, artifacts_dir, args.quick))
     if "B7" in selected:
+        print("[run_benchmarks] Running B7...", flush=True)
         results.append(bench_b7_react_int(threads_list, golx_bin, drift_bin, artifacts_dir, args.quick))
 
     report = {

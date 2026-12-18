@@ -142,6 +142,43 @@ void test_soup_engine() {
         SoupResult r_short = run_soup_search(cfg_short, life, cr_life);
         CHECK(r_short.soups_completed == 32);
     }
+
+    // Regression (Challenger Shard 1): Stage A->B handoff parity across stage_a_max_gen=64 vs 66
+    // and stage_a_max_gen=0 cross-check on both B3/S23 and MAP(B3/S23).
+    {
+        SoupConfig cfg64;
+        cfg64.soups = 5;
+        cfg64.seed = "fuzz_";
+        cfg64.symmetry = "C1";
+        cfg64.threads = 1;
+        cfg64.stage_a_max_gen = 64;
+        cfg64.max_gen = 250;
+        cfg64.sample_count = 5;
+
+        SoupConfig cfg66 = cfg64;
+        cfg66.stage_a_max_gen = 66;
+
+        const SoupResult r64 = run_soup_search(cfg64, life, cr_life);
+        const SoupResult r66 = run_soup_search(cfg66, life, cr_life);
+        CHECK(r64.soups_completed == 5 && r66.soups_completed == 5);
+        CHECK(r64.census == r66.census);
+        CHECK(r64.census.count("xp2_s01110szw222") == 1 && r64.census.at("xp2_s01110szw222") == 2);
+        CHECK(r64.census.count("xp2_70ggg07") == 0);
+
+        const RuleSpec life_map = parse_rule(encode_map(life.lut));
+        const CompiledRule cr_life_map(life_map);
+
+        SoupConfig cfg0 = cfg64;
+        cfg0.stage_a_max_gen = 0;
+        cfg0.max_gen = 253;
+
+        const SoupResult r0_bs = run_soup_search(cfg0, life, cr_life);
+        const SoupResult r0_map = run_soup_search(cfg0, life_map, cr_life_map);
+        CHECK(r0_bs.soups_completed == 5 && r0_map.soups_completed == 5);
+        CHECK(r0_bs.census == r0_map.census);
+        CHECK(r0_bs.census.count("xp2_s01110szw222") == 1 && r0_bs.census.at("xp2_s01110szw222") == 2);
+        CHECK(r0_bs.census.count("xp2_70ggg07") == 0);
+    }
 }
 
 void test_ship_engine() {
