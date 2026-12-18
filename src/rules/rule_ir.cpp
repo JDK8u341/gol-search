@@ -286,9 +286,64 @@ bool is_valid_int_letter_for_count(int count, char ch) {
 }
 
 void parse_bs_or_int_into_lut(const std::string& raw, std::array<uint8_t, 512>& lut) {
-    std::string s = to_lower_copy(raw);
-    for (char& ch : s) {
-        if (ch == 'v') ch = 'r';
+    std::string s_no_ws;
+    s_no_ws.reserve(raw.size());
+    for (char ch : raw) {
+        if (!std::isspace(static_cast<unsigned char>(ch))) {
+            char lc = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            s_no_ws.push_back(lc == 'v' ? 'r' : lc);
+        }
+    }
+
+    size_t slash_count = static_cast<size_t>(std::count(s_no_ws.begin(), s_no_ws.end(), '/'));
+    if (slash_count > 1) {
+        throw std::invalid_argument("Invalid rule format (multiple '/'): " + raw);
+    }
+
+    std::string b_part;
+    std::string s_part;
+    if (slash_count == 1) {
+        size_t pos = s_no_ws.find('/');
+        std::string p0 = s_no_ws.substr(0, pos);
+        std::string p1 = s_no_ws.substr(pos + 1);
+        const bool p0_b = !p0.empty() && p0[0] == 'b';
+        const bool p0_s = !p0.empty() && p0[0] == 's';
+        const bool p1_b = !p1.empty() && p1[0] == 'b';
+        const bool p1_s = !p1.empty() && p1[0] == 's';
+        if (p0_b && p1_s) {
+            b_part = p0.substr(1);
+            s_part = p1.substr(1);
+        } else if (p0_s && p1_b) {
+            s_part = p0.substr(1);
+            b_part = p1.substr(1);
+        } else if (!p0_b && !p0_s && !p1_b && !p1_s) {
+            // Classic Conway S/B notation like "23/3"
+            s_part = p0;
+            b_part = p1;
+        } else {
+            throw std::invalid_argument("Invalid B/S rule sections: " + raw);
+        }
+    } else {
+        if (s_no_ws.empty()) {
+            throw std::invalid_argument("Empty rule specification: " + raw);
+        }
+        if (s_no_ws[0] == 'b') {
+            size_t spos = s_no_ws.find('s', 1);
+            if (spos == std::string::npos) {
+                throw std::invalid_argument("Unrecognized rule string (missing 'S'): " + raw);
+            }
+            b_part = s_no_ws.substr(1, spos - 1);
+            s_part = s_no_ws.substr(spos + 1);
+        } else if (s_no_ws[0] == 's') {
+            size_t bpos = s_no_ws.find('b', 1);
+            if (bpos == std::string::npos) {
+                throw std::invalid_argument("Unrecognized rule string (missing 'B'): " + raw);
+            }
+            s_part = s_no_ws.substr(1, bpos - 1);
+            b_part = s_no_ws.substr(bpos + 1);
+        } else {
+            throw std::invalid_argument("Unrecognized rule string: " + raw);
+        }
     }
 
     // Track per (side 0=B / 1=S, count 0..8) allowed letter mask
@@ -296,63 +351,69 @@ void parse_bs_or_int_into_lut(const std::string& raw, std::array<uint8_t, 512>& 
     bool count_negated[2][9]{};
     std::string count_letters[2][9];
 
-    bool has_b = (s.find('b') != std::string::npos);
-    bool has_s = (s.find('s') != std::string::npos);
-    int side = 0;
-    if (!has_b && !has_s && s.find('/') != std::string::npos) {
-        // Classic Conway S/B notation like "23/3"
-        side = 1;
-    }
+    auto parse_half = [&](const std::string& spec, int side) {
+        int cur_count = -1;
+        bool neg_mode = false;
+        bool has_letters = false;
+        bool saw_letter_after_dash = false;
 
-    int cur_count = -1;
-    bool neg_mode = false;
-    bool saw_anything = false;
+        auto finalize_k = [&]() {
+            if (neg_mode && !saw_letter_after_dash) {
+                throw std::invalid_argument("Dangling '-' without Hensel letters in rule: " + raw);
+            }
+            if (cur_count >= 0 && !has_letters) {
+                count_present[side][cur_count] = true;
+                count_negated[side][cur_count] = false;
+                count_letters[side][cur_count].clear();
+            }
+        };
 
-    for (size_t i = 0; i < s.size(); ++i) {
-        char ch = s[i];
-        if (std::isspace(static_cast<unsigned char>(ch))) continue;
-        if (ch == 'b') {
-            side = 0;
-            cur_count = -1;
-            neg_mode = false;
-            saw_anything = true;
-        } else if (ch == 's') {
-            side = 1;
-            cur_count = -1;
-            neg_mode = false;
-            saw_anything = true;
-        } else if (ch == '/') {
-            side = 1 - side;
-            cur_count = -1;
-            neg_mode = false;
-        } else if (ch >= '0' && ch <= '8') {
-            cur_count = ch - '0';
-            neg_mode = false;
-            count_present[side][cur_count] = true;
-            saw_anything = true;
-        } else if (ch == '-') {
-            if (cur_count < 0) {
-                throw std::invalid_argument("Invalid '-' without neighbor count in rule: " + raw);
+        for (char ch : spec) {
+            if (ch >= '0' && ch <= '8') {
+                finalize_k();
+                cur_count = ch - '0';
+                neg_mode = false;
+                has_letters = false;
+                saw_letter_after_dash = false;
+                count_present[side][cur_count] = true;
+                count_negated[side][cur_count] = false;
+                count_letters[side][cur_count].clear();
+            } else if (ch == '-') {
+                if (cur_count < 0) {
+                    throw std::invalid_argument("Invalid '-' without neighbor count in rule: " + raw);
+                }
+                if (has_letters && !neg_mode) {
+                    throw std::invalid_argument("Unexpected '-' after positive letters in rule: " + raw);
+                }
+                if (neg_mode && !saw_letter_after_dash) {
+                    throw std::invalid_argument("Repeated '-' without Hensel letters in rule: " + raw);
+                }
+                if (kIntLetters[cur_count][0] == '\0') {
+                    throw std::invalid_argument("Neighbor count has no Hensel sub-classes for '-': " + raw);
+                }
+                neg_mode = true;
+                has_letters = true;
+                saw_letter_after_dash = false;
+                count_negated[side][cur_count] = true;
+            } else if (ch >= 'a' && ch <= 'z') {
+                if (cur_count < 0 || !is_valid_int_letter_for_count(cur_count, ch)) {
+                    throw std::invalid_argument("Invalid INT letter '" + std::string(1, ch) +
+                                                "' in rule: " + raw);
+                }
+                has_letters = true;
+                if (neg_mode) {
+                    saw_letter_after_dash = true;
+                }
+                count_letters[side][cur_count].push_back(ch);
+            } else {
+                throw std::invalid_argument("Unexpected character in rule: " + raw);
             }
-            neg_mode = true;
-            count_negated[side][cur_count] = true;
-        } else if (ch >= 'a' && ch <= 'z') {
-            if (cur_count < 0 || !is_valid_int_letter_for_count(cur_count, ch)) {
-                throw std::invalid_argument("Invalid INT letter '" + std::string(1, ch) +
-                                            "' in rule: " + raw);
-            }
-            count_letters[side][cur_count].push_back(ch);
-            if (neg_mode) {
-                // '-' remains active for subsequent letters on the same digit
-            }
-        } else {
-            throw std::invalid_argument("Unexpected character in rule: " + raw);
         }
-    }
+        finalize_k();
+    };
 
-    if (!saw_anything) {
-        throw std::invalid_argument("Empty rule specification: " + raw);
-    }
+    parse_half(b_part, 0);
+    parse_half(s_part, 1);
 
     lut.fill(0);
     for (uint16_t map_idx = 0; map_idx < 512; ++map_idx) {
@@ -422,19 +483,25 @@ RuleSpec parse_rule(const std::string& rule_str) {
     } else {
         // Check 128-hex-char raw 512-bit LUT (optional 0x prefix)
         std::string hex_part = trimmed;
-        if (hex_part.size() == 130 && hex_part[0] == '0' &&
-            (hex_part[1] == 'x' || hex_part[1] == 'X')) {
+        const bool has_0x = (hex_part.size() >= 2 && hex_part[0] == '0' &&
+                             (hex_part[1] == 'x' || hex_part[1] == 'X'));
+        if (has_0x) {
             hex_part = hex_part.substr(2);
         }
-        bool is_hex128 = (hex_part.size() == 128);
-        if (is_hex128) {
-            for (char ch : hex_part) {
-                if (hex_val(ch) < 0) {
-                    is_hex128 = false;
-                    break;
-                }
+        bool all_hex = !hex_part.empty();
+        for (char ch : hex_part) {
+            if (hex_val(ch) < 0) {
+                all_hex = false;
+                break;
             }
         }
+        if (has_0x && (!all_hex || hex_part.size() != 128)) {
+            throw std::invalid_argument("Hex rule LUT must be exactly 128 hex characters after 0x: " + rule_str);
+        }
+        if (all_hex && hex_part.size() != 128) {
+            throw std::invalid_argument("Hex rule LUT must be exactly 128 hex characters: " + rule_str);
+        }
+        const bool is_hex128 = (all_hex && hex_part.size() == 128);
         if (is_hex128) {
             for (int i = 0; i < 128; ++i) {
                 int nib = hex_val(hex_part[static_cast<size_t>(i)]);

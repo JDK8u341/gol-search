@@ -1023,21 +1023,31 @@ private:
         if (dc == 0) {
             out_m1 = m1;
             out_m0 = m0;
-        } else if (dc == 1) {
-            out_m1 = (m1 >> 1);
-            out_m0 = (m0 >> 1) | (1ULL << (W_ + 1));
-        } else if (dc == 2) {
-            out_m1 = (m1 >> 2);
-            out_m0 = (m0 >> 2) | (3ULL << W_);
-        } else if (dc == -1) {
-            const uint64_t b1 = (sym_ == ShipSymmetry::Gutter) ? ((m1 >> 1) & 1ULL) : 0ULL;
-            const uint64_t b0 = (sym_ == ShipSymmetry::Gutter) ? ((m0 >> 1) & 1ULL) : 1ULL;
-            out_m1 = ((m1 << 1) | b1) & full_mask_;
-            out_m0 = ((m0 << 1) | b0) & full_mask_;
+        } else if (dc > 0) {
+            if (dc >= W_ + 2) {
+                out_m1 = 0ULL;
+                out_m0 = full_mask_;
+            } else {
+                const uint64_t fill_m0 = full_mask_ & ~((1ULL << (W_ + 2 - dc)) - 1ULL);
+                out_m1 = (m1 >> dc);
+                out_m0 = ((m0 >> dc) | fill_m0) & full_mask_;
+            }
         } else {
-            // dc == -2 (only possible in Oblique C1)
-            out_m1 = (m1 << 2) & full_mask_;
-            out_m0 = ((m0 << 2) | 3ULL) & full_mask_;
+            const int sh = -dc;
+            if (sh >= W_ + 2) {
+                out_m1 = 0ULL;
+                out_m0 = full_mask_;
+            } else if (sh == 1) {
+                const uint64_t b1 = (sym_ == ShipSymmetry::Gutter) ? ((m1 >> 1) & 1ULL) : 0ULL;
+                const uint64_t b0 = (sym_ == ShipSymmetry::Gutter) ? ((m0 >> 1) & 1ULL) : 1ULL;
+                out_m1 = ((m1 << 1) | b1) & full_mask_;
+                out_m0 = ((m0 << 1) | b0) & full_mask_;
+            } else {
+                // sh >= 2 (Oblique C1: columns < 0 are Known0)
+                const uint64_t low_m0 = ((1ULL << sh) - 1ULL) & full_mask_;
+                out_m1 = (m1 << sh) & full_mask_;
+                out_m0 = ((m0 << sh) | low_m0) & full_mask_;
+            }
         }
     }
 
@@ -1053,34 +1063,41 @@ private:
         if (dc == 0) {
             p_drop1 = drop_m1;
             p_drop0 = drop_m0;
-        } else if (dc == 1) {
-            // bit W+1 read c = W+1 (Known0); dropping its may0 is a conflict
-            if ((drop_m0 >> (W_ + 1)) & 1ULL) return false;
-            p_drop1 = (drop_m1 << 1) & full_mask_;
-            p_drop0 = (drop_m0 << 1) & full_mask_;
-        } else if (dc == 2) {
-            if ((drop_m0 >> W_) & 3ULL) return false;
-            p_drop1 = (drop_m1 << 2) & full_mask_;
-            p_drop0 = (drop_m0 << 2) & full_mask_;
-        } else if (dc == -1) {
-            if (drop_m0 & 1ULL) {
-                if (sym_ == ShipSymmetry::Gutter) {
-                    // c=-2 mirrors c=0 (bit 1)
-                    p_drop0 |= 2ULL;
-                } else if (sym_ == ShipSymmetry::C1) {
-                    return false;
-                }
+        } else if (dc > 0) {
+            if (dc >= W_ + 2) {
+                if (drop_m0 != 0ULL) return false;
+                return true;
             }
-            if ((drop_m1 & 1ULL) && sym_ == ShipSymmetry::Gutter) {
-                p_drop1 |= 2ULL;
-            }
-            p_drop1 |= (drop_m1 >> 1);
-            p_drop0 |= (drop_m0 >> 1);
+            const uint64_t fill_m0 = full_mask_ & ~((1ULL << (W_ + 2 - dc)) - 1ULL);
+            if ((drop_m0 & fill_m0) != 0ULL) return false;
+            p_drop1 = (drop_m1 << dc) & full_mask_;
+            p_drop0 = (drop_m0 << dc) & full_mask_;
         } else {
-            // dc == -2 (Oblique C1: bits 0, 1 read c=-2, -1 which are Known0)
-            if (drop_m0 & 3ULL) return false;
-            p_drop1 = (drop_m1 >> 2);
-            p_drop0 = (drop_m0 >> 2);
+            const int sh = -dc;
+            if (sh >= W_ + 2) {
+                if (drop_m0 != 0ULL) return false;
+                return true;
+            } else if (sh == 1) {
+                if (drop_m0 & 1ULL) {
+                    if (sym_ == ShipSymmetry::Gutter) {
+                        // c=-2 mirrors c=0 (bit 1)
+                        p_drop0 |= 2ULL;
+                    } else if (sym_ == ShipSymmetry::C1) {
+                        return false;
+                    }
+                }
+                if ((drop_m1 & 1ULL) && sym_ == ShipSymmetry::Gutter) {
+                    p_drop1 |= 2ULL;
+                }
+                p_drop1 |= (drop_m1 >> 1);
+                p_drop0 |= (drop_m0 >> 1);
+            } else {
+                // sh >= 2 (Oblique C1: bits [0 .. sh-1] read columns <= -2 which are Known0)
+                const uint64_t low_m0 = ((1ULL << sh) - 1ULL) & full_mask_;
+                if ((drop_m0 & low_m0) != 0ULL) return false;
+                p_drop1 = (drop_m1 >> sh);
+                p_drop0 = (drop_m0 >> sh);
+            }
         }
 
         if (r_prev < 0) {
@@ -1941,44 +1958,81 @@ std::vector<Partial> seed_from_initial_partials(SearchSharedContext& ctx,
     for (const Pattern2D& raw_pat : seed_pats) {
         if (raw_pat.cells.empty()) continue;
         Pattern2D pat = (fwd_d8_op == 0) ? raw_pat : transform_pattern_by_d8(raw_pat, fwd_d8_op);
-        int max_y = std::numeric_limits<int>::min();
-        int min_x = std::numeric_limits<int>::max();
-        int max_x = std::numeric_limits<int>::min();
-        for (const auto& [x, y] : pat.cells) {
-            max_y = std::max(max_y, y);
-            min_x = std::min(min_x, x);
-            max_x = std::max(max_x, x);
-        }
-        int min_r = std::numeric_limits<int>::max();
-        int max_r = std::numeric_limits<int>::min();
-        for (const auto& [x, y] : pat.cells) {
-            const int r = max_y - y;
-            min_r = std::min(min_r, r);
-            max_r = std::max(max_r, r);
-        }
-        const int depth = max_r + 1;
-        // Center horizontally in [0..cur_width-1] for C1, or align at 0 for symmetric
-        int shift_x = -min_x;
-        if (ctx.sym == ShipSymmetry::C1) {
-            const int pat_w = max_x - min_x + 1;
-            if (pat_w <= cur_width) {
-                shift_x = -min_x + (cur_width - pat_w) / 2;
+
+        std::vector<std::pair<int, int>> rc_cells;
+        rc_cells.reserve(pat.cells.size());
+        int max_r = 0;
+
+        if (ctx.lat.mode == MotionMode::Diagonal) {
+            // Exact inverse of cell_to_world(r, c, 0):
+            //   x + y = -r, x - y = 2*c + (r & 1) => c = ((x - y) - (r & 1)) / 2
+            int max_sum = std::numeric_limits<int>::min();
+            for (const auto& [x, y] : pat.cells) {
+                max_sum = std::max(max_sum, x + y);
+            }
+            int sx_diag = 0;
+            int sy_diag = 0;
+            if (ctx.sym == ShipSymmetry::Diag) {
+                // Keep x - y invariant (diagonal reflection axis x == y)
+                sx_diag = floor_div(max_sum + 1, 2);
+                sy_diag = sx_diag;
+            } else {
+                sx_diag = floor_div(max_sum, 2);
+                sy_diag = max_sum - sx_diag;
+            }
+
+            int min_c = std::numeric_limits<int>::max();
+            int max_c = std::numeric_limits<int>::min();
+            for (const auto& [x, y] : pat.cells) {
+                const int xw = x - sx_diag;
+                const int yw = y - sy_diag;
+                const int r = -(xw + yw);
+                const int p = r & 1;
+                const int c_raw = ((xw - yw) - p) / 2;
+                min_c = std::min(min_c, c_raw);
+                max_c = std::max(max_c, c_raw);
+                max_r = std::max(max_r, r);
+                rc_cells.emplace_back(r, c_raw);
+            }
+            if (ctx.sym == ShipSymmetry::C1) {
+                const int pat_w = max_c - min_c + 1;
+                const int shift_c = (pat_w <= cur_width) ? (-min_c + (cur_width - pat_w) / 2) : -min_c;
+                for (auto& [r, c] : rc_cells) {
+                    c += shift_c;
+                }
+            }
+        } else {
+            int max_y = std::numeric_limits<int>::min();
+            for (const auto& [x, y] : pat.cells) {
+                max_y = std::max(max_y, y);
+            }
+            int min_c = std::numeric_limits<int>::max();
+            int max_c = std::numeric_limits<int>::min();
+            for (const auto& [x, y] : pat.cells) {
+                const int r = max_y - y;
+                const int c_raw = (ctx.lat.mode == MotionMode::Oblique)
+                                      ? (x + floor_div(r * ctx.lat.dx, ctx.lat.dy))
+                                      : x;
+                min_c = std::min(min_c, c_raw);
+                max_c = std::max(max_c, c_raw);
+                max_r = std::max(max_r, r);
+                rc_cells.emplace_back(r, c_raw);
+            }
+            int shift_c = 0;
+            if (ctx.sym == ShipSymmetry::C1) {
+                const int pat_w = max_c - min_c + 1;
+                shift_c = (pat_w <= cur_width) ? (-min_c + (cur_width - pat_w) / 2) : -min_c;
+            }
+            for (auto& [r, c] : rc_cells) {
+                c += shift_c;
             }
         }
 
-        // Build phase-0 mask per row and solve phases 1..P-1 via MiniCDCL
+        const int depth = max_r + 1;
         std::vector<uint64_t> phase0_rows(static_cast<size_t>(depth), 0ULL);
         bool fits = true;
-        for (const auto& [x, y] : pat.cells) {
-            const int r = max_y - y;
-            int c = x + shift_x;
-            if (ctx.lat.mode == MotionMode::Diagonal) {
-                // Convert (x, y) in diagonal frame if needed
-                c = x + shift_x;
-            } else if (ctx.lat.mode == MotionMode::Oblique) {
-                c = (x + shift_x) + floor_div(r * ctx.lat.dx, ctx.lat.dy);
-            }
-            if (c < 0 || c >= cur_width) {
+        for (const auto& [r, c] : rc_cells) {
+            if (r < 0 || r >= depth || c < 0 || c >= cur_width) {
                 fits = false;
                 break;
             }

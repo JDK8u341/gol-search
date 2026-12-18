@@ -307,11 +307,16 @@ std::string serialize_ship_record_json(const SearchRecord& rec) {
     return oss.str();
 }
 
-std::string serialize_react_record_json(const SearchRecord& rec, const ReactConfig& cfg) {
+template <typename Rec>
+std::string serialize_react_record_json(const Rec& rec, const ReactConfig& cfg) {
     const std::string mode_str = (cfg.mode == ReactMode::Catalyst) ? "catalyst" : "drifter";
     const std::string type_str = rec.type.empty()
                                      ? ((cfg.mode == ReactMode::Catalyst) ? "catalyst" : "react")
                                      : rec.type;
+    int eff_max_gen = cfg.max_gen;
+    if constexpr (requires { rec.max_gen; }) {
+        if (rec.max_gen > 0) eff_max_gen = rec.max_gen;
+    }
     std::ostringstream oss;
     oss << "{"
         << "\"type\": \"" << json_escape(type_str) << "\", "
@@ -323,13 +328,28 @@ std::string serialize_react_record_json(const SearchRecord& rec, const ReactConf
         << "\"dy\": " << rec.dy << ", "
         << "\"completed\": " << (rec.completed ? "true" : "false") << ", "
         << "\"verified\": " << (rec.verified ? "true" : "false") << ", "
-        << "\"max_gen\": " << cfg.max_gen;
+        << "\"max_gen\": " << eff_max_gen;
     if (cfg.mode == ReactMode::Catalyst) {
         oss << ", \"max_restore_gen\": " << cfg.max_restore_gen;
     } else {
         oss << ", \"max_changed\": " << cfg.max_changed
             << ", \"max_width\": " << cfg.max_width
             << ", \"max_height\": " << cfg.max_height;
+    }
+    if constexpr (requires { rec.active_rle; }) {
+        if (!rec.active_rle.empty()) {
+            oss << ", \"active_rle\": \"" << json_escape(rec.active_rle) << "\"";
+        }
+    }
+    if constexpr (requires { rec.catalyst_rles; }) {
+        if (!rec.catalyst_rles.empty()) {
+            oss << ", \"catalyst_rles\": [";
+            for (size_t k = 0; k < rec.catalyst_rles.size(); ++k) {
+                if (k > 0) oss << ", ";
+                oss << "\"" << json_escape(rec.catalyst_rles[k]) << "\"";
+            }
+            oss << "]";
+        }
     }
     oss << ", \"rle\": \"" << json_escape(rec.rle) << "\""
         << "}";
@@ -440,6 +460,9 @@ Options:
   --max-restore-gen <G>      Max generation for catalyst restoration (default: 32)
   --complete <0|1>           Complete partial background via MiniCDCL (default: 1)
   --drop-incomplete          Omit records that could not be completed
+  --skip-stable              Skip period-1 stable restorations
+  --skip-fizzle              Skip outcomes returning to original background
+  --min-period <P>           Minimum oscillator period to report (default: 0)
   --max-outcomes <K>         Stop after K outcomes, 0 = exhaust (default: 64)
   --max-time <sec>           Time limit in seconds, 0 = unlimited (default: 0)
   --threads <N>              Worker thread count (default: 1)
@@ -720,6 +743,13 @@ int cmd_react(int argc, char** argv) {
             cfg.complete_background = parse_bool01_arg(require_value(i, argc, argv, arg), arg);
         } else if (arg == "--drop-incomplete") {
             cfg.drop_incomplete = true;
+        } else if (arg == "--skip-stable") {
+            cfg.skip_stable = true;
+        } else if (arg == "--skip-fizzle") {
+            cfg.skip_fizzle = true;
+        } else if (arg == "--min-period") {
+            cfg.min_period = parse_int_arg(require_value(i, argc, argv, arg), arg);
+            if (cfg.min_period < 0) throw std::invalid_argument("--min-period must be >= 0");
         } else if (arg == "--max-outcomes") {
             cfg.max_outcomes = static_cast<size_t>(parse_u64_arg(require_value(i, argc, argv, arg), arg));
         } else if (arg == "--max-time") {
@@ -747,6 +777,35 @@ int cmd_react(int argc, char** argv) {
 
     if (trim_copy(cfg.input_text).empty()) {
         throw std::runtime_error("Empty input provided to 'golx react'");
+    }
+
+    // Reject comment-only / whitespace-only inputs across all react modes, and empty RLEs
+    {
+        bool has_content = false;
+        bool looks_dr_or_cfg = cfg.classic_mode;
+        std::istringstream iss(cfg.input_text);
+        std::string ln;
+        while (std::getline(iss, ln)) {
+            std::string t = trim_copy(ln);
+            if (t.empty() || t[0] == '#' || t[0] == ';') continue;
+            has_content = true;
+            if ((t[0] == 'r' && t.size() > 1 &&
+                 (std::isdigit(static_cast<unsigned char>(t[1])) || t[1] == ' ' || t[1] == '-')) ||
+                t == "pattern:" || t == "pattern =" || t == "pattern=" ||
+                t.rfind("max-changed", 0) == 0 || t.rfind("size", 0) == 0 ||
+                t.rfind("symmetry", 0) == 0) {
+                looks_dr_or_cfg = true;
+            }
+        }
+        if (!has_content) {
+            throw std::runtime_error("Comment-only or empty input provided to 'golx react'");
+        }
+        if (cfg.mode == ReactMode::Catalyst || !looks_dr_or_cfg) {
+            Pattern2D check_pat = parse_rle(cfg.input_text);
+            if (check_pat.cells.empty()) {
+                throw std::runtime_error("Input RLE contains no live cells");
+            }
+        }
     }
 
     if (!catalysts_path.empty()) {

@@ -566,11 +566,14 @@ const TriRuleTables& CompiledRule::tri_tables() const {
 
 void CompiledRule::step_8x64_avx512(const uint64_t* in_soa_rows_64x8,
                                     uint64_t* out_soa_rows_64x8) const {
-    if (cpu_.avx512f) {
+    const bool has_avx512_isa = cpu_.avx512f && cpu_.avx512bw && cpu_.avx512dq &&
+                                cpu_.avx512vl && cpu_.avx512vpopcntdq && cpu_.bmi2;
+    const bool has_avx2_isa = cpu_.avx2 && cpu_.bmi2;
+    if (has_avx512_isa) {
         detail::step_8x64_avx512_impl(plan_, in_soa_rows_64x8, out_soa_rows_64x8);
         return;
     }
-    if (cpu_.avx2) {
+    if (has_avx2_isa) {
         alignas(32) uint64_t in4_a[64 * 4];
         alignas(32) uint64_t in4_b[64 * 4];
         alignas(32) uint64_t out4_a[64 * 4];
@@ -601,7 +604,7 @@ void CompiledRule::step_8x64_avx512(const uint64_t* in_soa_rows_64x8,
 
 void CompiledRule::step_4x64_avx2(const uint64_t* in_soa_rows_64x4,
                                   uint64_t* out_soa_rows_64x4) const {
-    if (cpu_.avx2) {
+    if (cpu_.avx2 && cpu_.bmi2) {
         detail::step_4x64_avx2_impl(plan_, in_soa_rows_64x4, out_soa_rows_64x4);
         return;
     }
@@ -618,9 +621,11 @@ void CompiledRule::step_64x64_scalar(const uint64_t in_rows[64], uint64_t out_ro
 }
 
 void CompiledRule::step_tile32x32(const uint64_t in_halo_34rows[34], uint32_t out_rows[32]) const {
-    if (cpu_.avx512f) {
+    const bool has_avx512_isa = cpu_.avx512f && cpu_.avx512bw && cpu_.avx512dq &&
+                                cpu_.avx512vl && cpu_.avx512vpopcntdq && cpu_.bmi2;
+    if (has_avx512_isa) {
         detail::step_tile32x32_avx512_impl(plan_, in_halo_34rows, out_rows);
-    } else if (cpu_.avx2) {
+    } else if (cpu_.avx2 && cpu_.bmi2) {
         detail::step_tile32x32_avx2_impl(plan_, in_halo_34rows, out_rows);
     } else {
         detail::step_tile32x32_scalar_impl(plan_, in_halo_34rows, out_rows);

@@ -312,18 +312,25 @@ std::string encode_apgcode(const Pattern2D& obj,
     Snap gen0;
     capture(gen0);
 
-    Snap brent = gen0;
-    uint64_t brent_power = 1;
-    uint64_t brent_lam = 0;
-
     bool found = false;
     int period = 0;
     int64_t dx = 0;
     int64_t dy = 0;
 
-    // Linear growth detector over sliding window of pop samples every 64 gens.
-    std::array<uint64_t, 16> pop_samples{};
-    int sample_count = 0;
+    // Linear growth detector: circular 512-gen history for exact gun/puffer periods
+    // d in [1..127], plus coarse 256-gen trend window for larger periods.
+    const bool detect_linear = (max_period >= 1024);
+    std::vector<uint64_t> pop_hist;
+    std::vector<int64_t> span_hist;
+    std::array<uint64_t, 4> coarse_pop{};
+    std::array<int64_t, 4> coarse_span{};
+    int coarse_count = 0;
+    if (detect_linear) {
+        pop_hist.resize(512, 0);
+        span_hist.resize(512, 0);
+        pop_hist[0] = gen0.pop;
+        span_hist[0] = static_cast<int64_t>(gen0.width) + static_cast<int64_t>(gen0.height);
+    }
 
     const int limit = std::max(1, max_period);
     for (int t = 1; t <= limit; ++t) {
@@ -331,7 +338,8 @@ std::string encode_apgcode(const Pattern2D& obj,
 
         int64_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
         if (!grid.bounding_box(x0, y0, x1, y1)) {
-            return "xs0_0";
+            // Non-empty at t=0 that died out is an unstabilized transient, not xs0_0.
+            return "PATHOLOGICAL";
         }
 
         if (matches(gen0)) {
@@ -342,42 +350,57 @@ std::string encode_apgcode(const Pattern2D& obj,
             break;
         }
 
-        ++brent_lam;
-        if (brent.gen > 0 && matches(brent)) {
-            found = true;
-            period = static_cast<int>(brent_lam);
-            dx = x0 - brent.min_x;
-            dy = y0 - brent.min_y;
-            break;
-        }
-
-        if (brent_lam == brent_power) {
-            capture(brent);
-            brent_power <<= 1;
-            brent_lam = 0;
-        }
-
-        if ((t & 63) == 0) {
+        if (detect_linear) {
             const uint64_t p_now = grid.population();
-            if (sample_count < 16) {
-                pop_samples[sample_count++] = p_now;
-            } else {
-                for (int i = 0; i < 15; ++i) pop_samples[i] = pop_samples[i + 1];
-                pop_samples[15] = p_now;
-                // Check constant positive population delta over last 8 intervals.
-                const int64_t d0 = static_cast<int64_t>(pop_samples[15]) -
-                                   static_cast<int64_t>(pop_samples[14]);
-                if (d0 > 0) {
-                    bool linear = true;
-                    for (int i = 8; i < 15; ++i) {
-                        const int64_t di = static_cast<int64_t>(pop_samples[i + 1]) -
-                                           static_cast<int64_t>(pop_samples[i]);
-                        if (di != d0) {
-                            linear = false;
-                            break;
-                        }
+            const int64_t s_now = (x1 - x0 + 1) + (y1 - y0 + 1);
+            pop_hist[t & 511] = p_now;
+            span_hist[t & 511] = s_now;
+
+            if (t >= 512 && (t & 63) == 0) {
+                for (int d = 1; d <= 127; ++d) {
+                    const uint64_t p1 = pop_hist[(t - d) & 511];
+                    if (p_now <= p1) continue;
+                    const uint64_t delta = p_now - p1;
+                    const uint64_t p2 = pop_hist[(t - 2 * d) & 511];
+                    const uint64_t p3 = pop_hist[(t - 3 * d) & 511];
+                    const uint64_t p4 = pop_hist[(t - 4 * d) & 511];
+                    if (p1 > p2 && (p1 - p2) == delta &&
+                        p2 > p3 && (p2 - p3) == delta &&
+                        p3 > p4 && (p3 - p4) == delta &&
+                        s_now > span_hist[(t - 4 * d) & 511]) {
+                        return "zz_LINEAR";
                     }
-                    if (linear) return "zz_LINEAR";
+                }
+            }
+
+            if ((t & 255) == 0) {
+                if (coarse_count < 4) {
+                    coarse_pop[coarse_count] = p_now;
+                    coarse_span[coarse_count] = s_now;
+                    ++coarse_count;
+                } else {
+                    for (int i = 0; i < 3; ++i) {
+                        coarse_pop[i] = coarse_pop[i + 1];
+                        coarse_span[i] = coarse_span[i + 1];
+                    }
+                    coarse_pop[3] = p_now;
+                    coarse_span[3] = s_now;
+                }
+                if (coarse_count == 4 &&
+                    coarse_pop[1] > coarse_pop[0] &&
+                    coarse_pop[2] > coarse_pop[1] &&
+                    coarse_pop[3] > coarse_pop[2] &&
+                    coarse_span[1] > coarse_span[0] &&
+                    coarse_span[2] > coarse_span[1] &&
+                    coarse_span[3] > coarse_span[2]) {
+                    const uint64_t d0 = coarse_pop[1] - coarse_pop[0];
+                    const uint64_t d1 = coarse_pop[2] - coarse_pop[1];
+                    const uint64_t d2 = coarse_pop[3] - coarse_pop[2];
+                    const uint64_t dmin = std::min({d0, d1, d2});
+                    const uint64_t dmax = std::max({d0, d1, d2});
+                    if (dmin > 0 && dmax * 10 <= dmin * 12 && p_now > gen0.pop + 20) {
+                        return "zz_LINEAR";
+                    }
                 }
             }
         }

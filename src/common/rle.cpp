@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <sstream>
+#include <stdexcept>
 #include <tuple>
 #include <vector>
 
@@ -53,16 +54,30 @@ bool try_parse_header_line(const std::string& line, int& header_w, int& header_h
         std::string key = to_lower_copy(trim_copy(part.substr(0, eq)));
         std::string val = trim_copy(part.substr(eq + 1));
         if (key == "x" && !val.empty()) {
+            size_t pos = 0;
             try {
-                header_w = std::stoi(val);
+                header_w = std::stoi(val, &pos);
+                if (pos != val.size()) {
+                    throw std::invalid_argument("Invalid RLE x header dimension: " + val);
+                }
                 saw_x = true;
+            } catch (const std::invalid_argument&) {
+                throw;
             } catch (...) {
+                throw std::invalid_argument("Invalid RLE x header dimension: " + val);
             }
         } else if (key == "y" && !val.empty()) {
+            size_t pos = 0;
             try {
-                header_h = std::stoi(val);
+                header_h = std::stoi(val, &pos);
+                if (pos != val.size()) {
+                    throw std::invalid_argument("Invalid RLE y header dimension: " + val);
+                }
                 saw_y = true;
+            } catch (const std::invalid_argument&) {
+                throw;
             } catch (...) {
+                throw std::invalid_argument("Invalid RLE y header dimension: " + val);
             }
         } else if (key == "rule" && !val.empty()) {
             if (rule_out) {
@@ -70,7 +85,13 @@ bool try_parse_header_line(const std::string& line, int& header_w, int& header_h
             }
         }
     }
-    return saw_x && saw_y;
+    if (saw_x && saw_y) {
+        if (header_w <= 0 || header_h <= 0) {
+            throw std::invalid_argument("Invalid RLE header dimensions: x and y must be positive");
+        }
+        return true;
+    }
+    return false;
 }
 
 std::string encode_multistate_token(uint8_t state) {
@@ -140,6 +161,7 @@ Pattern2D parse_rle(const std::string& text, std::string* rule_out) {
     int max_x = -1;
     int max_y = -1;
     std::vector<uint8_t> states;
+    bool saw_body_token = false;
 
     for (size_t i = 0; i < body.size(); ++i) {
         char ch = body[i];
@@ -155,13 +177,17 @@ Pattern2D parse_rle(const std::string& text, std::string* rule_out) {
         run = 0;
 
         if (ch == '!') {
+            saw_body_token = true;
             break;
         } else if (ch == '$') {
+            saw_body_token = true;
             y += count;
             x = 0;
         } else if (ch == 'b' || ch == '.') {
+            saw_body_token = true;
             x += count;
         } else if (ch == 'o') {
+            saw_body_token = true;
             for (int k = 0; k < count; ++k) {
                 pat.cells.emplace_back(x, y);
                 states.push_back(1);
@@ -170,6 +196,7 @@ Pattern2D parse_rle(const std::string& text, std::string* rule_out) {
                 ++x;
             }
         } else if (ch >= 'A' && ch <= 'X') {
+            saw_body_token = true;
             has_multistate = true;
             uint8_t st = static_cast<uint8_t>((ch - 'A') + 1);
             for (int k = 0; k < count; ++k) {
@@ -180,6 +207,7 @@ Pattern2D parse_rle(const std::string& text, std::string* rule_out) {
                 ++x;
             }
         } else if (ch >= 'p' && ch <= 'y') {
+            saw_body_token = true;
             has_multistate = true;
             int val = (ch - 'p') + 1;
             while (i + 1 < body.size() && body[i + 1] >= 'p' && body[i + 1] <= 'y') {
@@ -197,8 +225,19 @@ Pattern2D parse_rle(const std::string& text, std::string* rule_out) {
                     if (y > max_y) max_y = y;
                     ++x;
                 }
+            } else {
+                throw std::invalid_argument("Incomplete multistate token in RLE");
             }
+        } else {
+            throw std::invalid_argument(std::string("Unsupported RLE token '") + ch + "'");
         }
+    }
+
+    if (run > 0) {
+        throw std::invalid_argument("Dangling run count in RLE");
+    }
+    if (!saw_body_token) {
+        throw std::invalid_argument("Empty or comment-only RLE with no pattern data");
     }
 
     int body_w = (max_x >= 0) ? (max_x + 1) : 0;

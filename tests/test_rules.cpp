@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "golx/common/cpu_features.hpp"
+#include "golx/common/rle.hpp"
 #include "golx/rules/rule_compiler.hpp"
 #include "golx/rules/rule_ir.hpp"
 
@@ -144,6 +145,30 @@ void test_rule_parsing_and_symmetries() {
     CHECK(!asym.sym.flip_v);
     CHECK(asym.sym.flip_diag);
     CHECK(!asym.sym.flip_anti);
+}
+
+template <typename Fn>
+bool throws_exception(Fn&& fn) {
+    try {
+        fn();
+        return false;
+    } catch (const std::exception&) {
+        return true;
+    }
+}
+
+void test_malformed_rules_and_rles() {
+    using namespace golx;
+    CHECK(throws_exception([] { (void)parse_rule(""); }));
+    CHECK(throws_exception([] { (void)parse_rule("B3/S23/1"); }));
+    CHECK(throws_exception([] { (void)parse_rule(std::string(127, 'a')); }));
+    CHECK(throws_exception([] { (void)parse_rule(std::string(127, '0')); }));
+    CHECK(throws_exception([] { (void)parse_rule("B3z/S23"); }));
+    CHECK(throws_exception([] { (void)parse_rule("MAPinvalid"); }));
+
+    CHECK(throws_exception([] { (void)parse_rle("x = -1, y = 2, rule = B3/S23\no!"); }));
+    CHECK(throws_exception([] { (void)parse_rle("x = 2, y = -1, rule = B3/S23\no!"); }));
+    CHECK(throws_exception([] { (void)parse_rle("x = 2, y = 2, rule = B3/S23\n@!"); }));
 }
 
 // Helper to populate a 3x3 neighborhood around (cx, cy) on a 64x64 grid
@@ -396,6 +421,7 @@ void test_tri_state_dp_and_prime_implicants() {
 
 int main() {
     test_rule_parsing_and_symmetries();
+    test_malformed_rules_and_rles();
     test_compiled_kernels_all_512();
     test_tri_state_dp_and_prime_implicants();
     if (g_failures == 0) {

@@ -186,6 +186,16 @@ void test_sparse_tile_grid_and_components() {
     auto info_t = tgrid.detect_period_or_ship(cr_tlife, 64, 64);
     CHECK(info_t.periodic && info_t.period == 5 && info_t.dx == 0 && info_t.dy == 1);
 
+    // Transient pattern settling at gen 28 -> p=1: tests max_steps (64) > max_period (8)
+    Pattern2D transient;
+    transient.width = 4;
+    transient.height = 4;
+    transient.cells = {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {1, 2}, {2, 2}, {0, 3}, {1, 3}, {3, 3}};
+    grid.clear();
+    grid.load_pattern(transient, 0, 0);
+    auto info_tr = grid.detect_period_or_ship(cr_life, /*max_period=*/8, /*max_steps=*/64);
+    CHECK(info_tr.periodic && info_tr.period == 1 && info_tr.dx == 0 && info_tr.dy == 0);
+
     // Moore halo component separation (<= 2 Chebyshev)
     Pattern2D two_sep;
     two_sep.cells = {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {4, 0}, {5, 0}, {4, 1}, {5, 1}};
@@ -209,8 +219,15 @@ void test_apgcode_and_fast_cache() {
     CHECK(encode_apgcode(parse_rle("bo$2bo$3o!"), cr_life) == "xq4_153");
     CHECK(encode_apgcode(parse_rle("bo2bo$o$o3bo$4o!"), cr_life) == "xq4_6frc");
     CHECK(encode_apgcode(parse_rle("b2o$o2bo$b2o!"), cr_life) == "xs6_696");
-    CHECK(encode_apgcode(parse_rle("bo$obo$obo$bo!"), cr_life) == "xs6_696" ||
-          encode_apgcode(parse_rle("2o$obo$bo!"), cr_life) == "xs5_253");
+    CHECK(encode_apgcode(parse_rle("bo$obo$obo$bo!"), cr_life) == "xs6_696");
+    CHECK(encode_apgcode(parse_rle("2o$obo$bo!"), cr_life) == "xs5_253");
+    CHECK(encode_apgcode(parse_rle("bo$obo$bo!"), cr_life) == "xs4_252");
+
+    // Gosper glider gun -> linear growth ("zz_LINEAR")
+    const Pattern2D gosper_gun = parse_rle(
+        "24bo11b$22bobo11b$12b2o6b2o12b2o$11bo3bo4b2o12b2o$2o8bo5bo3b2o14b$"
+        "2o8bo3bob2o4bobo11b$10bo5bo7bo11b$11bo3bo20b$12b2o!");
+    CHECK(encode_apgcode(gosper_gun, cr_life, 2048) == "zz_LINEAR");
 
     // Symmetry-gated Wechsler encoding on non-isotropic MAP rule
     std::array<uint8_t, 512> asym_lut{};

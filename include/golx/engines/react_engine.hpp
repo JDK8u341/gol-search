@@ -25,6 +25,9 @@ struct ReactConfig {
     int max_restore_gen = 32;
     bool complete_background = true;
     bool drop_incomplete = false;
+    bool skip_stable = false;
+    bool skip_fizzle = false;
+    int min_period = 0;
     int threads = 1;
     uint64_t seed = 1;
     size_t max_outcomes = 64;  // 0 = exhaust

@@ -2,10 +2,12 @@
 #include <array>
 #include <cstdint>
 #include <iostream>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "golx/common/hashsoup.hpp"
 #include "golx/common/rle.hpp"
 #include "golx/common/types.hpp"
 #include "golx/core/apgcode.hpp"
@@ -113,6 +115,33 @@ void test_soup_engine() {
     CHECK(r_int.soups_completed == 100);
     CHECK(r_int.total_objects > 0);
     CHECK(!r_int.census.empty());
+
+    // Regression: Tile24/Tile48 rim wakeup & D2_+1 multi-tile symmetry parity + exact max_gen stopping
+    {
+        SoupConfig cfg_d2;
+        cfg_d2.soups = 64;
+        cfg_d2.seed = "rim_wake_d2_";
+        cfg_d2.symmetry = "D2_+1";
+        cfg_d2.threads = 2;
+        cfg_d2.max_gen = 5000;
+        cfg_d2.sample_count = 16;
+        SoupResult r_d2 = run_soup_search(cfg_d2, life, cr_life);
+        CHECK(r_d2.soups_completed == 64);
+        CHECK(r_d2.total_objects > 0);
+        CHECK(r_d2.sample_indices.size() == 16);
+
+        // Cross-check a deterministic C1 batch with tight max_gen=50 (bounded evolution)
+        SoupConfig cfg_short;
+        cfg_short.soups = 32;
+        cfg_short.seed = "short_maxgen_";
+        cfg_short.symmetry = "C1";
+        cfg_short.threads = 1;
+        cfg_short.stage_a_max_gen = 32;
+        cfg_short.max_gen = 50;
+        cfg_short.sample_count = 8;
+        SoupResult r_short = run_soup_search(cfg_short, life, cr_life);
+        CHECK(r_short.soups_completed == 32);
+    }
 }
 
 void test_ship_engine() {
@@ -211,6 +240,26 @@ void test_ship_engine() {
             CHECK(verify_ship_record(res.records[0], cr_asym));
         }
     }
+
+    // 5. Regression: diagonal c/4d initial_partials support
+    {
+        ShipConfig cfg;
+        cfg.velocity = parse_velocity("c/4d");
+        cfg.sym = ShipSymmetry::C1;
+        cfg.width = 3;
+        cfg.max_width = 5;
+        cfg.lookahead = 3;
+        cfg.threads = 1;
+        cfg.max_solutions = 1;
+        cfg.max_time_sec = 10.0;
+        cfg.initial_partials.push_back(parse_rle("bo$2bo$3o!"));
+
+        ShipResult res = run_ship_search(cfg, life, cr_life);
+        CHECK(!res.records.empty());
+        if (!res.records.empty()) {
+            CHECK(verify_ship_record(res.records[0], cr_life));
+        }
+    }
 }
 
 void test_react_engine() {
@@ -297,6 +346,45 @@ void test_react_engine() {
             CHECK(res.records[0].completed);
             Pattern2D pat = parse_rle(res.records[0].rle);
             CHECK(pat.cells.size() == 12);  // 5 (glider) + 7 (eater1)
+        }
+    }
+
+    // 4. Regression: >64x64 LifeHistory input (128x128 extended wavefront path)
+    {
+        ReactConfig cfg;
+        cfg.mode = ReactMode::Drifter;
+        cfg.input_text =
+            "x = 72, y = 72, rule = LifeHistory\n"
+            "2A$2A60$63b7F$63b2F3A2F$63b2F.B.2F$63b2F3A2F$63b7F!\n";
+        cfg.max_changed = 12;
+        cfg.max_width = 8;
+        cfg.max_height = 8;
+        cfg.max_gen = 32;
+        cfg.complete_background = false;
+        cfg.max_outcomes = 4;
+        cfg.max_time_sec = 10.0;
+
+        ReactResult res = run_react_search(cfg, life, cr_life);
+        CHECK(res.nodes_explored > 0);
+        CHECK(!res.records.empty());
+    }
+
+    // 5. Regression: exact --max-gen stopping (max_gen = 5)
+    {
+        ReactConfig cfg;
+        cfg.mode = ReactMode::Drifter;
+        cfg.input_text = "x = 3, y = 3, rule = LifeHistory\n3A$.B.$3A!\n";
+        cfg.max_changed = 12;
+        cfg.max_width = 8;
+        cfg.max_height = 8;
+        cfg.max_gen = 5;
+        cfg.complete_background = false;
+        cfg.max_outcomes = 16;
+        cfg.max_time_sec = 5.0;
+
+        ReactResult res = run_react_search(cfg, life, cr_life);
+        for (const auto& rec : res.records) {
+            CHECK(rec.period <= 5);
         }
     }
 }

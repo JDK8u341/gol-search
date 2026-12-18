@@ -216,8 +216,7 @@ struct TileWorld {
         uint64_t mask = 0x0101010101010101ull * ((1u << s) - 1u);
         for (const auto& [k, v] : a.world) {
             if (!v) continue;
-            uint64_t main_part = (v >> s) & (~(0x0101010101010101ull * (0xFFu << (8 - s))));
-            // Actually in apgmera bitworld: bit 0 is left (x=0), bit 7 is right (x=7)
+            // In apgmera bitworld: bit 0 is left (x=0), bit 7 is right (x=7)
             // Shifting LEFT (decreasing x by s) moves bits RIGHT in uint64_t (>> s),
             // and bits [0..s-1] spill into tile u-1 at bits [8-s .. 7]!
             uint64_t stay = (v & ~mask) >> s;

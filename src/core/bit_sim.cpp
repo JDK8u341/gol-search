@@ -45,8 +45,8 @@ inline void step_dispatch_8x64(const CompiledRule& rule,
         alignas(32) uint64_t in4[64 * 4];
         alignas(32) uint64_t out4[64 * 4];
 
-        const bool do_lo = (active_mask == 0) || ((active_mask & 0x0Fu) != 0);
-        const bool do_hi = (active_mask == 0) || ((active_mask & 0xF0u) != 0);
+        const bool do_lo = (active_mask & 0x0Fu) != 0;
+        const bool do_hi = (active_mask & 0xF0u) != 0;
 
         if (do_lo) {
             for (int y = 0; y < 64; ++y) {
@@ -80,7 +80,7 @@ inline void step_dispatch_8x64(const CompiledRule& rule,
 
     const bool b0 = (rule.spec().lut[0] != 0);
     for (int l = 0; l < 8; ++l) {
-        if (active_mask != 0 && (active_mask & (1u << l)) == 0) {
+        if ((active_mask & (1u << l)) == 0) {
             for (int y = 0; y < 64; ++y) out_soa[y * 8 + l] = 0;
             continue;
         }
@@ -205,12 +205,13 @@ void BatchGrid8x64::load_pattern(int lane, const Pattern2D& pat, bool center) {
 }
 
 void BatchGrid8x64::step(const CompiledRule& rule, const CpuFeatures& cpu, int gens) {
+    if (active_mask == 0 || gens <= 0) return;
     while (gens >= 2) {
         std::memcpy(prev2, lanes, sizeof(lanes));
         step_dispatch_8x64(rule, cpu, active_mask, lanes, prev);
         step_dispatch_8x64(rule, cpu, active_mask, prev, lanes);
         for (int l = 0; l < 8; ++l) {
-            if (active_mask == 0 || (active_mask & (1u << l)) != 0) {
+            if ((active_mask & (1u << l)) != 0) {
                 lane_gen[l] += 2;
             }
         }
@@ -221,7 +222,7 @@ void BatchGrid8x64::step(const CompiledRule& rule, const CpuFeatures& cpu, int g
         std::memcpy(prev, lanes, sizeof(lanes));
         step_dispatch_8x64(rule, cpu, active_mask, prev, lanes);
         for (int l = 0; l < 8; ++l) {
-            if (active_mask == 0 || (active_mask & (1u << l)) != 0) {
+            if ((active_mask & (1u << l)) != 0) {
                 lane_gen[l] += 1;
             }
         }
@@ -929,7 +930,7 @@ SparseTileGrid::PeriodInfo SparseTileGrid::detect_period_or_ship(const CompiledR
     uint64_t brent_power = 1;
     uint64_t brent_lam = 0;
 
-    const int limit = std::min(max_steps, std::max(max_period, 1));
+    const int limit = std::max(1, max_steps);
     for (int t = 1; t <= limit; ++t) {
         step(rule, 1);
 
@@ -962,7 +963,7 @@ SparseTileGrid::PeriodInfo SparseTileGrid::detect_period_or_ship(const CompiledR
             return res;
         }
 
-        if (brent_lam == brent_power) {
+        if (brent_lam == brent_power || brent_lam >= static_cast<uint64_t>(max_period)) {
             take_snapshot(brent_snap);
             brent_power <<= 1;
             brent_lam = 0;

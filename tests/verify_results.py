@@ -1084,6 +1084,77 @@ def verify_ship_record(rec: dict, default_rule: str = "B3/S23") -> Tuple[bool, s
     return True, f"OK ship p={period} ({dx},{dy}) pop={len(cells)}"
 
 
+def _oriented_variants(cells: Cells, sym: Dict[str, bool]) -> Set[Cells]:
+    """Return all normalized (min_x=0, min_y=0) variants of `cells` permitted by `sym`."""
+    variants: Set[Cells] = set()
+    for a, b, c, d, _ in _allowed_orientations(sym):
+        transformed = frozenset((a * x + b * y, c * x + d * y) for x, y in cells)
+        norm, _, _ = normalize_cells(transformed)
+        variants.add(norm)
+    return variants
+
+
+def _match_catalyst_union(
+    cat_union: Cells,
+    cat_sets: List[Cells],
+    sym: Dict[str, bool],
+) -> bool:
+    """Verify cat_union consists of valid shifted/oriented instances of cat_sets."""
+    if not cat_union or not cat_sets:
+        return False
+    allowed_by_cat = [_oriented_variants(cs, sym) for cs in cat_sets]
+    # Fast path for single catalyst (most common)
+    if len(cat_sets) == 1:
+        norm_u, _, _ = normalize_cells(cat_union)
+        if norm_u in allowed_by_cat[0]:
+            return True
+    # Partition cat_union into Chebyshev<=1 connected components (or <=2 Moore halo)
+    # and match against allowed oriented variants of cat_sets.
+    def _match_comps(comps: List[Cells]) -> bool:
+        if len(comps) > len(cat_sets) or not comps:
+            return False
+        norm_comps = [normalize_cells(c)[0] for c in comps]
+        used = [False] * len(cat_sets)
+
+        def dfs(idx: int) -> bool:
+            if idx == len(norm_comps):
+                return True
+            nc = norm_comps[idx]
+            for j in range(len(cat_sets)):
+                if not used[j] and nc in allowed_by_cat[j]:
+                    used[j] = True
+                    if dfs(idx + 1):
+                        return True
+                    used[j] = False
+            return False
+
+        return dfs(0)
+
+    if _match_comps(moore_halo_components(cat_union)):
+        return True
+
+    # Also check Chebyshev <= 1 (3x3-adjacent) components in case two placed catalysts
+    # sit at Chebyshev distance 2 from each other.
+    rem = set(cat_union)
+    adj_comps: List[Cells] = []
+    offs1 = [(dx, dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1) if dx != 0 or dy != 0]
+    while rem:
+        seed = next(iter(rem))
+        rem.remove(seed)
+        comp = [seed]
+        q = deque([seed])
+        while q:
+            x, y = q.popleft()
+            for dx, dy in offs1:
+                nb = (x + dx, y + dy)
+                if nb in rem:
+                    rem.remove(nb)
+                    comp.append(nb)
+                    q.append(nb)
+        adj_comps.append(frozenset(comp))
+    return _match_comps(adj_comps)
+
+
 def verify_react_record(
     rec: dict,
     default_rule: str = "B3/S23",
@@ -1103,7 +1174,7 @@ def verify_react_record(
 
     live, rle_rule, states = parse_rle(rle)
     effective_rule = rec.get("rule") or rle_rule or default_rule
-    lut, _, _ = parse_rule(effective_rule)
+    lut, sym, _ = parse_rule(effective_rule)
 
     mode = rec.get("mode", "catalyst" if force_catalyst else "drifter")
     max_gen = int(rec.get("max_gen", 1024))
@@ -1116,60 +1187,70 @@ def verify_react_record(
         active_rle = rec.get("active_rle") or rec.get("input_rle")
         max_restore_gen = int(rec.get("max_restore_gen", max_gen))
 
-        if cat_rles and active_rle:
-            # Verify combined pattern = active | union(catalysts)
-            active_cells, _, _ = parse_rle(active_rle)
-            cat_sets = [parse_rle(cr)[0] for cr in cat_rles]
-            for idx_c, cs in enumerate(cat_sets):
-                if not cs:
-                    return False, f"Empty catalyst #{idx_c}"
-                if step(cs, lut) != cs:
-                    return False, f"Catalyst #{idx_c} is not a valid still-life under {effective_rule}"
+        if not cat_rles or not active_rle:
+            return False, "Catalyst mode requires both 'catalyst_rles'/'catalyst_rle' and 'active_rle'/'input_rle'"
 
-            # Check initial pattern contains active and matches live
-            if not active_cells.issubset(live):
-                return False, "Combined RLE does not contain active_rle cells"
-            catalyst_union = live - active_cells
-            # Verify catalyst_union equals placed catalysts (shifted instances or exact coordinates)
-            if not catalyst_union:
-                return False, "Combined RLE has no catalyst cells outside active_rle"
+        active_cells, _, _ = parse_rle(active_rle)
+        if not active_cells:
+            return False, "Empty active_rle in catalyst record"
+        cat_sets = [parse_rle(cr)[0] for cr in cat_rles]
+        for idx_c, cs in enumerate(cat_sets):
+            if not cs:
+                return False, f"Empty catalyst #{idx_c}"
+            if step(cs, lut) != cs:
+                return False, f"Catalyst #{idx_c} is not a valid still-life under {effective_rule}"
 
-            # If explicit placed_catalysts coordinates or single catalyst, verify exact restoration
-            cur = live
-            restored_at: Optional[int] = None
-            settled_period: Optional[int] = None
-            seen_states: Dict[Cells, int] = {live: 0}
-            for g in range(1, max_gen + 1):
-                cur = step(cur, lut)
-                # Check if catalyst region is restored cleanly and isolated from remaining non-catalyst cells
-                if g <= max_restore_gen and catalyst_union.issubset(cur):
-                    # Verify 1-cell halo of catalyst_union has no foreign live cells that corrupt it
-                    halo_ok = True
-                    for cx, cy in catalyst_union:
-                        for dx in (-1, 0, 1):
-                            for dy in (-1, 0, 1):
-                                nb = (cx + dx, cy + dy)
-                                if nb in cur and nb not in catalyst_union:
-                                    halo_ok = False
-                                    break
-                            if not halo_ok:
+        # Handle origin shifts between active_rle and bounding-box-normalized combined rle
+        anchor = next(iter(active_cells))
+        candidate_offsets: List[Tuple[int, int]] = []
+        if active_cells.issubset(live):
+            candidate_offsets.append((0, 0))
+        for lx, ly in sorted(live):
+            off = (lx - anchor[0], ly - anchor[1])
+            if off != (0, 0) and translate_cells(active_cells, off[0], off[1]).issubset(live):
+                candidate_offsets.append(off)
+
+        matched_catalyst_union: Optional[Cells] = None
+        for ox, oy in candidate_offsets:
+            shifted_active = translate_cells(active_cells, ox, oy)
+            cu = live - shifted_active
+            if _match_catalyst_union(cu, cat_sets, sym):
+                matched_catalyst_union = cu
+                break
+
+        if matched_catalyst_union is None:
+            return False, "Combined RLE does not decompose into active_rle + valid oriented catalyst instance(s)"
+
+        catalyst_union = matched_catalyst_union
+        cur = live
+        restored_at: Optional[int] = None
+        settled_period: Optional[int] = None
+        seen_states: Dict[Cells, int] = {live: 0}
+        for g in range(1, max_gen + 1):
+            cur = step(cur, lut)
+            if g <= max_restore_gen and catalyst_union.issubset(cur):
+                halo_ok = True
+                for cx, cy in catalyst_union:
+                    for dx in (-1, 0, 1):
+                        for dy in (-1, 0, 1):
+                            nb = (cx + dx, cy + dy)
+                            if nb in cur and nb not in catalyst_union:
+                                halo_ok = False
                                 break
                         if not halo_ok:
                             break
-                    if halo_ok and restored_at is None:
-                        restored_at = g
-                if cur in seen_states:
-                    settled_period = g - seen_states[cur]
-                    break
-                seen_states[cur] = g
+                    if not halo_ok:
+                        break
+                if halo_ok and restored_at is None:
+                    restored_at = g
+            if cur in seen_states:
+                settled_period = g - seen_states[cur]
+                break
+            seen_states[cur] = g
 
-            if restored_at is None and not catalyst_union.issubset(cur):
-                return False, f"Catalysts did not restore within max_restore_gen={max_restore_gen}"
-            if settled_period is None:
-                # Check if active part exited or stabilized modulo gliders/still life
-                if not catalyst_union.issubset(cur):
-                    return False, "Catalyst not preserved at end of simulation"
-            return True, f"OK catalyst restored_at={restored_at} settled_p={settled_period}"
+        if restored_at is None or not catalyst_union.issubset(cur):
+            return False, f"Catalysts did not restore within max_restore_gen={max_restore_gen} or failed to survive"
+        return True, f"OK catalyst restored_at={restored_at} settled_p={settled_period}"
 
     # Drifter / Oscillator / Reaction mode verification
     # Case A: LifeHistory or explicit bg_rle present
@@ -1535,6 +1616,47 @@ def run_self_test() -> int:
         "completed": True,
     })
     assert not bad_ok, "Verifier failed to catch destroyed catalyst"
+
+    # Missing catalyst_rles / active_rle in catalyst mode MUST fail (never fall back)
+    bad_missing_ok, _ = verify_react_record({
+        "type": "react",
+        "mode": "catalyst",
+        "rule": "B3/S23",
+        "rle": "2o$2o!",
+        "completed": True,
+    }, force_catalyst=True)
+    assert not bad_missing_ok, "Catalyst verifier must fail when catalyst_rles/active_rle missing"
+
+    # Shifted-origin catalyst check (e.g. rotated/shifted glider+eater normalized with origin offset)
+    nw_glider = frozenset((-x, -y) for x, y in glider_cells)
+    nw_eater = translate_cells(frozenset((-x, -y) for x, y in eater_cells), -4, -4)
+    shifted_comb = nw_glider | nw_eater
+    ok_shift, msg_shift = verify_react_record({
+        "type": "react",
+        "mode": "catalyst",
+        "rule": "B3/S23",
+        "rle": to_simple_rle(shifted_comb),
+        "active_rle": to_simple_rle(nw_glider),
+        "catalyst_rles": [eater1_rle],
+        "max_gen": 40,
+        "max_restore_gen": 40,
+        "completed": True,
+    })
+    assert ok_shift, msg_shift
+
+    # Fake catalyst mismatch check (claims block catalyst, actual is eater1)
+    bad_cat_shape, _ = verify_react_record({
+        "type": "react",
+        "mode": "catalyst",
+        "rule": "B3/S23",
+        "rle": to_simple_rle(combined),
+        "active_rle": to_simple_rle(glider_cells),
+        "catalyst_rles": ["2o$2o!"],
+        "max_gen": 40,
+        "max_restore_gen": 40,
+        "completed": True,
+    })
+    assert not bad_cat_shape, "Verifier failed to catch catalyst shape mismatch"
 
     print("[self-test] 5/5 Testing end-to-end soup census verification...")
     sample_seed = "selftest_"

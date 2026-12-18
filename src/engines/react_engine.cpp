@@ -13,6 +13,7 @@
 #include <limits>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -251,6 +252,8 @@ struct PatternOp {
     enum Kind { ReadGrid, ReadRLE, Clear, SetFlag, ClearFlag } kind = ReadGrid;
     int r = 0;
     int c = 0;
+    int pat_w = 0;
+    int pat_h = 0;
     std::vector<std::string> lines;
     std::string rle_text;
     DrRegion reg;
@@ -415,6 +418,9 @@ DrSetup parse_dr_setup(const ReactConfig& cfg) {
     s.max_width = cfg.max_width;
     s.max_height = cfg.max_height;
     s.max_gen = cfg.max_gen;
+    s.skip_stable = cfg.skip_stable;
+    s.skip_fizzle = cfg.skip_fizzle;
+    s.min_period = std::max(1, cfg.min_period);
     s.seed = cfg.seed ? cfg.seed : 1;
 
     const bool use_classic = cfg.classic_mode || looks_like_classic_dr(cfg.input_text);
@@ -650,6 +656,8 @@ DrSetup parse_dr_setup(const ReactConfig& cfg) {
             op.kind = PatternOp::ReadRLE;
             op.r = top_r;
             op.c = left_c;
+            op.pat_w = pw;
+            op.pat_h = ph;
             op.rle_text = inline_pat;
             s.ops.push_back(std::move(op));
         } else {
@@ -689,6 +697,8 @@ DrSetup parse_dr_setup(const ReactConfig& cfg) {
     op.kind = PatternOp::ReadRLE;
     op.r = (s.H - ph) / 2;
     op.c = (s.W - pw) / 2;
+    op.pat_w = pw;
+    op.pat_h = ph;
     op.rle_text = cfg.input_text;
     s.ops.push_back(std::move(op));
     return s;
@@ -789,6 +799,7 @@ public:
     std::array<Word, N> dont_change{};
     std::array<Word, N> dont_count{};
     std::array<Word, N> dont_check{};
+    std::array<Word, N> bg_dont_check{};
     std::array<Word, N> must_reach{};
     std::array<Word, N> playable{};
 
@@ -928,7 +939,7 @@ public:
             for (int dc = -1; dc <= 1; ++dc) {
                 int nc = c + dc;
                 if (nc < 1 || nc >= W - 1) continue;
-                if (Traits::test_bit(dont_check[nr], nc)) continue;
+                if (Traits::test_bit(bg_dont_check[nr], nc)) continue;
                 if (!Traits::test_bit(bg_prop_queued[nr], nc)) {
                     Traits::set_bit(bg_prop_queued[nr], nc);
                     bg_prop_q.emplace_back(static_cast<uint16_t>(nr), static_cast<uint16_t>(nc));
@@ -1162,30 +1173,41 @@ public:
             dont_change[r] = Traits::zero();
             dont_count[r] = Traits::zero();
             dont_check[r] = Traits::zero();
+            bg_dont_check[r] = Traits::zero();
             must_reach[r] = Traits::zero();
             playable[r] = Traits::zero();
             bg_prop_queued[r] = Traits::zero();
             changed_hist[0][r] = Traits::zero();
         }
 
-        // Default interior: rows [2..H-3], cols [2..W-3] are Unknown; 2-cell border is Known0
+        // Default interior: rows [2..H-3], cols [2..W-3] are Unknown; 2-cell border is Known0.
+        // Inner border (r=1, H-2 and c=1, W-2) remains in `playable` with `dont_change` set
+        // so any perturbation spilling onto r=1/H-2 or c=1/W-2 is evaluated and caught!
         const int border = 2;
-        Word row_play = Traits::prefix_mask(W - border) & ~Traits::prefix_mask(border);
         Word row_all_w = Traits::prefix_mask(W);
+        Word row_inner = Traits::prefix_mask(W - 1) & ~Traits::prefix_mask(1);
+        Word row_interior = Traits::prefix_mask(W - border) & ~Traits::prefix_mask(border);
+        Word col_border_outer = Traits::bit(0) | Traits::bit(W - 1);
+        Word col_border_2 = col_border_outer | Traits::bit(1) | Traits::bit(W - 2);
         for (int r = 0; r < H; ++r) {
             if (r >= border && r < H - border) {
-                playable[r] = row_play;
-                bg_may1[r] = row_all_w;
+                playable[r] = row_inner;
+                bg_may1[r] = row_interior;
                 bg_may0[r] = row_all_w;
+                dont_change[r] = col_border_2;
+                bg_dont_check[r] = shared.setup.check_border ? col_border_outer : col_border_2;
+            } else if (r == 1 || r == H - 2) {
+                playable[r] = row_inner;
+                bg_may1[r] = Traits::zero();
+                bg_may0[r] = row_all_w;
+                dont_change[r] = row_all_w;
+                bg_dont_check[r] = shared.setup.check_border ? col_border_outer : row_all_w;
             } else {
                 playable[r] = Traits::zero();
                 bg_may1[r] = Traits::zero();
                 bg_may0[r] = row_all_w;
-                dont_check[r] = row_all_w & ~Traits::zero();
-                if (shared.setup.check_border && r >= 0 && r < H) {
-                    // If check_border is requested, keep outer border checked
-                    dont_check[r] = Traits::zero();
-                }
+                dont_change[r] = row_all_w;
+                bg_dont_check[r] = row_all_w;
             }
         }
 
@@ -1200,7 +1222,10 @@ public:
             if (r < 0 || r >= H || c < 0 || c >= W) return false;
             if (dc_flag) Traits::set_bit(dont_change[r], c);
             if (dcnt_flag) Traits::set_bit(dont_count[r], c);
-            if (dchk_flag) Traits::set_bit(dont_check[r], c);
+            if (dchk_flag) {
+                Traits::set_bit(dont_check[r], c);
+                Traits::set_bit(bg_dont_check[r], c);
+            }
             if (bg_v >= 0) {
                 if (!set_bg_and_propagate(r, c, static_cast<uint8_t>(bg_v))) return false;
                 if (cr_v >= 0 && cr_v != bg_v) {
@@ -1345,12 +1370,18 @@ public:
                         } else if (op.kind == PatternOp::SetFlag) {
                             if (op.flag_bit == 0) Traits::set_bit(dont_change[rr], cc);
                             else if (op.flag_bit == 1) Traits::set_bit(dont_count[rr], cc);
-                            else if (op.flag_bit == 2) Traits::set_bit(dont_check[rr], cc);
+                            else if (op.flag_bit == 2) {
+                                Traits::set_bit(dont_check[rr], cc);
+                                Traits::set_bit(bg_dont_check[rr], cc);
+                            }
                             else if (op.flag_bit == 3) Traits::set_bit(must_reach[rr], cc);
                         } else if (op.kind == PatternOp::ClearFlag) {
                             if (op.flag_bit == 0) Traits::clear_bit(dont_change[rr], cc);
                             else if (op.flag_bit == 1) Traits::clear_bit(dont_count[rr], cc);
-                            else if (op.flag_bit == 2) Traits::clear_bit(dont_check[rr], cc);
+                            else if (op.flag_bit == 2) {
+                                Traits::clear_bit(dont_check[rr], cc);
+                                Traits::clear_bit(bg_dont_check[rr], cc);
+                            }
                             else if (op.flag_bit == 3) Traits::clear_bit(must_reach[rr], cc);
                         }
                     }
@@ -1361,7 +1392,7 @@ public:
         // Initial propagation on all non-dont_check known cells (just to be 100% consistent)
         for (int r = 1; r < H - 1; ++r) {
             for (int c = 1; c < W - 1; ++c) {
-                if (!Traits::test_bit(dont_check[r], c) && is_bg_known(r, c)) {
+                if (!Traits::test_bit(bg_dont_check[r], c) && is_bg_known(r, c)) {
                     enqueue_bg_3x3(r, c);
                 }
             }
@@ -2032,7 +2063,7 @@ public:
         for (int margin : {4, 6, 8}) {
             const int bw = out.bbox_w + 2 * margin;
             const int bh = out.bbox_h + 2 * margin;
-            if (bw > 96 || bh > 96) continue;
+            if (bw > 144 || bh > 144) continue;
 
             // Grid including 1-cell dead border around bw x bh
             const int gw = bw + 2;
@@ -2154,6 +2185,7 @@ public:
                 rec.rle = to_rle(osc_phase, rule.canonical_name);
                 rec.period = out.period;
                 rec.apgcode = encode_apgcode(osc_phase, compiled, std::max(out.period * 2, 64));
+                rec.max_gen = std::max(cfg.max_gen, out.period + 4);
                 rec.completed = true;
                 rec.verified = true;
                 return rec;
@@ -2184,6 +2216,7 @@ public:
                 rec.apgcode = final_pat.cells.empty()
                                   ? std::string("xs0_0")
                                   : encode_apgcode(final_pat, compiled, 64);
+                rec.max_gen = max_sim_check;
                 rec.completed = true;
                 rec.verified = true;
                 return rec;
@@ -2505,6 +2538,10 @@ ReactResult run_drifter_engine(const ReactConfig& cfg,
         }
     }
 
+    if (eff_rule->lut[0] != 0) {
+        throw std::invalid_argument("react_engine does not support B0 rules (lut[0] == 1)");
+    }
+
     // Force lazy tri_tables initialization once before spawning worker threads
     const TriRuleTables& tri = eff_compiled->tri_tables();
 
@@ -2533,7 +2570,20 @@ ReactResult run_drifter_engine(const ReactConfig& cfg,
                         fits = false;
                         break;
                     }
-                } else if (op.kind != PatternOp::ReadRLE) {
+                } else if (op.kind == PatternOp::ReadRLE) {
+                    int pw = op.pat_w;
+                    int ph = op.pat_h;
+                    if (pw <= 0 || ph <= 0) {
+                        Pattern2D p = parse_rle(op.rle_text);
+                        pw = std::max(1, p.width);
+                        ph = std::max(1, p.height);
+                    }
+                    if (op.r - sr < 10 || op.r + ph - sr > target_h - 10 ||
+                        op.c - sc < 10 || op.c + pw - sc > target_w - 10) {
+                        fits = false;
+                        break;
+                    }
+                } else {
                     if (op.reg.minr - sr < 2 || op.reg.maxr - sr >= target_h - 2 ||
                         op.reg.minc - sc < 2 || op.reg.maxc - sc >= target_w - 2) {
                         fits = false;
@@ -2747,6 +2797,10 @@ inline void bbox_64x64(const uint64_t rows[64], int& out_w, int& out_h) {
 ReactResult run_catalyst_engine(const ReactConfig& cfg,
                                 const RuleSpec& rule,
                                 const CompiledRule& compiled) {
+    if (rule.lut[0] != 0) {
+        throw std::invalid_argument("react_engine does not support B0 rules (lut[0] == 1)");
+    }
+
     auto t_start = std::chrono::steady_clock::now();
     ReactResult res;
     res.rule = rule.canonical_name;
@@ -2908,7 +2962,8 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
     auto verify_and_record = [&](const std::array<uint64_t, 64>& init_rows,
                                  const std::array<uint64_t, 64>& cat_rows,
                                  const std::array<uint64_t, 64>& cat_halo,
-                                 int restore_g) {
+                                 int restore_g,
+                                 const std::vector<int>& cat_indices) {
         if (stop.load(std::memory_order_relaxed)) return;
 
         // Verify independently on unbounded SparseTileGrid!
@@ -3022,6 +3077,21 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
                               : encode_apgcode(final_pat, compiled, 128);
         std::string rle = to_rle(comb_pat, rule.canonical_name);
 
+        // Build shifted active_rle (exact coordinates matching comb_pat) and catalyst_rles
+        Pattern2D shifted_active;
+        shifted_active.width = comb_pat.width;
+        shifted_active.height = comb_pat.height;
+        shifted_active.cells.reserve(norm_active.cells.size());
+        for (auto [ax, ay] : norm_active.cells) {
+            shifted_active.cells.emplace_back(ox_active + ax - minx, oy_active + ay - miny);
+        }
+        std::string act_rle = to_rle(shifted_active, rule.canonical_name);
+        std::vector<std::string> cat_rles_vec;
+        cat_rles_vec.reserve(cat_indices.size());
+        for (int ci : cat_indices) {
+            cat_rles_vec.push_back(to_rle(oriented_cats[static_cast<size_t>(ci)], rule.canonical_name));
+        }
+
         // Deduplicate by initial-combined canonical hash
         SparseTileGrid hgrid(&compiled);
         hgrid.load_pattern(comb_pat);
@@ -3041,6 +3111,9 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
         rec.apgcode = std::move(apg);
         rec.rle = std::move(rle);
         rec.period = claimed_period;
+        rec.active_rle = std::move(act_rle);
+        rec.catalyst_rles = std::move(cat_rles_vec);
+        rec.max_gen = max_gen;
         rec.completed = true;
         rec.verified = true;
         records.push_back(std::move(rec));
@@ -3119,7 +3192,7 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
         if (restored_g > 0 && (settled || restored_g <= max_restore)) {
             std::array<uint64_t, 64> init_rows = active_traj[0];
             for (int y = 0; y < 64; ++y) init_rows[y] |= cand.cat_rows[y];
-            verify_and_record(init_rows, cand.cat_rows, cand.cat_halo, restored_g);
+            verify_and_record(init_rows, cand.cat_rows, cand.cat_halo, restored_g, {cand.cat_idx});
         }
     };
 
@@ -3245,7 +3318,7 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
                 if (restored_g > 0 && (settled || restored_g <= max_restore)) {
                     std::array<uint64_t, 64> init_rows = active_traj[0];
                     for (int y = 0; y < 64; ++y) init_rows[y] |= both_rows[y];
-                    verify_and_record(init_rows, both_rows, both_halo, restored_g);
+                    verify_and_record(init_rows, both_rows, both_halo, restored_g, {c1.cat_idx, c2.cat_idx});
                 }
                 (void)mod_valid;
             }

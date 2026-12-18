@@ -18,12 +18,14 @@ import json
 import os
 from pathlib import Path
 import platform
+import queue
 import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -60,7 +62,7 @@ def run_streaming_until_k_matches(
     cwd: Optional[Path] = None,
     timeout: float = 120.0,
 ) -> Dict[str, Any]:
-    """Run command and measure time until regex matches `target_matches` times or exit."""
+    """Run command with non-blocking reader thread until regex matches `target_matches` times or timeout."""
     t0 = time.perf_counter()
     proc = subprocess.Popen(
         list(cmd),
@@ -70,14 +72,42 @@ def run_streaming_until_k_matches(
         text=True,
         bufsize=1,
     )
+    q: queue.Queue[Optional[str]] = queue.Queue()
+
+    def _reader() -> None:
+        assert proc.stdout is not None
+        try:
+            for ln in proc.stdout:
+                q.put(ln)
+        finally:
+            q.put(None)
+
+    reader_t = threading.Thread(target=_reader, daemon=True)
+    reader_t.start()
+
     matched_lines: List[str] = []
     first_match_sec: Optional[float] = None
     k_match_sec: Optional[float] = None
     lines: List[str] = []
     timed_out = False
+    eof = False
+
     try:
-        assert proc.stdout is not None
-        for line in proc.stdout:
+        while not eof:
+            rem = timeout - (time.perf_counter() - t0)
+            if rem <= 0:
+                timed_out = True
+                proc.terminate()
+                break
+            try:
+                line = q.get(timeout=min(0.1, rem))
+            except queue.Empty:
+                if proc.poll() is not None and q.empty():
+                    break
+                continue
+            if line is None:
+                eof = True
+                break
             lines.append(line)
             if pattern.search(line):
                 now = time.perf_counter() - t0
@@ -88,18 +118,16 @@ def run_streaming_until_k_matches(
                     k_match_sec = now
                     proc.terminate()
                     break
-            if (time.perf_counter() - t0) > timeout:
-                timed_out = True
-                proc.terminate()
-                break
         try:
             rc = proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
             rc = proc.wait()
     finally:
+        reader_t.join(timeout=2)
         if proc.stdout:
             proc.stdout.close()
+
     dt = time.perf_counter() - t0
     return {
         "returncode": rc,
@@ -251,21 +279,21 @@ def bench_b3_ship_c3(
     quick: bool,
 ) -> Dict[str, Any]:
     runs: List[Dict[str, Any]] = []
-    # B3a: time-to-first c/3 ship (even symmetry, W=8..10) at T=1 and T=T_max
+    # B3a: Apples-to-apples full search space (c1) time-to-first c/3 ship (W=8..10) at T=1 and T=T_max
     for t in threads_list:
-        golx_json = artifacts_dir / f"B3a_golx_t{t}.json"
+        golx_json = artifacts_dir / f"B3a_golx_c1_t{t}.json"
         rc_g, out_g, err_g, dt_g = run_cmd([
             str(golx_bin), "ship",
             "--rule", "B3/S23",
             "-v", "c/3",
-            "--sym", "even",
+            "--sym", "c1",
             "-w", "8", "-x", "10",
             "--max-solutions", "1",
             "--threads", str(t),
             "--max-time", "120",
             "--json", str(golx_json),
         ], timeout=150)
-        ver = verify_output("ship", golx_json) if (rc_g == 0 and golx_json.exists()) else {"passed": False}
+        ver = verify_output("ship", golx_json) if (rc_g == 0 and golx_json.exists() and golx_json.read_text().strip() not in ("", "[]")) else {"passed": False}
 
         with tempfile.TemporaryDirectory() as tmpd:
             ik_res = run_streaming_until_k_matches(
@@ -277,7 +305,7 @@ def bench_b3_ship_c3(
             )
         ik_time = ik_res["first_match_sec"] or ik_res["elapsed_sec"]
         runs.append({
-            "subcase": "B3a_first_c3_even_w8_10",
+            "subcase": "B3a_first_c3_c1_w8_10",
             "threads": t,
             "golx": {"returncode": rc_g, "wall_sec": round(dt_g, 4), "verified": ver["passed"]},
             "ikpx2": {
@@ -288,7 +316,7 @@ def bench_b3_ship_c3(
             "speedup": round(ik_time / dt_g, 3) if dt_g > 0 else None,
         })
 
-    # B3b: c/3 c1 width exhaustion (W=7..9 full, W=5..6 quick) at T_max
+    # B3b: c/3 c1 width exhaustion (W=7..9 full/default, W=5..6 quick) at T_max
     t_max = threads_list[-1]
     w_lo, w_hi = (5, 6) if quick else (7, 9)
     lim_s = 15 if quick else 120
@@ -317,6 +345,26 @@ def bench_b3_ship_c3(
         "golx": {"returncode": rc_g, "wall_sec": round(dt_g, 4), "verified": ver["passed"]},
         "ikpx2": {"returncode": rc_i, "wall_sec": round(dt_i, 4)},
         "speedup": round(dt_i / dt_g, 3) if dt_g > 0 else None,
+    })
+
+    # B3c: golx dedicated --sym even feature benchmark (W=8..10, Turtle)
+    golx_even_json = artifacts_dir / f"B3c_golx_even_t{t_max}.json"
+    rc_e, _, _, dt_e = run_cmd([
+        str(golx_bin), "ship",
+        "--rule", "B3/S23",
+        "-v", "c/3",
+        "--sym", "even",
+        "-w", "8", "-x", "10",
+        "--max-solutions", "1",
+        "--threads", str(t_max),
+        "--max-time", "60",
+        "--json", str(golx_even_json),
+    ], timeout=90)
+    ver_e = verify_output("ship", golx_even_json) if (rc_e == 0 and golx_even_json.exists() and golx_even_json.read_text().strip() not in ("", "[]")) else {"passed": False}
+    runs.append({
+        "subcase": "B3c_golx_sym_even_w8_10",
+        "threads": t_max,
+        "golx": {"returncode": rc_e, "wall_sec": round(dt_e, 4), "verified": ver_e["passed"]},
     })
     return {"id": "B3", "category": "ship", "rule": "B3/S23", "runs": runs}
 
@@ -520,6 +568,11 @@ def bench_b7_react_int(
     lh_in = artifacts_dir / "B7_a5_spark.rle"
     lh_in.write_text("x = 1, y = 1, rule = LifeHistory\nC!\n", encoding="utf-8")
 
+    # Check if golx react supports --skip-stable / --skip-fizzle / --min-period (added by M2-C/M3-A)
+    _, help_out, help_err, _ = run_cmd([str(golx_bin), "react", "--help"])
+    has_filter_flags = "--skip-stable" in (help_out + help_err)
+    extra_filter = ["--skip-stable", "--skip-fizzle", "--min-period", "4"] if has_filter_flags else []
+
     for t in threads_list:
         g_out = artifacts_dir / f"B7_a5_c0_t{t}.jsonl"
         rc_g, out_g, err_g, dt_g = run_cmd([
@@ -534,6 +587,7 @@ def bench_b7_react_int(
             "--max-outcomes", "0",
             "--max-time", str(max_t),
             "--threads", str(t),
+            *extra_filter,
             "--json", str(g_out),
         ], timeout=int(max_t) + 30)
 
@@ -553,6 +607,7 @@ def bench_b7_react_int(
         runs.append({
             "workload": "a5_spark_oscillators",
             "threads": t,
+            "filter_flags_parity": has_filter_flags,
             "golx_complete0": {"returncode": rc_g, "wall_sec": round(dt_g, 4), "summary": out_g.strip().splitlines()[:3]},
             "drift": {"returncode": rc_df, "wall_sec": round(dt_df, 4), "stats": _parse_drift_stats(out_df + err_df)},
         })
@@ -571,6 +626,7 @@ def bench_b7_react_int(
         "--max-outcomes", "16",
         "--max-time", "15",
         "--threads", str(threads_list[-1]),
+        *extra_filter,
         "--json", str(comp_json),
     ], timeout=45)
     ver_b7 = verify_output("react", comp_json, ["--strict-complete"]) if (rc_c == 0 and comp_json.exists() and comp_json.read_text().strip()) else {"passed": False}
@@ -635,8 +691,8 @@ def run_local(args: argparse.Namespace) -> int:
         else [s.strip().upper() for s in args.benchmarks.split(",") if s.strip()]
     )
 
-    b1_soups = 20000 if args.quick else args.b1_soups
-    b2_soups = 10000 if args.quick else args.b2_soups
+    b1_soups = 20000 if args.quick else (1000000 if args.full else args.b1_soups)
+    b2_soups = 10000 if args.quick else (500000 if args.full else args.b2_soups)
 
     results: List[Dict[str, Any]] = []
     if "B1" in selected:
@@ -721,11 +777,13 @@ def run_colab(args: argparse.Namespace) -> int:
             extra_flags = []
             if args.quick:
                 extra_flags.append("--quick")
+            if args.full:
+                extra_flags.append("--full")
             if args.benchmarks != "all":
                 extra_flags.extend(["--benchmarks", args.benchmarks])
-            if args.b1_soups != 1000000:
+            if args.b1_soups != 200000:
                 extra_flags.extend(["--b1-soups", str(args.b1_soups)])
-            if args.b2_soups != 200000:
+            if args.b2_soups != 100000:
                 extra_flags.extend(["--b2-soups", str(args.b2_soups)])
             if args.threads_max > 0:
                 extra_flags.extend(["--threads-max", str(args.threads_max)])
@@ -752,7 +810,7 @@ sh('bash scripts/build.sh')
 sh('bash scripts/setup_baselines.sh')
 sh('ctest --test-dir build --output-on-failure')
 sh('python3 tests/verify_results.py --self-test')
-sh('python3 scripts/run_benchmarks.py --mode local --out-dir /content/gol_search/results/colab {" ".join(extra_flags)}')
+sh('python3 -u scripts/run_benchmarks.py --mode local --out-dir /content/gol_search/results/colab {" ".join(extra_flags)}')
 
 with tarfile.open('/content/colab_results.tar.gz', 'w:gz') as tf:
     tf.add('/content/gol_search/results/colab', arcname='.')
@@ -789,8 +847,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--out-dir", default="", help="Output directory for JSON/MD/artifacts")
     parser.add_argument("--benchmarks", default="all", help="Comma-separated list e.g. B1,B3,B6 or 'all'")
     parser.add_argument("--quick", action="store_true", help="Scaled-down smoke benchmark suite")
-    parser.add_argument("--b1-soups", type=int, default=1000000)
-    parser.add_argument("--b2-soups", type=int, default=200000)
+    parser.add_argument("--full", action="store_true", help="Full 1M/500k soup workload")
+    parser.add_argument("--b1-soups", type=int, default=200000)
+    parser.add_argument("--b2-soups", type=int, default=100000)
     parser.add_argument("--threads-max", type=int, default=0, help="0 = min(8, nproc)")
     parser.add_argument("--colab-bin", default="/home/lenovo/.local/bin/colab")
     parser.add_argument("--colab-session", default="golx_bench")

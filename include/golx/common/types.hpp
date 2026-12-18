@@ -47,6 +47,9 @@ struct SearchRecord {
     int dy = 0;
     bool completed = true;
     bool verified = false;
+    int max_gen = 0;
+    std::string active_rle;
+    std::vector<std::string> catalyst_rles;
 };
 
 }  // namespace golx
