@@ -91,20 +91,63 @@ python3 tests/verify_results.py --check-repo
 bash scripts/build.sh -DGOLX_ENABLE_CUDA=ON
 ```
 
-### 3.2 Windows Native Build (Optional / Windows 原生构建)
+### 3.2 Windows Native Build (LLVM Clang / MinGW-w64 / Windows 原生构建)
 
 #### English
-`CMakeLists.txt` supports MSVC (`/W3`, `/arch:AVX2`, `/arch:AVX512` per ISA translation unit) or MinGW-w64:
+`golx` has zero POSIX/Linux OS dependencies and builds cleanly into a native Windows x64 binary (`build_win\golx.exe`) with full runtime AVX-512 / AVX2 / BMI2 SIMD dispatch.
+
+> **Recommended Compilers on Windows**: Use **LLVM Clang (`clang++`)** or **MSYS2 / MinGW-w64 (`g++` or `clang++`)**.  
+> The `soup_engine` AVX-512 / AVX2 `Tile24` hot paths use GCC/Clang per-function `__attribute__((target(...)))` multiversioning, so LLVM Clang or MinGW-w64 GCC is recommended over pure MSVC (`cl.exe`) to build cleanly with full SIMD performance.
+
+**Option A — One-command PowerShell helper (auto-detects LLVM `clang++` + VS Build Tools / Ninja, or MinGW-w64 `g++`):**
 ```powershell
-cmake -S . -B build_win -DCMAKE_BUILD_TYPE=Release
-cmake --build build_win --config Release -j
+.\scripts\build.ps1
+ctest --test-dir build_win --output-on-failure
+.\build_win\golx.exe rule-info --rule B3/S23
+```
+
+**Option B — Manual LLVM Clang + Visual Studio Build Tools (PowerShell / x64 Native Tools Command Prompt):**
+```powershell
+# Inside "x64 Native Tools Command Prompt for VS 2022" (or after calling vcvars64.bat)
+cmake -S . -B build_win -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
+cmake --build build_win -j
+ctest --test-dir build_win --output-on-failure
+```
+
+**Option C — MSYS2 UCRT64 / MINGW64 shell (`g++` or `clang++`):**
+```bash
+pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+cmake -S . -B build_win -G Ninja -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release
+cmake --build build_win -j
+ctest --test-dir build_win --output-on-failure
 ```
 
 #### 中文
-`CMakeLists.txt` 原生兼容 MSVC（按编译单元分别启用 `/arch:AVX2` 与 `/arch:AVX512`）及 MinGW-w64：
+`golx` 不依赖任何 Linux/POSIX 系统调用，可直接编译为 **Windows 原生 x64 可执行文件（`build_win\golx.exe`）**，并在运行时自动启用完整的 AVX-512 / AVX2 / BMI2 SIMD 加速。
+
+> **Windows 推荐编译器**：请使用 **LLVM Clang（`clang++`）** 或 **MSYS2 / MinGW-w64（`g++` / `clang++`）**。  
+> 由于 `soup_engine` 中的 AVX-512 / AVX2 `Tile24` 热路径使用了 GCC/Clang 的函数级 `__attribute__((target(...)))` 多版本指令集分发，建议使用 LLVM Clang 或 MinGW-w64 GCC（而非纯 MSVC `cl.exe`）进行原生编译，以零改动获得完整的高性能 SIMD 路径。
+
+**方式一 —— 一键 PowerShell 脚本（自动检测本机 LLVM `clang++` + VS Build Tools/Ninja，或 MinGW-w64 `g++`）：**
 ```powershell
-cmake -S . -B build_win -DCMAKE_BUILD_TYPE=Release
-cmake --build build_win --config Release -j
+.\scripts\build.ps1
+ctest --test-dir build_win --output-on-failure
+.\build_win\golx.exe rule-info --rule B3/S23
+```
+
+**方式二 —— 手动使用 LLVM Clang + Visual Studio Build Tools（在 `x64 Native Tools Command Prompt` 或执行 `vcvars64.bat` 后）：**
+```powershell
+cmake -S . -B build_win -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
+cmake --build build_win -j
+ctest --test-dir build_win --output-on-failure
+```
+
+**方式三 —— MSYS2 UCRT64 / MINGW64 终端（使用 `g++` 或 `clang++`）：**
+```bash
+pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+cmake -S . -B build_win -G Ninja -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release
+cmake --build build_win -j
+ctest --test-dir build_win --output-on-failure
 ```
 
 ---
