@@ -1,0 +1,4957 @@
+#include "golx/engines/soup_engine.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <charconv>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#if defined(__GNUC__) || defined(__clang__)
+#include <immintrin.h>
+#endif
+
+#include "golx/common/cpu_features.hpp"
+#include "golx/common/hashsoup.hpp"
+#include "golx/core/apgcode.hpp"
+#include "golx/core/bit_sim.hpp"
+
+#ifdef GOLX_HAS_CUDA
+#include "golx/cuda/soup_cuda.hpp"
+#endif
+
+namespace golx {
+namespace {
+
+constexpr uint64_t kMask48 = (1ULL << 48) - 1ULL;
+constexpr int32_t kNbrDx[8] = {-1, 0, 1, -1, 1, -1, 0, 1};
+constexpr int32_t kNbrDy[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
+
+inline int ctz32(uint32_t x) { return std::countr_zero(x); }
+inline int clz32(uint32_t x) { return std::countl_zero(x); }
+inline int ctz64(uint64_t x) { return std::countr_zero(x); }
+inline int clz64(uint64_t x) { return std::countl_zero(x); }
+
+inline uint64_t splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("popcnt")))
+inline uint32_t fast_popcnt64(uint64_t x) {
+    return static_cast<uint32_t>(__builtin_popcountll(x));
+}
+#else
+inline uint32_t fast_popcnt64(uint64_t x) {
+    return static_cast<uint32_t>(std::popcount(x));
+}
+#endif
+
+// =============================================================================
+// Fast Zero-Allocation Hashsoup (100% bit-identical to golx::hashsoup)
+// =============================================================================
+
+inline uint32_t sha_rotr(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32 - n));
+}
+
+void sha256_transform(uint32_t state[8], const uint8_t block[64]) {
+    static constexpr uint32_t K64[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u,
+        0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+        0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u,
+        0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u,
+        0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+        0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
+        0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au,
+        0x5b9cca4fu, 0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+        0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+
+    uint32_t m[64];
+    for (int i = 0; i < 16; ++i) {
+        m[i] = (static_cast<uint32_t>(block[4 * i]) << 24) |
+               (static_cast<uint32_t>(block[4 * i + 1]) << 16) |
+               (static_cast<uint32_t>(block[4 * i + 2]) << 8) |
+               (static_cast<uint32_t>(block[4 * i + 3]));
+    }
+    for (int i = 16; i < 64; ++i) {
+        uint32_t s0 = sha_rotr(m[i - 15], 7) ^ sha_rotr(m[i - 15], 18) ^ (m[i - 15] >> 3);
+        uint32_t s1 = sha_rotr(m[i - 2], 17) ^ sha_rotr(m[i - 2], 19) ^ (m[i - 2] >> 10);
+        m[i] = m[i - 16] + s0 + m[i - 7] + s1;
+    }
+
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+
+    for (int i = 0; i < 64; ++i) {
+        uint32_t S1 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t temp1 = h + S1 + ch + K64[i] + m[i];
+        uint32_t S0 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t temp2 = S0 + maj;
+
+        h = g;
+        g = f;
+        f = e;
+        e = d + temp1;
+        d = c;
+        c = b;
+        b = a;
+        a = temp1 + temp2;
+    }
+
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+}
+
+void sha256_bytes(const uint8_t* data, size_t len, uint8_t digest[32]) {
+    uint32_t state[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                         0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    uint8_t buf[64];
+    size_t offset = 0;
+    while (len - offset >= 64) {
+        sha256_transform(state, data + offset);
+        offset += 64;
+    }
+    const size_t rem = len - offset;
+    if (rem > 0) std::memcpy(buf, data + offset, rem);
+    buf[rem] = 0x80;
+    if (rem < 56) {
+        std::memset(buf + rem + 1, 0, 56 - (rem + 1));
+    } else {
+        std::memset(buf + rem + 1, 0, 64 - (rem + 1));
+        sha256_transform(state, buf);
+        std::memset(buf, 0, 56);
+    }
+    const uint64_t bitlen = static_cast<uint64_t>(len) * 8ULL;
+    for (int b = 0; b < 8; ++b) {
+        buf[63 - b] = static_cast<uint8_t>((bitlen >> (8 * b)) & 0xFFu);
+    }
+    sha256_transform(state, buf);
+    for (int w = 0; w < 8; ++w) {
+        digest[4 * w + 0] = static_cast<uint8_t>((state[w] >> 24) & 0xFFu);
+        digest[4 * w + 1] = static_cast<uint8_t>((state[w] >> 16) & 0xFFu);
+        digest[4 * w + 2] = static_cast<uint8_t>((state[w] >> 8) & 0xFFu);
+        digest[4 * w + 3] = static_cast<uint8_t>(state[w] & 0xFFu);
+    }
+}
+
+inline void transpose8rS32(const uint8_t* A, int m, int n, uint8_t* B) {
+    uint32_t x = (static_cast<uint32_t>(A[0]) << 24) |
+                 (static_cast<uint32_t>(A[m]) << 16) |
+                 (static_cast<uint32_t>(A[2 * m]) << 8) |
+                 static_cast<uint32_t>(A[3 * m]);
+    uint32_t y = (static_cast<uint32_t>(A[4 * m]) << 24) |
+                 (static_cast<uint32_t>(A[5 * m]) << 16) |
+                 (static_cast<uint32_t>(A[6 * m]) << 8) |
+                 static_cast<uint32_t>(A[7 * m]);
+
+    uint32_t t = (x ^ (x >> 7)) & 0x00AA00AAu;
+    x = x ^ t ^ (t << 7);
+    t = (y ^ (y >> 7)) & 0x00AA00AAu;
+    y = y ^ t ^ (t << 7);
+
+    t = (x ^ (x >> 14)) & 0x0000CCCCu;
+    x = x ^ t ^ (t << 14);
+    t = (y ^ (y >> 14)) & 0x0000CCCCu;
+    y = y ^ t ^ (t << 14);
+
+    t = (x & 0xF0F0F0F0u) | ((y >> 4) & 0x0F0F0F0Fu);
+    y = ((x << 4) & 0xF0F0F0F0u) | (y & 0x0F0F0F0Fu);
+    x = t;
+
+    B[0] = static_cast<uint8_t>(x >> 24);
+    B[n] = static_cast<uint8_t>(x >> 16);
+    B[2 * n] = static_cast<uint8_t>(x >> 8);
+    B[3 * n] = static_cast<uint8_t>(x);
+    B[4 * n] = static_cast<uint8_t>(y >> 24);
+    B[5 * n] = static_cast<uint8_t>(y >> 16);
+    B[6 * n] = static_cast<uint8_t>(y >> 8);
+    B[7 * n] = static_cast<uint8_t>(y);
+}
+
+inline void transpose16(const uint8_t* A, uint8_t* B) {
+    transpose8rS32(A, 2, 2, B);
+    transpose8rS32(A + 16, 2, 2, B + 1);
+    transpose8rS32(A + 1, 2, 2, B + 16);
+    transpose8rS32(A + 17, 2, 2, B + 17);
+}
+
+inline uint16_t reverse16(uint16_t x) {
+    x = static_cast<uint16_t>(((x & 0xAAAAu) >> 1) | ((x & 0x5555u) << 1));
+    x = static_cast<uint16_t>(((x & 0xCCCCu) >> 2) | ((x & 0x3333u) << 2));
+    x = static_cast<uint16_t>(((x & 0xF0F0u) >> 4) | ((x & 0x0F0Fu) << 4));
+    return static_cast<uint16_t>((x >> 8) | (x << 8));
+}
+
+enum class SoupSymKind {
+    C1,
+    D2_xo,
+    D2_p1,
+    D2_p2,
+    D2_p1_gO1s0,
+    C2_4,
+    C2_2,
+    C2_1,
+    D4_4_group,
+    D4_p2,
+    D4_1_group,
+    Fallback
+};
+
+struct ParsedSym {
+    SoupSymKind kind = SoupSymKind::Fallback;
+    bool mix_diag = false;
+    bool use_tsegid_vh = false;
+    bool is_c2_2 = false;
+    bool is_10x10 = false;
+    std::string norm_sym;
+};
+
+ParsedSym parse_soup_sym(const std::string& sym_in) {
+    ParsedSym ps;
+    std::string sym = sym_in;
+    if (!sym.empty() && sym[0] == 'G') sym[0] = 'C';
+    else if (!sym.empty() && sym[0] == 'H') sym[0] = 'D';
+    ps.norm_sym = sym;
+
+    ps.mix_diag = (sym == "D2_xo" || sym == "D2_x" || sym == "D8_4" ||
+                   sym == "D8_1" || sym == "D4_x4" || sym == "D4_x1");
+    ps.use_tsegid_vh = (sym == "C4_1" || sym == "C4_4" || sym == "D4_x1" || sym == "D4_x4");
+    ps.is_c2_2 = (sym == "C2_2");
+    ps.is_10x10 = (sym == "10x10");
+
+    if (sym == "C1" || sym == "G1" || sym == "D2_x" || sym == "10x10") {
+        ps.kind = SoupSymKind::C1;
+    } else if (sym == "D2_xo") {
+        ps.kind = SoupSymKind::D2_xo;
+    } else if (sym == "D2_+1") {
+        ps.kind = SoupSymKind::D2_p1;
+    } else if (sym == "D2_+2") {
+        ps.kind = SoupSymKind::D2_p2;
+    } else if (sym == "D2_+1_gO1s0") {
+        ps.kind = SoupSymKind::D2_p1_gO1s0;
+    } else if (sym == "C2_4") {
+        ps.kind = SoupSymKind::C2_4;
+    } else if (sym == "C2_2") {
+        ps.kind = SoupSymKind::C2_2;
+    } else if (sym == "C2_1") {
+        ps.kind = SoupSymKind::C2_1;
+    } else if (sym == "D8_4" || sym == "D4_+4" || sym == "D4_x4" || sym == "C4_4") {
+        ps.kind = SoupSymKind::D4_4_group;
+    } else if (sym == "D4_+2") {
+        ps.kind = SoupSymKind::D4_p2;
+    } else if (sym == "D8_1" || sym == "D4_+1" || sym == "D4_x1" || sym == "C4_1") {
+        ps.kind = SoupSymKind::D4_1_group;
+    } else {
+        ps.kind = SoupSymKind::Fallback;
+    }
+    return ps;
+}
+
+inline void extract_16x16_from_digest(const uint8_t d[32], uint16_t rows[16]) {
+    for (int y = 0; y < 8; ++y) {
+        rows[y] = static_cast<uint16_t>(d[2 * y + 1]) |
+                  (static_cast<uint16_t>(d[2 * y]) << 8);
+        rows[8 + y] = static_cast<uint16_t>(d[2 * y + 17]) |
+                      (static_cast<uint16_t>(d[2 * y + 16]) << 8);
+    }
+}
+
+void fast_hashsoup(std::string_view prehash_prefix,
+                   uint64_t soup_idx,
+                   const ParsedSym& ps,
+                   const std::string& raw_sym,
+                   SoupSeed& out) {
+    if (ps.kind == SoupSymKind::Fallback) {
+        std::string full(prehash_prefix);
+        full += std::to_string(soup_idx);
+        out = hashsoup(full, raw_sym);
+        return;
+    }
+
+    uint8_t stack_msg[256];
+    std::string heap_msg;
+    const uint8_t* msg_ptr = nullptr;
+    size_t msg_len = 0;
+
+    if (prehash_prefix.size() + 24 <= sizeof(stack_msg)) {
+        if (!prehash_prefix.empty()) {
+            std::memcpy(stack_msg, prehash_prefix.data(), prehash_prefix.size());
+        }
+        char* num_start = reinterpret_cast<char*>(stack_msg + prehash_prefix.size());
+        auto [ptr, ec] = std::to_chars(num_start, reinterpret_cast<char*>(stack_msg + sizeof(stack_msg)), soup_idx);
+        (void)ec;
+        msg_ptr = stack_msg;
+        msg_len = static_cast<size_t>(ptr - reinterpret_cast<char*>(stack_msg));
+    } else {
+        heap_msg.assign(prehash_prefix);
+        heap_msg += std::to_string(soup_idx);
+        msg_ptr = reinterpret_cast<const uint8_t*>(heap_msg.data());
+        msg_len = heap_msg.size();
+    }
+
+    uint8_t digest[32];
+    sha256_bytes(msg_ptr, msg_len, digest);
+
+    uint8_t tsegid[32];
+    const bool starts_with_l_ = (msg_len >= 2 && msg_ptr[0] == 'l' && msg_ptr[1] == '_');
+    if (ps.is_c2_2 && !starts_with_l_) {
+        std::memcpy(tsegid, digest, 32);
+        transpose16(tsegid, digest);
+    } else {
+        transpose16(digest, tsegid);
+    }
+
+    if (ps.mix_diag) {
+        uint8_t diggid[32];
+        for (int i = 0; i < 8; ++i) {
+            const uint8_t m = static_cast<uint8_t>((1u << (8 - i)) - 1u);
+            const uint8_t nm = static_cast<uint8_t>(255u ^ m);
+            diggid[2 * i] = static_cast<uint8_t>((digest[2 * i] & m) | (tsegid[2 * i] & nm));
+            diggid[2 * i + 17] = static_cast<uint8_t>((digest[2 * i + 17] & m) | (tsegid[2 * i + 17] & nm));
+            diggid[2 * i + 1] = digest[2 * i + 1];
+            diggid[2 * i + 16] = tsegid[2 * i + 16];
+        }
+        for (int i = 0; i < 32; ++i) {
+            tsegid[i] ^= static_cast<uint8_t>(diggid[i] ^ digest[i]);
+        }
+        std::memcpy(digest, diggid, 32);
+    }
+
+    if (ps.is_10x10) {
+        for (int i = 0; i < 10; ++i) digest[2 * i + 1] &= 192u;
+        for (int i = 20; i < 32; ++i) digest[i] = 0;
+    }
+
+    uint16_t bw[16];
+    extract_16x16_from_digest(digest, bw);
+
+    if (ps.kind == SoupSymKind::C1) {
+        out.width = 16;
+        out.height = 16;
+        for (int y = 0; y < 16; ++y) out.rows[y] = bw[y];
+        for (int y = 16; y < 32; ++y) out.rows[y] = 0;
+        return;
+    }
+
+    const uint8_t* vh_src = ps.use_tsegid_vh ? tsegid : digest;
+    uint16_t bw2[16];
+    if (ps.use_tsegid_vh) {
+        extract_16x16_from_digest(vh_src, bw2);
+    } else {
+        std::memcpy(bw2, bw, sizeof(bw));
+    }
+
+    out.rows.fill(0);
+    switch (ps.kind) {
+        case SoupSymKind::D2_xo: {
+            out.width = 16;
+            out.height = 16;
+            for (int y = 0; y < 16; ++y) out.rows[y] = bw2[15 - y];
+            break;
+        }
+        case SoupSymKind::D2_p1: {
+            out.width = 16;
+            out.height = 31;
+            for (int y = 0; y < 16; ++y) out.rows[y] |= bw2[15 - y];
+            for (int y = 0; y < 16; ++y) out.rows[15 + y] |= bw[y];
+            break;
+        }
+        case SoupSymKind::D2_p2: {
+            out.width = 16;
+            out.height = 32;
+            for (int y = 0; y < 16; ++y) out.rows[y] |= bw2[15 - y];
+            for (int y = 0; y < 16; ++y) out.rows[16 + y] |= bw[y];
+            break;
+        }
+        case SoupSymKind::D2_p1_gO1s0: {
+            out.width = 16;
+            out.height = 32;
+            for (int y = 0; y < 16; ++y) out.rows[y] |= bw2[15 - y];
+            for (int y = 0; y < 15; ++y) out.rows[17 + y] |= bw[y];
+            break;
+        }
+        case SoupSymKind::C2_4: {
+            out.width = 32;
+            out.height = 32;
+            for (int y = 0; y < 16; ++y) out.rows[y] |= (static_cast<uint64_t>(reverse16(bw[15 - y])) << 16);
+            for (int y = 0; y < 16; ++y) out.rows[16 + y] |= static_cast<uint64_t>(bw[y]);
+            break;
+        }
+        case SoupSymKind::C2_2: {
+            out.width = 32;
+            out.height = 31;
+            for (int y = 0; y < 16; ++y) out.rows[y] |= (static_cast<uint64_t>(reverse16(bw[15 - y])) << 16);
+            for (int y = 0; y < 16; ++y) out.rows[15 + y] |= static_cast<uint64_t>(bw[y]);
+            break;
+        }
+        case SoupSymKind::C2_1: {
+            out.width = 31;
+            out.height = 31;
+            for (int y = 0; y < 16; ++y) out.rows[y] |= (static_cast<uint64_t>(reverse16(bw[15 - y])) << 15);
+            for (int y = 0; y < 16; ++y) out.rows[15 + y] |= static_cast<uint64_t>(bw[y]);
+            break;
+        }
+        case SoupSymKind::D4_4_group: {
+            out.width = 32;
+            out.height = 32;
+            for (int y = 0; y < 16; ++y) {
+                out.rows[y] = static_cast<uint64_t>(bw2[15 - y]) |
+                              (static_cast<uint64_t>(reverse16(bw[15 - y])) << 16);
+                out.rows[16 + y] = static_cast<uint64_t>(bw[y]) |
+                                   (static_cast<uint64_t>(reverse16(bw2[y])) << 16);
+            }
+            break;
+        }
+        case SoupSymKind::D4_p2: {
+            out.width = 32;
+            out.height = 31;
+            for (int y = 0; y < 16; ++y) {
+                out.rows[y] |= static_cast<uint64_t>(bw2[15 - y]) |
+                               (static_cast<uint64_t>(reverse16(bw[15 - y])) << 16);
+                out.rows[15 + y] |= static_cast<uint64_t>(bw[y]) |
+                                    (static_cast<uint64_t>(reverse16(bw2[y])) << 16);
+            }
+            break;
+        }
+        case SoupSymKind::D4_1_group: {
+            out.width = 31;
+            out.height = 31;
+            for (int y = 0; y < 16; ++y) {
+                out.rows[y] |= static_cast<uint64_t>(bw2[15 - y]) |
+                               (static_cast<uint64_t>(reverse16(bw[15 - y])) << 15);
+                out.rows[15 + y] |= static_cast<uint64_t>(bw[y]) |
+                                    (static_cast<uint64_t>(reverse16(bw2[y])) << 15);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void fast_prng_soup(uint64_t soup_idx, uint64_t seed_hash, SoupSeed& out) {
+    out.width = 16;
+    out.height = 16;
+    uint64_t s = splitmix64(soup_idx ^ seed_hash);
+    for (int y = 0; y < 16; y += 4) {
+        uint64_t r = splitmix64(s + static_cast<uint64_t>(y));
+        out.rows[y + 0] = (r >> 0) & 0xFFFFULL;
+        out.rows[y + 1] = (r >> 16) & 0xFFFFULL;
+        out.rows[y + 2] = (r >> 32) & 0xFFFFULL;
+        out.rows[y + 3] = (r >> 48) & 0xFFFFULL;
+    }
+    for (int y = 16; y < 32; ++y) out.rows[y] = 0;
+}
+
+// =============================================================================
+// L1/L2-Resident 8x8 Bitboard Ash & Motion Cache
+// =============================================================================
+
+struct BbEntry {
+    uint64_t bb = 0;
+    uint32_t code_id = 0;
+    uint16_t period = 0;
+    int8_t dx = 0;
+    int8_t dy = 0;
+    uint32_t stamp = 0;
+    uint8_t flags = 0;  // bit 0 = verified periodic from gen 0
+};
+
+class BitboardAshCache {
+public:
+    explicit BitboardAshCache(size_t num_buckets_pow2 = 4096) {
+        size_t cap = 256;
+        while (cap < num_buckets_pow2) cap <<= 1;
+        slots_.resize(cap * 2);
+        bucket_mask_ = cap - 1;
+    }
+
+    inline const BbEntry* find(uint64_t bb) const {
+        const size_t base = (static_cast<size_t>(splitmix64(bb)) & bucket_mask_) * 2;
+        if (slots_[base].bb == bb) return &slots_[base];
+        if (slots_[base + 1].bb == bb) return &slots_[base + 1];
+        return nullptr;
+    }
+
+    inline void insert(uint64_t bb,
+                       uint32_t code_id,
+                       uint8_t flags = 0,
+                       uint16_t period = 0,
+                       int8_t dx = 0,
+                       int8_t dy = 0) {
+        const size_t base = (static_cast<size_t>(splitmix64(bb)) & bucket_mask_) * 2;
+        for (size_t i = 0; i < 2; ++i) {
+            BbEntry& e = slots_[base + i];
+            if (e.bb == 0 || e.bb == bb) {
+                e.bb = bb;
+                e.code_id = code_id;
+                e.stamp = clock_++;
+                if (flags) {
+                    e.flags |= flags;
+                    e.period = period;
+                    e.dx = dx;
+                    e.dy = dy;
+                }
+                return;
+            }
+        }
+        const size_t victim = (slots_[base].stamp <= slots_[base + 1].stamp) ? base : (base + 1);
+        BbEntry& e = slots_[victim];
+        e = BbEntry{bb, code_id, period, dx, dy, clock_++, flags};
+    }
+
+private:
+    std::vector<BbEntry> slots_;
+    size_t bucket_mask_ = 0;
+    uint32_t clock_ = 1;
+};
+
+// =============================================================================
+// FastSparseGrid48: 48x48 Tile Grid with 8-Gen SIMD Batching (8-cell halo)
+// =============================================================================
+
+struct Tile48 {
+    int32_t tx = 0;
+    int32_t ty = 0;
+    uint64_t rows[2][48]{};  // [0]=even gen, [1]=odd gen (bits 0..47)
+    int32_t nbr[8]{-1, -1, -1, -1, -1, -1, -1, -1};
+    uint32_t pop = 0;
+    bool active = false;
+    bool queued = false;
+};
+
+struct FastSparseGrid48 {
+    std::vector<Tile48> tiles;
+    std::vector<int32_t> buckets;
+    std::vector<uint64_t> bucket_keys;
+    std::vector<uint32_t> active_tiles;
+    std::vector<uint32_t> next_active_tiles;
+
+    int start_gen = 0;
+    int gen = 0;
+    uint64_t soup_idx = 0;
+    int64_t live_pop = 0;
+    bool has_prev_odd = false;
+    bool in_use = false;
+
+    std::array<int64_t, 32> pop_hist{};
+    int pop_count = 0;
+    int next_check_gen = 160;
+    int unconditional_next = 512;
+
+    FastSparseGrid48() {
+        buckets.assign(64, -1);
+        bucket_keys.assign(64, 0);
+    }
+
+    static inline uint64_t pack_key(int32_t tx, int32_t ty) {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(tx)) << 32) |
+               static_cast<uint64_t>(static_cast<uint32_t>(ty));
+    }
+
+    inline int total_gen() const { return start_gen + gen; }
+
+    void reset() {
+        tiles.clear();
+        if (buckets.size() > 2048) {
+            buckets.assign(128, -1);
+            bucket_keys.assign(128, 0);
+        } else {
+            std::fill(buckets.begin(), buckets.end(), -1);
+        }
+        active_tiles.clear();
+        next_active_tiles.clear();
+        start_gen = 0;
+        gen = 0;
+        soup_idx = 0;
+        live_pop = 0;
+        has_prev_odd = false;
+        in_use = false;
+        pop_count = 0;
+        next_check_gen = 160;
+        unconditional_next = 512;
+    }
+
+    void rehash(size_t new_cap) {
+        buckets.assign(new_cap, -1);
+        bucket_keys.assign(new_cap, 0);
+        const size_t mask = new_cap - 1;
+        for (uint32_t i = 0; i < static_cast<uint32_t>(tiles.size()); ++i) {
+            const uint64_t k = pack_key(tiles[i].tx, tiles[i].ty);
+            size_t pos = static_cast<size_t>(splitmix64(k)) & mask;
+            while (buckets[pos] >= 0) pos = (pos + 1) & mask;
+            buckets[pos] = static_cast<int32_t>(i);
+            bucket_keys[pos] = k;
+        }
+    }
+
+    inline int32_t find_tile(int32_t tx, int32_t ty) const {
+        const uint64_t k = pack_key(tx, ty);
+        const size_t mask = buckets.size() - 1;
+        size_t pos = static_cast<size_t>(splitmix64(k)) & mask;
+        while (true) {
+            const int32_t idx = buckets[pos];
+            if (idx < 0) return -1;
+            if (bucket_keys[pos] == k) return idx;
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    uint32_t get_or_create_tile(int32_t tx, int32_t ty) {
+        const int32_t ex = find_tile(tx, ty);
+        if (ex >= 0) return static_cast<uint32_t>(ex);
+
+        if ((tiles.size() + 1) * 10 >= buckets.size() * 6) {
+            rehash(buckets.size() * 2);
+        }
+
+        const uint32_t idx = static_cast<uint32_t>(tiles.size());
+        tiles.emplace_back();
+        Tile48& t = tiles.back();
+        t.tx = tx;
+        t.ty = ty;
+        for (int d = 0; d < 8; ++d) {
+            const int32_t ni = find_tile(tx + kNbrDx[d], ty + kNbrDy[d]);
+            t.nbr[d] = ni;
+            if (ni >= 0) {
+                tiles[static_cast<uint32_t>(ni)].nbr[7 - d] = static_cast<int32_t>(idx);
+            }
+        }
+
+        const uint64_t k = pack_key(tx, ty);
+        const size_t mask = buckets.size() - 1;
+        size_t pos = static_cast<size_t>(splitmix64(k)) & mask;
+        while (buckets[pos] >= 0) pos = (pos + 1) & mask;
+        buckets[pos] = static_cast<int32_t>(idx);
+        bucket_keys[pos] = k;
+        return idx;
+    }
+
+    inline void mark_active(uint32_t idx) {
+        Tile48& t = tiles[idx];
+        t.active = true;
+        if (!t.queued) {
+            t.queued = true;
+            active_tiles.push_back(idx);
+        }
+    }
+
+    inline void mark_next_active(uint32_t idx) {
+        Tile48& t = tiles[idx];
+        t.active = true;
+        if (!t.queued) {
+            t.queued = true;
+            next_active_tiles.push_back(idx);
+        }
+    }
+
+    void load_64x64(const uint64_t cur_rows[64],
+                    const uint64_t* prev_odd_rows,
+                    int s_gen,
+                    uint64_t s_idx) {
+        reset();
+        in_use = true;
+        start_gen = s_gen;
+        soup_idx = s_idx;
+        has_prev_odd = (prev_odd_rows != nullptr && s_gen >= 2);
+        next_check_gen = std::max(512, s_gen + 64);
+        unconditional_next = 512;
+        while (unconditional_next <= s_gen) unconditional_next *= 2;
+
+        // 64x64 spans (tx, ty) in {0, 1} x {0, 1} of 48x48 tiles.
+        auto load_sub = [&](int32_t tx, int32_t ty, int x0, int w_bits, int y0, int h_rows) {
+            uint64_t any = 0;
+            const uint64_t xmask = (w_bits == 48) ? kMask48 : ((1ULL << w_bits) - 1ULL);
+            for (int y = 0; y < h_rows; ++y) {
+                any |= ((cur_rows[y0 + y] >> x0) & xmask);
+                if (prev_odd_rows) any |= ((prev_odd_rows[y0 + y] >> x0) & xmask);
+            }
+            if (any == 0) return;
+
+            const uint32_t tid = get_or_create_tile(tx, ty);
+            Tile48& t = tiles[tid];
+            uint32_t pop = 0;
+            for (int y = 0; y < h_rows; ++y) {
+                const uint64_t cv = (cur_rows[y0 + y] >> x0) & xmask;
+                t.rows[0][y] = cv;
+                pop += fast_popcnt64(cv);
+                if (prev_odd_rows) {
+                    t.rows[1][y] = (prev_odd_rows[y0 + y] >> x0) & xmask;
+                }
+            }
+            t.pop = pop;
+            live_pop += static_cast<int64_t>(pop);
+            mark_active(tid);
+        };
+
+        load_sub(0, 0, 0, 48, 0, 48);
+        load_sub(1, 0, 48, 16, 0, 48);
+        load_sub(0, 1, 0, 48, 48, 16);
+        load_sub(1, 1, 48, 16, 48, 16);
+
+        // Initial 8-cell rim neighbor wake-up
+        const size_t init_n = active_tiles.size();
+        for (size_t i = 0; i < init_n; ++i) {
+            const uint32_t tid = active_tiles[i];
+            uint64_t or_n = 0, or_s = 0, or_all = 0;
+            for (int y = 0; y < 48; ++y) {
+                const uint64_t v = tiles[tid].rows[0][y] | tiles[tid].rows[1][y];
+                or_all |= v;
+                if (y < 8) or_n |= v;
+                if (y >= 40) or_s |= v;
+            }
+            uint8_t wm = 0;
+            if (or_n & 0xFFULL) wm |= (1u << 0);
+            if (or_n != 0) wm |= (1u << 1);
+            if ((or_n >> 40) & 0xFFULL) wm |= (1u << 2);
+            if (or_all & 0xFFULL) wm |= (1u << 3);
+            if ((or_all >> 40) & 0xFFULL) wm |= (1u << 4);
+            if (or_s & 0xFFULL) wm |= (1u << 5);
+            if (or_s != 0) wm |= (1u << 6);
+            if ((or_s >> 40) & 0xFFULL) wm |= (1u << 7);
+
+            const int32_t tx = tiles[tid].tx;
+            const int32_t ty = tiles[tid].ty;
+            for (int d = 0; d < 8; ++d) {
+                if (wm & (1u << d)) {
+                    const uint32_t ni = get_or_create_tile(tx + kNbrDx[d], ty + kNbrDy[d]);
+                    mark_active(ni);
+                }
+            }
+        }
+    }
+
+    bool bounding_box(int64_t& min_x, int64_t& min_y, int64_t& max_x, int64_t& max_y) const {
+        bool any = false;
+        int64_t x0 = std::numeric_limits<int64_t>::max();
+        int64_t y0 = std::numeric_limits<int64_t>::max();
+        int64_t x1 = std::numeric_limits<int64_t>::min();
+        int64_t y1 = std::numeric_limits<int64_t>::min();
+
+        for (const Tile48& t : tiles) {
+            if (t.pop == 0) continue;
+            uint64_t or_all = 0;
+            int first_y = 48, last_y = -1;
+            for (int y = 0; y < 48; ++y) {
+                const uint64_t r = t.rows[0][y];
+                if (r != 0) {
+                    or_all |= r;
+                    if (first_y == 48) first_y = y;
+                    last_y = y;
+                }
+            }
+            if (or_all == 0) continue;
+            any = true;
+            const int64_t bx = static_cast<int64_t>(t.tx) * 48;
+            const int64_t by = static_cast<int64_t>(t.ty) * 48;
+            x0 = std::min(x0, bx + ctz64(or_all));
+            x1 = std::max(x1, bx + (63 - clz64(or_all)));
+            y0 = std::min(y0, by + first_y);
+            y1 = std::max(y1, by + last_y);
+        }
+        if (!any) return false;
+        min_x = x0;
+        min_y = y0;
+        max_x = x1;
+        max_y = y1;
+        return true;
+    }
+
+    inline bool is_pop_periodic() const {
+        if (pop_count >= 4) {
+            // 4 * 8 = 32 gens constant (still-lifes, p2, p4 gliders/LWSS)
+            const int64_t p_last = pop_hist[(pop_count - 1) & 31];
+            bool same = true;
+            for (int k = 2; k <= 4; ++k) {
+                if (pop_hist[(pop_count - k) & 31] != p_last) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return true;
+        }
+        if (pop_count >= 14) {
+            for (int pb = 2; pb <= 8; ++pb) {
+                bool ok = true;
+                for (int k = 1; k <= 6; ++k) {
+                    if (pop_hist[(pop_count - k) & 31] != pop_hist[(pop_count - k - pb) & 31]) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) return true;
+            }
+        }
+        if (pop_count >= 21) {
+            bool ok15 = true;
+            for (int k = 1; k <= 6; ++k) {
+                if (pop_hist[(pop_count - k) & 31] != pop_hist[(pop_count - k - 15) & 31]) {
+                    ok15 = false;
+                    break;
+                }
+            }
+            if (ok15) return true;
+        }
+        return false;
+    }
+};
+
+// =============================================================================
+// L1d-Resident 8-Step SIMD Batch Evaluator for 8 x Tile48
+// =============================================================================
+
+struct Tile48BatchOut {
+    alignas(64) uint64_t v8[48 * 8]{};
+    alignas(64) uint64_t v7[48 * 8]{};
+    uint64_t diff_all[8]{};
+    uint64_t diff_n[8]{};
+    uint64_t diff_s[8]{};
+    uint64_t v8_all[8]{};
+    uint64_t v8_n[8]{};
+    uint64_t v8_s[8]{};
+    uint32_t new_pop[8]{};
+};
+
+#if defined(__GNUC__) || defined(__clang__)
+void b3s23_eval_tile48_8gen_avx512(const uint64_t* __restrict in_c,
+                                   const uint64_t* __restrict in_r1,
+                                   const uint8_t* __restrict has_r1,
+                                   int count,
+                                   Tile48BatchOut& out);
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vpopcntdq,popcnt")))
+void eval_tile48_8gen_avx512(const CompiledRule& compiled,
+                             const uint64_t* __restrict in_c,
+                             const uint64_t* __restrict in_r1,
+                             const uint8_t* __restrict has_r1,
+                             int count,
+                             Tile48BatchOut& out) {
+    alignas(64) uint64_t buf_a[64 * 8];
+    alignas(64) uint64_t buf_b[64 * 8];
+    alignas(64) uint64_t diff_e[48 * 8]{};
+    alignas(64) uint64_t diff_o[48 * 8]{};
+
+    const __m512i mask48 = _mm512_set1_epi64(static_cast<long long>(kMask48));
+
+    // Step 1: in_c -> buf_a (g+1)
+    compiled.step_8x64_avx512(in_c, buf_a);
+    // Step 2: buf_a -> buf_b (g+2)
+    compiled.step_8x64_avx512(buf_a, buf_b);
+
+    for (int y = 0; y < 48; ++y) {
+        const __m512i r0 = _mm512_and_si512(_mm512_srli_epi64(_mm512_loadu_si512(in_c + (8 + y) * 8), 8), mask48);
+        const __m512i r1 = _mm512_loadu_si512(in_r1 + y * 8);
+        const __m512i v1 = _mm512_and_si512(_mm512_srli_epi64(_mm512_load_si512(buf_a + (8 + y) * 8), 8), mask48);
+        const __m512i v2 = _mm512_and_si512(_mm512_srli_epi64(_mm512_load_si512(buf_b + (8 + y) * 8), 8), mask48);
+        _mm512_store_si512(diff_o + y * 8, _mm512_xor_si512(v1, r1));
+        _mm512_store_si512(diff_e + y * 8, _mm512_xor_si512(v2, r0));
+    }
+
+    // Steps 3..8
+    for (int pair = 0; pair < 3; ++pair) {
+        compiled.step_8x64_avx512(buf_b, buf_a);
+        compiled.step_8x64_avx512(buf_a, buf_b);
+        for (int y = 0; y < 48; ++y) {
+            const __m512i r0 = _mm512_and_si512(_mm512_srli_epi64(_mm512_loadu_si512(in_c + (8 + y) * 8), 8), mask48);
+            const __m512i r1 = _mm512_loadu_si512(in_r1 + y * 8);
+            const __m512i vo = _mm512_and_si512(_mm512_srli_epi64(_mm512_load_si512(buf_a + (8 + y) * 8), 8), mask48);
+            const __m512i ve = _mm512_and_si512(_mm512_srli_epi64(_mm512_load_si512(buf_b + (8 + y) * 8), 8), mask48);
+            const __m512i do_cur = _mm512_load_si512(diff_o + y * 8);
+            const __m512i de_cur = _mm512_load_si512(diff_e + y * 8);
+            _mm512_store_si512(diff_o + y * 8, _mm512_ternarylogic_epi64(do_cur, vo, r1, 0xF6));
+            _mm512_store_si512(diff_e + y * 8, _mm512_ternarylogic_epi64(de_cur, ve, r0, 0xF6));
+        }
+    }
+
+    __m512i acc_n = _mm512_setzero_si512();
+    __m512i acc_s = _mm512_setzero_si512();
+    __m512i acc_all = _mm512_setzero_si512();
+    __m512i acc_v8n = _mm512_setzero_si512();
+    __m512i acc_v8s = _mm512_setzero_si512();
+    __m512i acc_v8all = _mm512_setzero_si512();
+    __m512i acc_pop = _mm512_setzero_si512();
+
+    for (int y = 0; y < 48; ++y) {
+        const __m512i v7 = _mm512_and_si512(_mm512_srli_epi64(_mm512_load_si512(buf_a + (8 + y) * 8), 8), mask48);
+        const __m512i v8 = _mm512_and_si512(_mm512_srli_epi64(_mm512_load_si512(buf_b + (8 + y) * 8), 8), mask48);
+        _mm512_store_si512(out.v7 + y * 8, v7);
+        _mm512_store_si512(out.v8 + y * 8, v8);
+
+        acc_pop = _mm512_add_epi64(acc_pop, _mm512_popcnt_epi64(v8));
+        const __m512i d = _mm512_or_si512(_mm512_load_si512(diff_e + y * 8), _mm512_load_si512(diff_o + y * 8));
+        acc_all = _mm512_or_si512(acc_all, d);
+        acc_v8all = _mm512_or_si512(acc_v8all, v8);
+        if (y < 8) {
+            acc_n = _mm512_or_si512(acc_n, d);
+            acc_v8n = _mm512_or_si512(acc_v8n, v8);
+        }
+        if (y >= 40) {
+            acc_s = _mm512_or_si512(acc_s, d);
+            acc_v8s = _mm512_or_si512(acc_v8s, v8);
+        }
+    }
+
+    _mm512_storeu_si512(out.diff_all, acc_all);
+    _mm512_storeu_si512(out.diff_n, acc_n);
+    _mm512_storeu_si512(out.diff_s, acc_s);
+    _mm512_storeu_si512(out.v8_all, acc_v8all);
+    _mm512_storeu_si512(out.v8_n, acc_v8n);
+    _mm512_storeu_si512(out.v8_s, acc_v8s);
+    alignas(64) uint64_t pops[8];
+    _mm512_store_si512(pops, acc_pop);
+    for (int l = 0; l < count; ++l) {
+        out.new_pop[l] = static_cast<uint32_t>(pops[l]);
+        if (!has_r1[l]) out.diff_all[l] |= 1ULL;
+    }
+}
+#endif
+
+template <int NLanes>
+void eval_tile48_8gen_generic(const CompiledRule& compiled,
+                              const CpuFeatures& cpu,
+                              bool is_b3s23,
+                              const uint64_t* in_c,
+                              const uint64_t* in_r1,
+                              const uint8_t* has_r1,
+                              int count,
+                              Tile48BatchOut& out) {
+#if defined(__GNUC__) || defined(__clang__)
+    if constexpr (NLanes == 8) {
+        if (cpu.avx512f && cpu.avx512bw && cpu.avx512dq && cpu.avx512vl && cpu.avx512vpopcntdq) {
+            if (is_b3s23) {
+                b3s23_eval_tile48_8gen_avx512(in_c, in_r1, has_r1, count, out);
+            } else {
+                eval_tile48_8gen_avx512(compiled, in_c, in_r1, has_r1, count, out);
+            }
+            return;
+        }
+    }
+#else
+    (void)cpu;
+    (void)is_b3s23;
+#endif
+    alignas(64) uint64_t buf_a[64 * NLanes];
+    alignas(64) uint64_t buf_b[64 * NLanes];
+    alignas(64) uint64_t diff_e[48 * NLanes]{};
+    alignas(64) uint64_t diff_o[48 * NLanes]{};
+
+    auto step_fn = [&](const uint64_t* src, uint64_t* dst) {
+        if constexpr (NLanes == 8) compiled.step_8x64_avx512(src, dst);
+        else if constexpr (NLanes == 4) compiled.step_4x64_avx2(src, dst);
+        else compiled.step_64x64_scalar(src, dst);
+    };
+
+    for (int pair = 0; pair < 4; ++pair) {
+        step_fn(pair == 0 ? in_c : buf_b, buf_a);
+        step_fn(buf_a, buf_b);
+        for (int y = 0; y < 48; ++y) {
+            for (int l = 0; l < count; ++l) {
+                const uint64_t r0 = (in_c[(8 + y) * NLanes + l] >> 8) & kMask48;
+                const uint64_t r1 = in_r1[y * NLanes + l];
+                const uint64_t vo = (buf_a[(8 + y) * NLanes + l] >> 8) & kMask48;
+                const uint64_t ve = (buf_b[(8 + y) * NLanes + l] >> 8) & kMask48;
+                diff_o[y * NLanes + l] |= (vo ^ r1);
+                diff_e[y * NLanes + l] |= (ve ^ r0);
+            }
+        }
+    }
+
+    for (int l = 0; l < count; ++l) {
+        out.diff_all[l] = 0;
+        out.diff_n[l] = 0;
+        out.diff_s[l] = 0;
+        out.v8_all[l] = 0;
+        out.v8_n[l] = 0;
+        out.v8_s[l] = 0;
+        out.new_pop[l] = 0;
+    }
+    for (int y = 0; y < 48; ++y) {
+        for (int l = 0; l < count; ++l) {
+            const uint64_t v7 = (buf_a[(8 + y) * NLanes + l] >> 8) & kMask48;
+            const uint64_t v8 = (buf_b[(8 + y) * NLanes + l] >> 8) & kMask48;
+            out.v7[y * 8 + l] = v7;
+            out.v8[y * 8 + l] = v8;
+            out.new_pop[l] += fast_popcnt64(v8);
+            const uint64_t d = diff_e[y * NLanes + l] | diff_o[y * NLanes + l];
+            out.diff_all[l] |= d;
+            out.v8_all[l] |= v8;
+            if (y < 8) {
+                out.diff_n[l] |= d;
+                out.v8_n[l] |= v8;
+            }
+            if (y >= 40) {
+                out.diff_s[l] |= d;
+                out.v8_s[l] |= v8;
+            }
+        }
+    }
+    for (int l = 0; l < count; ++l) {
+        if (!has_r1[l]) out.diff_all[l] |= 1ULL;
+    }
+}
+
+// =============================================================================
+// B3/S23 Streaming AVX-512 Stage A (8 x 64x64) & Tile16 Engine (16 x 16x16)
+// =============================================================================
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))
+inline __m512i fa_sum_512(__m512i a, __m512i b, __m512i c) {
+    return _mm512_ternarylogic_epi64(a, b, c, 0x96);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))
+inline __m512i fa_carry_512(__m512i a, __m512i b, __m512i c) {
+    return _mm512_ternarylogic_epi64(a, b, c, 0xE8);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))
+inline __m512i b3s23_eval_512(__m512i c, __m512i hsn, __m512i hsc, __m512i hss,
+                              __m512i hcn, __m512i hcc, __m512i hcs) {
+    const __m512i b0  = fa_sum_512(hsn, hsc, hss);
+    const __m512i c1a = fa_carry_512(hsn, hsc, hss);
+    const __m512i s12 = fa_sum_512(hcn, hcc, hcs);
+    const __m512i c12 = fa_carry_512(hcn, hcc, hcs);
+    const __m512i eq1 = _mm512_ternarylogic_epi64(c12, s12, c1a, 0x06);
+    const __m512i eq2 = _mm512_ternarylogic_epi64(c12, s12, c1a, 0x18);
+    const __m512i p3  = _mm512_and_si512(b0, eq1);
+    const __m512i p4c = _mm512_ternarylogic_epi64(b0, eq2, c, 0x08);
+    return _mm512_or_si512(p3, p4c);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))
+void b3s23_step_8x64_avx512(const uint64_t* __restrict src, uint64_t* __restrict dst) {
+    __m512i hsp = _mm512_setzero_si512();
+    __m512i hcp = _mm512_setzero_si512();
+    __m512i cc  = _mm512_load_si512(src);
+    __m512i hsc = fa_sum_512(_mm512_slli_epi64(cc, 1), cc, _mm512_srli_epi64(cc, 1));
+    __m512i hcc = fa_carry_512(_mm512_slli_epi64(cc, 1), cc, _mm512_srli_epi64(cc, 1));
+    for (int y = 0; y < 63; ++y) {
+        const __m512i cn  = _mm512_load_si512(src + (y + 1) * 8);
+        const __m512i hsn = fa_sum_512(_mm512_slli_epi64(cn, 1), cn, _mm512_srli_epi64(cn, 1));
+        const __m512i hcn = fa_carry_512(_mm512_slli_epi64(cn, 1), cn, _mm512_srli_epi64(cn, 1));
+        _mm512_store_si512(dst + y * 8, b3s23_eval_512(cc, hsp, hsc, hsn, hcp, hcc, hcn));
+        cc = cn;
+        hsp = hsc; hcp = hcc;
+        hsc = hsn; hcc = hcn;
+    }
+    const __m512i zero = _mm512_setzero_si512();
+    _mm512_store_si512(dst + 63 * 8, b3s23_eval_512(cc, hsp, hsc, zero, hcp, hcc, zero));
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))
+void check_8x64_avx512(const uint64_t* __restrict cur,
+                              const uint64_t* __restrict p1,
+                              const uint64_t* __restrict p2,
+                              uint8_t& out_diff_nz,
+                              uint8_t& out_border) {
+    __m512i diff_v = _mm512_setzero_si512();
+    __m512i col_v = _mm512_setzero_si512();
+    __m512i rb_v = _mm512_setzero_si512();
+
+    for (int y = 0; y < 2; ++y) {
+        const __m512i cv = _mm512_load_si512(cur + y * 8);
+        const __m512i p1v = _mm512_load_si512(p1 + y * 8);
+        const __m512i p2v = _mm512_load_si512(p2 + y * 8);
+        diff_v = _mm512_ternarylogic_epi64(diff_v, cv, p2v, 0xF6);
+        const __m512i both = _mm512_or_si512(cv, p1v);
+        col_v = _mm512_or_si512(col_v, both);
+        rb_v = _mm512_or_si512(rb_v, both);
+    }
+    for (int y = 2; y < 62; ++y) {
+        const __m512i cv = _mm512_load_si512(cur + y * 8);
+        const __m512i p1v = _mm512_load_si512(p1 + y * 8);
+        const __m512i p2v = _mm512_load_si512(p2 + y * 8);
+        diff_v = _mm512_ternarylogic_epi64(diff_v, cv, p2v, 0xF6);
+        col_v = _mm512_ternarylogic_epi64(col_v, cv, p1v, 0xFE);
+    }
+    for (int y = 62; y < 64; ++y) {
+        const __m512i cv = _mm512_load_si512(cur + y * 8);
+        const __m512i p1v = _mm512_load_si512(p1 + y * 8);
+        const __m512i p2v = _mm512_load_si512(p2 + y * 8);
+        diff_v = _mm512_ternarylogic_epi64(diff_v, cv, p2v, 0xF6);
+        const __m512i both = _mm512_or_si512(cv, p1v);
+        col_v = _mm512_or_si512(col_v, both);
+        rb_v = _mm512_or_si512(rb_v, both);
+    }
+    const __m512i cborder = _mm512_set1_epi64(static_cast<long long>(0xC000000000000003ULL));
+    out_diff_nz = static_cast<uint8_t>(_mm512_test_epi64_mask(diff_v, diff_v));
+    out_border = static_cast<uint8_t>(_mm512_test_epi64_mask(rb_v, rb_v) |
+                                      _mm512_test_epi64_mask(col_v, cborder));
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))
+void b3s23_step_8x128_avx512(const uint64_t* __restrict src,
+                             uint64_t* __restrict dst,
+                             int y0,
+                             int y1) {
+    const __m512i zero = _mm512_setzero_si512();
+    const int ay0 = (y0 > 0) ? (y0 - 1) : 0;
+    const int ay1 = (y1 < 127) ? (y1 + 1) : 127;
+
+    __m512i hsp_l = zero, hcp_l = zero, hsp_r = zero, hcp_r = zero;
+    if (ay0 > 0) {
+        const __m512i L0 = _mm512_load_si512(src + (ay0 - 1) * 16);
+        const __m512i R0 = _mm512_load_si512(src + (ay0 - 1) * 16 + 8);
+        const __m512i lw = _mm512_slli_epi64(L0, 1);
+        const __m512i le = _mm512_or_si512(_mm512_srli_epi64(L0, 1), _mm512_slli_epi64(R0, 63));
+        const __m512i rw = _mm512_or_si512(_mm512_slli_epi64(R0, 1), _mm512_srli_epi64(L0, 63));
+        const __m512i re = _mm512_srli_epi64(R0, 1);
+        hsp_l = fa_sum_512(lw, L0, le);
+        hcp_l = fa_carry_512(lw, L0, le);
+        hsp_r = fa_sum_512(rw, R0, re);
+        hcp_r = fa_carry_512(rw, R0, re);
+    }
+
+    __m512i cc_l = _mm512_load_si512(src + ay0 * 16);
+    __m512i cc_r = _mm512_load_si512(src + ay0 * 16 + 8);
+    __m512i hsc_l = fa_sum_512(_mm512_slli_epi64(cc_l, 1), cc_l, _mm512_or_si512(_mm512_srli_epi64(cc_l, 1), _mm512_slli_epi64(cc_r, 63)));
+    __m512i hcc_l = fa_carry_512(_mm512_slli_epi64(cc_l, 1), cc_l, _mm512_or_si512(_mm512_srli_epi64(cc_l, 1), _mm512_slli_epi64(cc_r, 63)));
+    __m512i hsc_r = fa_sum_512(_mm512_or_si512(_mm512_slli_epi64(cc_r, 1), _mm512_srli_epi64(cc_l, 63)), cc_r, _mm512_srli_epi64(cc_r, 1));
+    __m512i hcc_r = fa_carry_512(_mm512_or_si512(_mm512_slli_epi64(cc_r, 1), _mm512_srli_epi64(cc_l, 63)), cc_r, _mm512_srli_epi64(cc_r, 1));
+
+    for (int y = ay0; y <= ay1; ++y) {
+        __m512i cn_l = zero, cn_r = zero;
+        __m512i hsn_l = zero, hcn_l = zero, hsn_r = zero, hcn_r = zero;
+        if (y < 127) {
+            cn_l = _mm512_load_si512(src + (y + 1) * 16);
+            cn_r = _mm512_load_si512(src + (y + 1) * 16 + 8);
+            const __m512i lw = _mm512_slli_epi64(cn_l, 1);
+            const __m512i le = _mm512_or_si512(_mm512_srli_epi64(cn_l, 1), _mm512_slli_epi64(cn_r, 63));
+            const __m512i rw = _mm512_or_si512(_mm512_slli_epi64(cn_r, 1), _mm512_srli_epi64(cn_l, 63));
+            const __m512i re = _mm512_srli_epi64(cn_r, 1);
+            hsn_l = fa_sum_512(lw, cn_l, le);
+            hcn_l = fa_carry_512(lw, cn_l, le);
+            hsn_r = fa_sum_512(rw, cn_r, re);
+            hcn_r = fa_carry_512(rw, cn_r, re);
+        }
+        _mm512_store_si512(dst + y * 16,     b3s23_eval_512(cc_l, hsp_l, hsc_l, hsn_l, hcp_l, hcc_l, hcn_l));
+        _mm512_store_si512(dst + y * 16 + 8, b3s23_eval_512(cc_r, hsp_r, hsc_r, hsn_r, hcp_r, hcc_r, hcn_r));
+        cc_l = cn_l; cc_r = cn_r;
+        hsp_l = hsc_l; hcp_l = hcc_l; hsc_l = hsn_l; hcc_l = hcn_l;
+        hsp_r = hsc_r; hcp_r = hcc_r; hsc_r = hsn_r; hcc_r = hcn_r;
+    }
+}
+
+template <bool SrcUnaligned, bool InitDiff, bool RefIsInC>
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))
+inline void b3s23_step_8x64_diff_avx512(const uint64_t* __restrict src,
+                                        uint64_t* __restrict dst,
+                                        const uint64_t* __restrict ref,
+                                        uint64_t* __restrict diff) {
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i mask48 = _mm512_set1_epi64(static_cast<long long>(kMask48));
+    __m512i hsp = zero;
+    __m512i hcp = zero;
+    __m512i cc  = SrcUnaligned ? _mm512_loadu_si512(src) : _mm512_load_si512(src);
+    __m512i hsc = fa_sum_512(_mm512_slli_epi64(cc, 1), cc, _mm512_srli_epi64(cc, 1));
+    __m512i hcc = fa_carry_512(_mm512_slli_epi64(cc, 1), cc, _mm512_srli_epi64(cc, 1));
+
+    for (int y = 0; y < 8; ++y) {
+        const __m512i cn  = SrcUnaligned ? _mm512_loadu_si512(src + (y + 1) * 8) : _mm512_load_si512(src + (y + 1) * 8);
+        const __m512i hsn = fa_sum_512(_mm512_slli_epi64(cn, 1), cn, _mm512_srli_epi64(cn, 1));
+        const __m512i hcn = fa_carry_512(_mm512_slli_epi64(cn, 1), cn, _mm512_srli_epi64(cn, 1));
+        _mm512_store_si512(dst + y * 8, b3s23_eval_512(cc, hsp, hsc, hsn, hcp, hcc, hcn));
+        cc = cn; hsp = hsc; hcp = hcc; hsc = hsn; hcc = hcn;
+    }
+    for (int y = 8; y < 56; ++y) {
+        const __m512i cn  = SrcUnaligned ? _mm512_loadu_si512(src + (y + 1) * 8) : _mm512_load_si512(src + (y + 1) * 8);
+        const __m512i hsn = fa_sum_512(_mm512_slli_epi64(cn, 1), cn, _mm512_srli_epi64(cn, 1));
+        const __m512i hcn = fa_carry_512(_mm512_slli_epi64(cn, 1), cn, _mm512_srli_epi64(cn, 1));
+        const __m512i ov  = b3s23_eval_512(cc, hsp, hsc, hsn, hcp, hcc, hcn);
+        _mm512_store_si512(dst + y * 8, ov);
+        const int ry = y - 8;
+        const __m512i vm = _mm512_and_si512(_mm512_srli_epi64(ov, 8), mask48);
+        const __m512i rv = RefIsInC
+            ? _mm512_and_si512(_mm512_srli_epi64(_mm512_loadu_si512(ref + y * 8), 8), mask48)
+            : _mm512_loadu_si512(ref + ry * 8);
+        if constexpr (InitDiff) {
+            _mm512_store_si512(diff + ry * 8, _mm512_xor_si512(vm, rv));
+        } else {
+            const __m512i dc = _mm512_load_si512(diff + ry * 8);
+            _mm512_store_si512(diff + ry * 8, _mm512_ternarylogic_epi64(dc, vm, rv, 0xF6));
+        }
+        cc = cn; hsp = hsc; hcp = hcc; hsc = hsn; hcc = hcn;
+    }
+    for (int y = 56; y < 63; ++y) {
+        const __m512i cn  = SrcUnaligned ? _mm512_loadu_si512(src + (y + 1) * 8) : _mm512_load_si512(src + (y + 1) * 8);
+        const __m512i hsn = fa_sum_512(_mm512_slli_epi64(cn, 1), cn, _mm512_srli_epi64(cn, 1));
+        const __m512i hcn = fa_carry_512(_mm512_slli_epi64(cn, 1), cn, _mm512_srli_epi64(cn, 1));
+        _mm512_store_si512(dst + y * 8, b3s23_eval_512(cc, hsp, hsc, hsn, hcp, hcc, hcn));
+        cc = cn; hsp = hsc; hcp = hcc; hsc = hsn; hcc = hcn;
+    }
+    _mm512_store_si512(dst + 63 * 8, b3s23_eval_512(cc, hsp, hsc, zero, hcp, hcc, zero));
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vpopcntdq")))
+void b3s23_eval_tile48_8gen_avx512(const uint64_t* __restrict in_c,
+                                   const uint64_t* __restrict in_r1,
+                                   const uint8_t* __restrict has_r1,
+                                   int count,
+                                   Tile48BatchOut& out) {
+    alignas(64) uint64_t buf_a[64 * 8];
+    alignas(64) uint64_t buf_b[64 * 8];
+    alignas(64) uint64_t diff_e[48 * 8];
+    alignas(64) uint64_t diff_o[48 * 8];
+
+    b3s23_step_8x64_diff_avx512<true,  true,  false>(in_c,  buf_a, in_r1, diff_o); // g+1
+    b3s23_step_8x64_diff_avx512<false, true,  true >(buf_a, buf_b, in_c,  diff_e); // g+2
+    b3s23_step_8x64_diff_avx512<false, false, false>(buf_b, buf_a, in_r1, diff_o); // g+3
+    b3s23_step_8x64_diff_avx512<false, false, true >(buf_a, buf_b, in_c,  diff_e); // g+4
+    b3s23_step_8x64_diff_avx512<false, false, false>(buf_b, buf_a, in_r1, diff_o); // g+5
+    b3s23_step_8x64_diff_avx512<false, false, true >(buf_a, buf_b, in_c,  diff_e); // g+6
+    b3s23_step_8x64_diff_avx512<false, false, false>(buf_b, buf_a, in_r1, diff_o); // g+7
+
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i mask48 = _mm512_set1_epi64(static_cast<long long>(kMask48));
+    __m512i hsp = zero;
+    __m512i hcp = zero;
+    __m512i cc  = _mm512_load_si512(buf_a);
+    __m512i hsc = fa_sum_512(_mm512_slli_epi64(cc, 1), cc, _mm512_srli_epi64(cc, 1));
+    __m512i hcc = fa_carry_512(_mm512_slli_epi64(cc, 1), cc, _mm512_srli_epi64(cc, 1));
+
+    for (int y = 0; y < 8; ++y) {
+        const __m512i cn  = _mm512_load_si512(buf_a + (y + 1) * 8);
+        const __m512i hsn = fa_sum_512(_mm512_slli_epi64(cn, 1), cn, _mm512_srli_epi64(cn, 1));
+        const __m512i hcn = fa_carry_512(_mm512_slli_epi64(cn, 1), cn, _mm512_srli_epi64(cn, 1));
+        cc = cn; hsp = hsc; hcp = hcc; hsc = hsn; hcc = hcn;
+    }
+
+    __m512i acc_n = zero, acc_s = zero, acc_all = zero;
+    __m512i acc_v8n = zero, acc_v8s = zero, acc_v8all = zero;
+    __m512i acc_pop = zero;
+
+    for (int ry = 0; ry < 48; ++ry) {
+        const int y = 8 + ry;
+        const __m512i cn  = _mm512_load_si512(buf_a + (y + 1) * 8);
+        const __m512i hsn = fa_sum_512(_mm512_slli_epi64(cn, 1), cn, _mm512_srli_epi64(cn, 1));
+        const __m512i hcn = fa_carry_512(_mm512_slli_epi64(cn, 1), cn, _mm512_srli_epi64(cn, 1));
+        const __m512i v8_raw = b3s23_eval_512(cc, hsp, hsc, hsn, hcp, hcc, hcn);
+        const __m512i v8 = _mm512_and_si512(_mm512_srli_epi64(v8_raw, 8), mask48);
+        const __m512i v7 = _mm512_and_si512(_mm512_srli_epi64(cc, 8), mask48);
+        _mm512_store_si512(out.v8 + ry * 8, v8);
+        _mm512_store_si512(out.v7 + ry * 8, v7);
+
+        const __m512i r0 = _mm512_and_si512(_mm512_srli_epi64(_mm512_loadu_si512(in_c + y * 8), 8), mask48);
+        const __m512i de = _mm512_ternarylogic_epi64(_mm512_load_si512(diff_e + ry * 8), v8, r0, 0xF6);
+        const __m512i d  = _mm512_or_si512(de, _mm512_load_si512(diff_o + ry * 8));
+
+        acc_pop = _mm512_add_epi64(acc_pop, _mm512_popcnt_epi64(v8));
+        acc_all = _mm512_or_si512(acc_all, d);
+        acc_v8all = _mm512_or_si512(acc_v8all, v8);
+        if (ry < 8) {
+            acc_n = _mm512_or_si512(acc_n, d);
+            acc_v8n = _mm512_or_si512(acc_v8n, v8);
+        }
+        if (ry >= 40) {
+            acc_s = _mm512_or_si512(acc_s, d);
+            acc_v8s = _mm512_or_si512(acc_v8s, v8);
+        }
+
+        cc = cn; hsp = hsc; hcp = hcc; hsc = hsn; hcc = hcn;
+    }
+
+    _mm512_storeu_si512(out.diff_all, acc_all);
+    _mm512_storeu_si512(out.diff_n, acc_n);
+    _mm512_storeu_si512(out.diff_s, acc_s);
+    _mm512_storeu_si512(out.v8_all, acc_v8all);
+    _mm512_storeu_si512(out.v8_n, acc_v8n);
+    _mm512_storeu_si512(out.v8_s, acc_v8s);
+    alignas(64) uint64_t pops[8];
+    _mm512_store_si512(pops, acc_pop);
+    for (int l = 0; l < count; ++l) {
+        out.new_pop[l] = static_cast<uint32_t>(pops[l]);
+        if (!has_r1[l]) out.diff_all[l] |= 1ULL;
+    }
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2"), always_inline))
+inline void b3s23_step32_tb(__m512i& t, __m512i& b, __m512i zero) {
+    const __m512i t_up = _mm512_alignr_epi32(t, zero, 15);
+    const __m512i t_dn = _mm512_alignr_epi32(b, t, 1);
+    const __m512i b_up = _mm512_alignr_epi32(b, t, 15);
+    const __m512i b_dn = _mm512_alignr_epi32(zero, b, 1);
+
+    const __m512i vs_t = fa_sum_512(t_up, t, t_dn);
+    const __m512i vc_t = fa_carry_512(t_up, t, t_dn);
+    const __m512i vs_b = fa_sum_512(b_up, b, b_dn);
+    const __m512i vc_b = fa_carry_512(b_up, b, b_dn);
+
+    t = b3s23_eval_512(t,
+        _mm512_slli_epi32(vs_t, 1), vs_t, _mm512_srli_epi32(vs_t, 1),
+        _mm512_slli_epi32(vc_t, 1), vc_t, _mm512_srli_epi32(vc_t, 1));
+    b = b3s23_eval_512(b,
+        _mm512_slli_epi32(vs_b, 1), vs_b, _mm512_srli_epi32(vs_b, 1),
+        _mm512_slli_epi32(vc_b, 1), vc_b, _mm512_srli_epi32(vc_b, 1));
+}
+#endif
+
+struct alignas(64) Tile24 {
+    uint32_t row[32]{}; // gen g: rows [4..27] core bits [4..27], halo rows/cols cached in-place
+    uint32_t r1[32]{};  // gen g-1, rows [4..27] core bits [4..27]
+    int32_t tx = 0;
+    int32_t ty = 0;
+    int32_t nbr[8]{-1, -1, -1, -1, -1, -1, -1, -1};
+    uint16_t pop = 0;
+    uint8_t nbr_nz_mask = 0;
+    uint8_t dirty_mask = 0xFFu;
+    bool active = false;
+    bool queued = false;
+    bool r1_nz = false;
+};
+
+struct PeeledGlider {
+    int64_t x0 = 0;
+    int64_t y0 = 0;
+    int8_t dx = 0;
+    int8_t dy = 0;
+    int gen_peeled = 0;
+    uint16_t m9 = 0;
+    uint32_t m25_r1 = 0;
+};
+
+// 9-bit normalized 3x3 mask -> 0=not glider, 1=SE(+1,+1), 2=SW(-1,+1), 3=NE(+1,-1), 4=NW(-1,-1)
+inline constexpr std::array<uint8_t, 512> make_glider_dir_lut() {
+    std::array<uint8_t, 512> lut{};
+    lut[0x06bu] = 4; lut[0x08fu] = 4; lut[0x11eu] = 4; lut[0x15au] = 4; // NW (-1,-1)
+    lut[0x073u] = 3; lut[0x0a7u] = 3; lut[0x12eu] = 3; lut[0x172u] = 3; // NE (+1,-1)
+    lut[0x09du] = 2; lut[0x0e9u] = 2; lut[0x19cu] = 2; lut[0x1cau] = 2; // SW (-1,+1)
+    lut[0x0b5u] = 1; lut[0x0f1u] = 1; lut[0x1acu] = 1; lut[0x1e2u] = 1; // SE (+1,+1)
+    return lut;
+}
+inline constexpr auto kGliderDirLut = make_glider_dir_lut();
+
+struct FastSparseGrid24 {
+    std::vector<Tile24> tiles;
+    std::vector<int32_t> buckets;
+    std::vector<uint64_t> bucket_keys;
+    std::vector<uint32_t> active_tiles;
+    std::vector<uint32_t> next_active_tiles;
+    std::vector<PeeledGlider> peeled_gliders;
+
+    int start_gen = 0;
+    int gen = 0;
+    uint64_t soup_idx = 0;
+    int64_t live_pop = 0;
+    bool has_prev_odd = false;
+    bool in_use = false;
+    bool peel_enabled = false;
+    bool last_b4 = true;
+    bool last_stab_odd = false;
+    int next_peel_gen = 192;
+    int next_ray_gen = 0;
+
+    std::array<int64_t, 32> pop_hist{};
+    int pop_count = 0;
+    int next_check_gen = 160;
+    int unconditional_next = 4096;
+
+    FastSparseGrid24() {
+        buckets.assign(64, -1);
+        bucket_keys.assign(64, 0);
+    }
+
+    static inline uint64_t pack_key(int32_t tx, int32_t ty) {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(tx)) << 32) |
+               static_cast<uint64_t>(static_cast<uint32_t>(ty));
+    }
+
+    inline int total_gen() const { return start_gen + gen; }
+
+    void reset() {
+        tiles.clear();
+        if (buckets.size() > 2048) {
+            buckets.assign(128, -1);
+            bucket_keys.assign(128, 0);
+        } else {
+            std::fill(buckets.begin(), buckets.end(), -1);
+        }
+        if (tiles.capacity() < 256) tiles.reserve(256);
+        active_tiles.clear();
+        next_active_tiles.clear();
+        peeled_gliders.clear();
+        start_gen = 0;
+        gen = 0;
+        soup_idx = 0;
+        live_pop = 0;
+        has_prev_odd = false;
+        in_use = false;
+        peel_enabled = false;
+        last_b4 = true;
+        last_stab_odd = false;
+        next_peel_gen = 192;
+        next_ray_gen = 0;
+        pop_count = 0;
+        next_check_gen = 160;
+        unconditional_next = 4096;
+    }
+
+    void rehash(size_t new_cap) {
+        buckets.assign(new_cap, -1);
+        bucket_keys.assign(new_cap, 0);
+        const size_t mask = new_cap - 1;
+        for (uint32_t i = 0; i < static_cast<uint32_t>(tiles.size()); ++i) {
+            const uint64_t k = pack_key(tiles[i].tx, tiles[i].ty);
+            size_t pos = static_cast<size_t>(splitmix64(k)) & mask;
+            while (buckets[pos] >= 0) pos = (pos + 1) & mask;
+            buckets[pos] = static_cast<int32_t>(i);
+            bucket_keys[pos] = k;
+        }
+    }
+
+    inline int32_t find_tile(int32_t tx, int32_t ty) const {
+        const uint64_t k = pack_key(tx, ty);
+        const size_t mask = buckets.size() - 1;
+        size_t pos = static_cast<size_t>(splitmix64(k)) & mask;
+        while (true) {
+            const int32_t idx = buckets[pos];
+            if (idx < 0) return -1;
+            if (bucket_keys[pos] == k) return idx;
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    uint32_t get_or_create_tile(int32_t tx, int32_t ty) {
+        const int32_t ex = find_tile(tx, ty);
+        if (ex >= 0) return static_cast<uint32_t>(ex);
+
+        if ((tiles.size() + 1) * 10 >= buckets.size() * 6) {
+            rehash(buckets.size() * 2);
+        }
+
+        const uint32_t idx = static_cast<uint32_t>(tiles.size());
+        tiles.emplace_back();
+        Tile24& t = tiles.back();
+        t.tx = tx;
+        t.ty = ty;
+        for (int d = 0; d < 8; ++d) {
+            const int32_t ni = find_tile(tx + kNbrDx[d], ty + kNbrDy[d]);
+            t.nbr[d] = ni;
+            if (ni >= 0) {
+                Tile24& nt = tiles[static_cast<uint32_t>(ni)];
+                nt.nbr[7 - d] = static_cast<int32_t>(idx);
+                if (nt.pop != 0) t.nbr_nz_mask |= static_cast<uint8_t>(1u << d);
+            }
+        }
+
+        const uint64_t k = pack_key(tx, ty);
+        const size_t mask = buckets.size() - 1;
+        size_t pos = static_cast<size_t>(splitmix64(k)) & mask;
+        while (buckets[pos] >= 0) pos = (pos + 1) & mask;
+        buckets[pos] = static_cast<int32_t>(idx);
+        bucket_keys[pos] = k;
+        return idx;
+    }
+
+    inline void set_tile_pop(uint32_t tid, uint16_t new_pop) {
+        Tile24& t = tiles[tid];
+        const uint16_t old_pop = t.pop;
+        live_pop += static_cast<int64_t>(new_pop) - static_cast<int64_t>(old_pop);
+        t.pop = new_pop;
+        if ((old_pop == 0) != (new_pop == 0)) {
+            const bool is_nz = (new_pop != 0);
+            for (int d = 0; d < 8; ++d) {
+                const int32_t ni = t.nbr[d];
+                if (ni >= 0) {
+                    const uint8_t rev = static_cast<uint8_t>(1u << (7 - d));
+                    if (is_nz) tiles[static_cast<uint32_t>(ni)].nbr_nz_mask |= rev;
+                    else       tiles[static_cast<uint32_t>(ni)].nbr_nz_mask &= static_cast<uint8_t>(~rev);
+                }
+            }
+        }
+    }
+
+    inline void mark_active(uint32_t idx) {
+        Tile24& t = tiles[idx];
+        t.active = true;
+        if (!t.queued) {
+            t.queued = true;
+            active_tiles.push_back(idx);
+        }
+    }
+
+    inline void mark_next_active(uint32_t idx) {
+        Tile24& t = tiles[idx];
+        t.active = true;
+        if (!t.queued) {
+            t.queued = true;
+            next_active_tiles.push_back(idx);
+        }
+    }
+
+    void load_64x64(const uint64_t cur_rows[64],
+                    const uint64_t* prev_odd_rows,
+                    int s_gen,
+                    uint64_t s_idx) {
+        reset();
+        in_use = true;
+        start_gen = s_gen;
+        soup_idx = s_idx;
+        has_prev_odd = (prev_odd_rows != nullptr && s_gen >= 2);
+        peel_enabled = true;
+        next_peel_gen = std::max(128, ((s_gen + 31) / 32) * 32);
+        next_check_gen = std::max(160, s_gen + 24);
+        unconditional_next = 4096;
+        while (unconditional_next <= s_gen) unconditional_next *= 2;
+
+        for (int32_t ty = 0; ty < 3; ++ty) {
+            const int y0 = ty * 24;
+            const int h_rows = (ty < 2) ? 24 : 16;
+            for (int32_t tx = 0; tx < 3; ++tx) {
+                const int x0 = tx * 24;
+                const uint64_t xmask = (tx < 2) ? 0xFFFFFFULL : 0xFFFFULL;
+                uint32_t any = 0;
+                for (int y = 0; y < h_rows; ++y) {
+                    any |= static_cast<uint32_t>((cur_rows[y0 + y] >> x0) & xmask);
+                    if (prev_odd_rows) {
+                        any |= static_cast<uint32_t>((prev_odd_rows[y0 + y] >> x0) & xmask);
+                    }
+                }
+                if (any == 0) continue;
+
+                const uint32_t tid = get_or_create_tile(tx, ty);
+                Tile24& t = tiles[tid];
+                uint16_t pop = 0;
+                uint32_t any_p = 0;
+                for (int y = 0; y < h_rows; ++y) {
+                    const uint32_t cv = static_cast<uint32_t>((cur_rows[y0 + y] >> x0) & xmask);
+                    t.row[4 + y] = (cv << 4);
+                    pop += static_cast<uint16_t>(fast_popcnt64(cv));
+                    if (prev_odd_rows) {
+                        const uint32_t pv = static_cast<uint32_t>((prev_odd_rows[y0 + y] >> x0) & xmask);
+                        t.r1[4 + y] = (pv << 4);
+                        any_p |= pv;
+                    }
+                }
+                t.dirty_mask = 0xFFu;
+                t.r1_nz = (any_p != 0);
+                set_tile_pop(tid, pop);
+                mark_active(tid);
+            }
+        }
+
+        const size_t init_n = active_tiles.size();
+        for (size_t i = 0; i < init_n; ++i) {
+            const uint32_t tid = active_tiles[i];
+            uint32_t or_n = 0, or_s = 0, or_all = 0;
+            for (int y = 0; y < 24; ++y) {
+                const uint32_t v = tiles[tid].row[4 + y] | tiles[tid].r1[4 + y];
+                or_all |= v;
+                if (y < 4) or_n |= v;
+                if (y >= 20) or_s |= v;
+            }
+            uint8_t wm = 0;
+            if (or_n & 0x000000F0U) wm |= (1u << 0);
+            if (or_n != 0)          wm |= (1u << 1);
+            if (or_n & 0x0F000000U) wm |= (1u << 2);
+            if (or_all & 0x000000F0U) wm |= (1u << 3);
+            if (or_all & 0x0F000000U) wm |= (1u << 4);
+            if (or_s & 0x000000F0U) wm |= (1u << 5);
+            if (or_s != 0)          wm |= (1u << 6);
+            if (or_s & 0x0F000000U) wm |= (1u << 7);
+
+            const int32_t tx = tiles[tid].tx;
+            const int32_t ty = tiles[tid].ty;
+            for (int d = 0; d < 8; ++d) {
+                if (wm & (1u << d)) {
+                    const uint32_t ni = get_or_create_tile(tx + kNbrDx[d], ty + kNbrDy[d]);
+                    mark_active(ni);
+                }
+            }
+        }
+    }
+
+    void load_128x128(const uint64_t cur_l[128],
+                      const uint64_t cur_r[128],
+                      const uint64_t* prev_l,
+                      const uint64_t* prev_r,
+                      int s_gen,
+                      uint64_t s_idx) {
+        reset();
+        in_use = true;
+        start_gen = s_gen;
+        soup_idx = s_idx;
+        has_prev_odd = (prev_l != nullptr && s_gen >= 2);
+        peel_enabled = true;
+        next_peel_gen = std::max(128, ((s_gen + 15) / 16) * 16);
+        next_check_gen = std::max(160, s_gen + 16);
+        unconditional_next = 4096;
+        while (unconditional_next <= s_gen) unconditional_next *= 2;
+
+        auto extract24 = [](uint64_t l, uint64_t r, int tx) -> uint32_t {
+            switch (tx) {
+                case 0: return static_cast<uint32_t>(l & 0xFFFFFFULL);
+                case 1: return static_cast<uint32_t>((l >> 24) & 0xFFFFFFULL);
+                case 2: return static_cast<uint32_t>(((l >> 48) | (r << 16)) & 0xFFFFFFULL);
+                case 3: return static_cast<uint32_t>((r >> 8) & 0xFFFFFFULL);
+                case 4: return static_cast<uint32_t>((r >> 32) & 0xFFFFFFULL);
+                default: return static_cast<uint32_t>((r >> 56) & 0xFFULL);
+            }
+        };
+
+        for (int32_t ty = 0; ty < 6; ++ty) {
+            const int y0 = ty * 24;
+            const int h_rows = (ty < 5) ? 24 : 8;
+            for (int32_t tx = 0; tx < 6; ++tx) {
+                uint32_t any = 0;
+                for (int y = 0; y < h_rows; ++y) {
+                    any |= extract24(cur_l[y0 + y], cur_r[y0 + y], tx);
+                    if (prev_l) any |= extract24(prev_l[y0 + y], prev_r[y0 + y], tx);
+                }
+                if (any == 0) continue;
+
+                const uint32_t tid = get_or_create_tile(tx, ty);
+                Tile24& t = tiles[tid];
+                uint16_t pop = 0;
+                uint32_t any_p = 0;
+                for (int y = 0; y < h_rows; ++y) {
+                    const uint32_t cv = extract24(cur_l[y0 + y], cur_r[y0 + y], tx);
+                    t.row[4 + y] = (cv << 4);
+                    pop += static_cast<uint16_t>(fast_popcnt64(cv));
+                    if (prev_l) {
+                        const uint32_t pv = extract24(prev_l[y0 + y], prev_r[y0 + y], tx);
+                        t.r1[4 + y] = (pv << 4);
+                        any_p |= pv;
+                    }
+                }
+                t.dirty_mask = 0xFFu;
+                t.r1_nz = (any_p != 0);
+                set_tile_pop(tid, pop);
+                mark_active(tid);
+            }
+        }
+
+        const size_t init_n = active_tiles.size();
+        for (size_t i = 0; i < init_n; ++i) {
+            const uint32_t tid = active_tiles[i];
+            uint32_t or_n = 0, or_s = 0, or_all = 0;
+            for (int y = 0; y < 24; ++y) {
+                const uint32_t v = tiles[tid].row[4 + y] | tiles[tid].r1[4 + y];
+                or_all |= v;
+                if (y < 4) or_n |= v;
+                if (y >= 20) or_s |= v;
+            }
+            uint8_t wm = 0;
+            if (or_n & 0x000000F0U) wm |= (1u << 0);
+            if (or_n != 0)          wm |= (1u << 1);
+            if (or_n & 0x0F000000U) wm |= (1u << 2);
+            if (or_all & 0x000000F0U) wm |= (1u << 3);
+            if (or_all & 0x0F000000U) wm |= (1u << 4);
+            if (or_s & 0x000000F0U) wm |= (1u << 5);
+            if (or_s != 0)          wm |= (1u << 6);
+            if (or_s & 0x0F000000U) wm |= (1u << 7);
+
+            const int32_t tx = tiles[tid].tx;
+            const int32_t ty = tiles[tid].ty;
+            for (int d = 0; d < 8; ++d) {
+                if (wm & (1u << d)) {
+                    const uint32_t ni = get_or_create_tile(tx + kNbrDx[d], ty + kNbrDy[d]);
+                    mark_active(ni);
+                }
+            }
+        }
+    }
+
+    bool bounding_box(int64_t& min_x, int64_t& min_y, int64_t& max_x, int64_t& max_y, bool use_r1 = false) const {
+        bool any = false;
+        int64_t x0 = std::numeric_limits<int64_t>::max();
+        int64_t y0 = std::numeric_limits<int64_t>::max();
+        int64_t x1 = std::numeric_limits<int64_t>::min();
+        int64_t y1 = std::numeric_limits<int64_t>::min();
+
+        for (const Tile24& t : tiles) {
+            if (t.pop == 0 && !use_r1) continue;
+            uint32_t or_all = 0;
+            int first_y = 24, last_y = -1;
+            for (int y = 0; y < 24; ++y) {
+                const uint32_t r = ((use_r1 ? t.r1[4 + y] : t.row[4 + y]) >> 4) & 0xFFFFFFU;
+                if (r != 0) {
+                    or_all |= r;
+                    if (first_y == 24) first_y = y;
+                    last_y = y;
+                }
+            }
+            if (or_all == 0) continue;
+            any = true;
+            const int64_t bx = static_cast<int64_t>(t.tx) * 24;
+            const int64_t by = static_cast<int64_t>(t.ty) * 24;
+            x0 = std::min(x0, bx + ctz32(or_all));
+            x1 = std::max(x1, bx + (31 - clz32(or_all)));
+            y0 = std::min(y0, by + first_y);
+            y1 = std::max(y1, by + last_y);
+        }
+        if (!any) return false;
+        min_x = x0;
+        min_y = y0;
+        max_x = x1;
+        max_y = y1;
+        return true;
+    }
+
+    inline bool is_pop_periodic() const {
+        if (pop_count >= 4) {
+            const int64_t p_last = pop_hist[(pop_count - 1) & 31];
+            if (pop_hist[(pop_count - 2) & 31] == p_last &&
+                pop_hist[(pop_count - 3) & 31] == p_last &&
+                pop_hist[(pop_count - 4) & 31] == p_last) {
+                return true;
+            }
+        }
+        if ((pop_count & 3) != 0) return false;
+        for (int pb = 2; pb <= 15; ++pb) {
+            if (pop_count < pb + 5) break;
+            bool ok = true;
+            for (int k = 1; k <= 4; ++k) {
+                if (pop_hist[(pop_count - k) & 31] != pop_hist[(pop_count - k - pb) & 31]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return true;
+        }
+        return false;
+    }
+};
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2"), always_inline))
+inline bool update_tile24_boundary_avx512(const FastSparseGrid24& g, Tile24& t) {
+    const uint8_t dm = t.dirty_mask;
+    if (dm == 0) {
+        if (t.pop != 0 || t.r1_nz) return true;
+        if (t.nbr_nz_mask == 0) return false;
+        const __m512i rt = _mm512_load_si512(t.row);
+        const __m512i rb = _mm512_load_si512(t.row + 16);
+        return (_mm512_test_epi32_mask(rt, rt) | _mm512_test_epi32_mask(rb, rb)) != 0;
+    }
+
+    if ((dm & 0x18u) == 0) {
+        if (dm & 0x07u) {
+            __m128i top4 = _mm_load_si128(reinterpret_cast<const __m128i*>(t.row));
+            uint32_t clr = 0;
+            __m128i val = _mm_setzero_si128();
+            if (dm & 0x01u) {
+                clr |= 0x0000000Fu;
+                const int32_t ni = t.nbr[0];
+                if (ni >= 0 && g.tiles[static_cast<uint32_t>(ni)].pop != 0) {
+                    const __m128i s = _mm_load_si128(reinterpret_cast<const __m128i*>(g.tiles[static_cast<uint32_t>(ni)].row + 24));
+                    val = _mm_or_si128(val, _mm_and_si128(_mm_srli_epi32(s, 24), _mm_set1_epi32(0x0000000Fu)));
+                }
+            }
+            if (dm & 0x02u) {
+                clr |= 0x0FFFFFF0u;
+                const int32_t ni = t.nbr[1];
+                if (ni >= 0 && g.tiles[static_cast<uint32_t>(ni)].pop != 0) {
+                    const __m128i s = _mm_load_si128(reinterpret_cast<const __m128i*>(g.tiles[static_cast<uint32_t>(ni)].row + 24));
+                    val = _mm_or_si128(val, _mm_and_si128(s, _mm_set1_epi32(0x0FFFFFF0u)));
+                }
+            }
+            if (dm & 0x04u) {
+                clr |= 0xF0000000u;
+                const int32_t ni = t.nbr[2];
+                if (ni >= 0 && g.tiles[static_cast<uint32_t>(ni)].pop != 0) {
+                    const __m128i s = _mm_load_si128(reinterpret_cast<const __m128i*>(g.tiles[static_cast<uint32_t>(ni)].row + 24));
+                    val = _mm_or_si128(val, _mm_and_si128(_mm_slli_epi32(s, 24), _mm_set1_epi32(static_cast<int>(0xF0000000u))));
+                }
+            }
+            top4 = _mm_or_si128(_mm_andnot_si128(_mm_set1_epi32(static_cast<int>(clr)), top4), val);
+            _mm_store_si128(reinterpret_cast<__m128i*>(t.row), top4);
+        }
+        if (dm & 0xE0u) {
+            __m128i bot4 = _mm_load_si128(reinterpret_cast<const __m128i*>(t.row + 28));
+            uint32_t clr = 0;
+            __m128i val = _mm_setzero_si128();
+            if (dm & 0x20u) {
+                clr |= 0x0000000Fu;
+                const int32_t ni = t.nbr[5];
+                if (ni >= 0 && g.tiles[static_cast<uint32_t>(ni)].pop != 0) {
+                    const __m128i s = _mm_load_si128(reinterpret_cast<const __m128i*>(g.tiles[static_cast<uint32_t>(ni)].row + 4));
+                    val = _mm_or_si128(val, _mm_and_si128(_mm_srli_epi32(s, 24), _mm_set1_epi32(0x0000000Fu)));
+                }
+            }
+            if (dm & 0x40u) {
+                clr |= 0x0FFFFFF0u;
+                const int32_t ni = t.nbr[6];
+                if (ni >= 0 && g.tiles[static_cast<uint32_t>(ni)].pop != 0) {
+                    const __m128i s = _mm_load_si128(reinterpret_cast<const __m128i*>(g.tiles[static_cast<uint32_t>(ni)].row + 4));
+                    val = _mm_or_si128(val, _mm_and_si128(s, _mm_set1_epi32(0x0FFFFFF0u)));
+                }
+            }
+            if (dm & 0x80u) {
+                clr |= 0xF0000000u;
+                const int32_t ni = t.nbr[7];
+                if (ni >= 0 && g.tiles[static_cast<uint32_t>(ni)].pop != 0) {
+                    const __m128i s = _mm_load_si128(reinterpret_cast<const __m128i*>(g.tiles[static_cast<uint32_t>(ni)].row + 4));
+                    val = _mm_or_si128(val, _mm_and_si128(_mm_slli_epi32(s, 24), _mm_set1_epi32(static_cast<int>(0xF0000000u))));
+                }
+            }
+            bot4 = _mm_or_si128(_mm_andnot_si128(_mm_set1_epi32(static_cast<int>(clr)), bot4), val);
+            _mm_store_si128(reinterpret_cast<__m128i*>(t.row + 28), bot4);
+        }
+        t.dirty_mask = 0;
+        if (t.pop != 0 || t.r1_nz) return true;
+        if (t.nbr_nz_mask == 0) return false;
+        const __m512i rt = _mm512_load_si512(t.row);
+        const __m512i rb = _mm512_load_si512(t.row + 16);
+        return (_mm512_test_epi32_mask(rt, rt) | _mm512_test_epi32_mask(rb, rb)) != 0;
+    }
+
+    __m512i r_top = _mm512_load_si512(t.row);
+    __m512i r_bot = _mm512_load_si512(t.row + 16);
+
+    if (dm & 0x07u) {
+        __m128i top4 = _mm512_castsi512_si128(r_top);
+        uint32_t clr = 0;
+        __m128i val = _mm_setzero_si128();
+        if (dm & 0x01u) {
+            clr |= 0x0000000Fu;
+            const int32_t ni = t.nbr[0];
+            if (ni >= 0 && g.tiles[static_cast<uint32_t>(ni)].pop != 0) {
+                const __m128i s = _mm_load_si128(reinterpret_cast<const __m128i*>(g.tiles[static_cast<uint32_t>(ni)].row + 24));
+                val = _mm_or_si128(val, _mm_and_si128(_mm_srli_epi32(s, 24), _mm_set1_epi32(0x0000000Fu)));
+            }
+        }
+        if (dm & 0x02u) {
+            clr |= 0x0FFFFFF0u;
+            const int32_t ni = t.nbr[1];
+            if (ni >= 0 && g.tiles[static_cast<uint32_t>(ni)].pop != 0) {
+                const __m128i s = _mm_load_si128(reinterpret_cast<const __m128i*>(g.tiles[static_cast<uint32_t>(ni)].row + 24));
+                val = _mm_or_si128(val, _mm_and_si128(s, _mm_set1_epi32(0x0FFFFFF0u)));
+            }
+        }
+        if (dm & 0x04u) {
+            clr |= 0xF0000000u;
+            const int32_t ni = t.nbr[2];
+            if (ni >= 0 && g.tiles[static_cast<uint32_t>(ni)].pop != 0) {
+                const __m128i s = _mm_load_si128(reinterpret_cast<const __m128i*>(g.tiles[static_cast<uint32_t>(ni)].row + 24));
+                val = _mm_or_si128(val, _mm_and_si128(_mm_slli_epi32(s, 24), _mm_set1_epi32(static_cast<int>(0xF0000000u))));
+            }
+        }
+        top4 = _mm_or_si128(_mm_andnot_si128(_mm_set1_epi32(static_cast<int>(clr)), top4), val);
+        r_top = _mm512_inserti32x4(r_top, top4, 0);
+    }
+
+    if (dm & 0xE0u) {
+        __m128i bot4 = _mm512_extracti32x4_epi32(r_bot, 3);
+        uint32_t clr = 0;
+        __m128i val = _mm_setzero_si128();
+        if (dm & 0x20u) {
+            clr |= 0x0000000Fu;
+            const int32_t ni = t.nbr[5];
+            if (ni >= 0 && g.tiles[static_cast<uint32_t>(ni)].pop != 0) {
+                const __m128i s = _mm_load_si128(reinterpret_cast<const __m128i*>(g.tiles[static_cast<uint32_t>(ni)].row + 4));
+                val = _mm_or_si128(val, _mm_and_si128(_mm_srli_epi32(s, 24), _mm_set1_epi32(0x0000000Fu)));
+            }
+        }
+        if (dm & 0x40u) {
+            clr |= 0x0FFFFFF0u;
+            const int32_t ni = t.nbr[6];
+            if (ni >= 0 && g.tiles[static_cast<uint32_t>(ni)].pop != 0) {
+                const __m128i s = _mm_load_si128(reinterpret_cast<const __m128i*>(g.tiles[static_cast<uint32_t>(ni)].row + 4));
+                val = _mm_or_si128(val, _mm_and_si128(s, _mm_set1_epi32(0x0FFFFFF0u)));
+            }
+        }
+        if (dm & 0x80u) {
+            clr |= 0xF0000000u;
+            const int32_t ni = t.nbr[7];
+            if (ni >= 0 && g.tiles[static_cast<uint32_t>(ni)].pop != 0) {
+                const __m128i s = _mm_load_si128(reinterpret_cast<const __m128i*>(g.tiles[static_cast<uint32_t>(ni)].row + 4));
+                val = _mm_or_si128(val, _mm_and_si128(_mm_slli_epi32(s, 24), _mm_set1_epi32(static_cast<int>(0xF0000000u))));
+            }
+        }
+        bot4 = _mm_or_si128(_mm_andnot_si128(_mm_set1_epi32(static_cast<int>(clr)), bot4), val);
+        r_bot = _mm512_inserti32x4(r_bot, bot4, 3);
+    }
+
+    if (dm & 0x18u) {
+        if (dm & 0x08u) {
+            const __m512i m_w4 = _mm512_set1_epi32(0x0000000Fu);
+            const int32_t ni = t.nbr[3];
+            if (ni >= 0 && g.tiles[static_cast<uint32_t>(ni)].pop != 0) {
+                const Tile24& wt = g.tiles[static_cast<uint32_t>(ni)];
+                const __m512i wt_t = _mm512_srli_epi32(_mm512_load_si512(wt.row), 24);
+                const __m512i wt_b = _mm512_srli_epi32(_mm512_load_si512(wt.row + 16), 24);
+                r_top = _mm512_mask_ternarylogic_epi32(r_top, 0xFFF0u, wt_t, m_w4, 0xD8);
+                r_bot = _mm512_mask_ternarylogic_epi32(r_bot, 0x0FFFu, wt_b, m_w4, 0xD8);
+            } else {
+                const __m512i kw = _mm512_set1_epi32(static_cast<int>(~0x0000000Fu));
+                r_top = _mm512_mask_and_epi32(r_top, 0xFFF0u, r_top, kw);
+                r_bot = _mm512_mask_and_epi32(r_bot, 0x0FFFu, r_bot, kw);
+            }
+        }
+        if (dm & 0x10u) {
+            const __m512i m_e4 = _mm512_set1_epi32(static_cast<int>(0xF0000000u));
+            const int32_t ni = t.nbr[4];
+            if (ni >= 0 && g.tiles[static_cast<uint32_t>(ni)].pop != 0) {
+                const Tile24& et = g.tiles[static_cast<uint32_t>(ni)];
+                const __m512i et_t = _mm512_slli_epi32(_mm512_load_si512(et.row), 24);
+                const __m512i et_b = _mm512_slli_epi32(_mm512_load_si512(et.row + 16), 24);
+                r_top = _mm512_mask_ternarylogic_epi32(r_top, 0xFFF0u, et_t, m_e4, 0xD8);
+                r_bot = _mm512_mask_ternarylogic_epi32(r_bot, 0x0FFFu, et_b, m_e4, 0xD8);
+            } else {
+                const __m512i ke = _mm512_set1_epi32(static_cast<int>(~0xF0000000u));
+                r_top = _mm512_mask_and_epi32(r_top, 0xFFF0u, r_top, ke);
+                r_bot = _mm512_mask_and_epi32(r_bot, 0x0FFFu, r_bot, ke);
+            }
+        }
+    }
+
+    _mm512_store_si512(t.row, r_top);
+    _mm512_store_si512(t.row + 16, r_bot);
+    t.dirty_mask = 0;
+
+    return (t.pop != 0 || t.r1_nz) ||
+           (_mm512_test_epi32_mask(r_top, r_top) | _mm512_test_epi32_mask(r_bot, r_bot)) != 0;
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2"), always_inline))
+inline uint8_t compute_tile24_wm_branchless(__m512i vt, __m512i vb, __m512i mw, __m512i me) {
+    (void)mw; (void)me;
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i mt = _mm512_mask_mov_epi32(zero, 0xFFF0u, vt);
+    const __m512i mb = _mm512_mask_mov_epi32(zero, 0x0FFFu, vb);
+    // Horizontal OR of rows[4..7] (lane 1 of mt) -> n_or; rows[24..27] (lane 2 of mb) -> s_or; all -> all_or
+    const __m128i n4 = _mm512_extracti32x4_epi32(mt, 1);
+    const __m128i s4 = _mm512_extracti32x4_epi32(mb, 2);
+    const __m512i all512 = _mm512_or_si512(mt, mb);
+    const __m256i all256 = _mm256_or_si256(_mm512_castsi512_si256(all512), _mm512_extracti64x4_epi64(all512, 1));
+    const __m128i all128 = _mm_or_si128(_mm256_castsi256_si128(all256), _mm256_extracti128_si256(all256, 1));
+    const __m128i n2 = _mm_or_si128(n4, _mm_shuffle_epi32(n4, 0x4E));
+    const __m128i s2 = _mm_or_si128(s4, _mm_shuffle_epi32(s4, 0x4E));
+    const __m128i a2 = _mm_or_si128(all128, _mm_shuffle_epi32(all128, 0x4E));
+    const uint32_t n_or = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_or_si128(n2, _mm_shuffle_epi32(n2, 0xB1))));
+    const uint32_t s_or = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_or_si128(s2, _mm_shuffle_epi32(s2, 0xB1))));
+    const uint32_t a_or = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_or_si128(a2, _mm_shuffle_epi32(a2, 0xB1))));
+    uint32_t wm = 0;
+    if (n_or != 0) {
+        wm |= 2u;
+        if (n_or & 0x000000F0U) wm |= 1u;
+        if (n_or & 0x0F000000U) wm |= 4u;
+    }
+    if (a_or & 0x000000F0U) wm |= 8u;
+    if (a_or & 0x0F000000U) wm |= 16u;
+    if (s_or != 0) {
+        wm |= 64u;
+        if (s_or & 0x000000F0U) wm |= 32u;
+        if (s_or & 0x0F000000U) wm |= 128u;
+    }
+    return static_cast<uint8_t>(wm);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vpopcntdq,avx2"), always_inline))
+inline bool eval_tile24_4gen_inplace_2zmm_avx512(Tile24& __restrict t,
+                                                 __m512i& acc_d1,
+                                                 __m512i& acc_d2,
+                                                 __m512i& acc_d3,
+                                                 __m512i& acc_d4,
+                                                 uint8_t& out_dt_wm,
+                                                 uint8_t& out_v4_wm,
+                                                 uint16_t& out_pop) {
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i mask24 = _mm512_set1_epi32(0x0FFFFFF0U);
+
+    __m512i top = _mm512_load_si512(t.row);
+    __m512i bot = _mm512_load_si512(t.row + 16);
+    const __m512i orig_top = top;
+    const __m512i orig_bot = bot;
+
+    const __m512i r1_top = _mm512_load_si512(t.r1);
+    const __m512i r1_bot = _mm512_load_si512(t.r1 + 16);
+
+    b3s23_step32_tb(top, bot, zero); // g+1
+    __m512i dt_top = _mm512_xor_si512(top, r1_top);
+    __m512i dt_bot = _mm512_xor_si512(bot, r1_bot);
+    acc_d1 = _mm512_ternarylogic_epi32(acc_d1, _mm512_maskz_mov_epi32(0xFFF0u, dt_top), _mm512_maskz_mov_epi32(0x0FFFu, dt_bot), 0xFE);
+    const __m512i v1_top = top;
+    const __m512i v1_bot = bot;
+
+    b3s23_step32_tb(top, bot, zero); // g+2
+    dt_top = _mm512_ternarylogic_epi32(dt_top, top, orig_top, 0xF6);
+    dt_bot = _mm512_ternarylogic_epi32(dt_bot, bot, orig_bot, 0xF6);
+    acc_d2 = _mm512_ternarylogic_epi32(acc_d2, _mm512_maskz_xor_epi32(0xFFF0u, top, orig_top), _mm512_maskz_xor_epi32(0x0FFFu, bot, orig_bot), 0xFE);
+    const __m512i v2_top = top;
+    const __m512i v2_bot = bot;
+
+    b3s23_step32_tb(top, bot, zero); // g+3
+    dt_top = _mm512_ternarylogic_epi32(dt_top, top, r1_top, 0xF6);
+    dt_bot = _mm512_ternarylogic_epi32(dt_bot, bot, r1_bot, 0xF6);
+    acc_d3 = _mm512_ternarylogic_epi32(acc_d3, _mm512_maskz_xor_epi32(0xFFF0u, top, v1_top), _mm512_maskz_xor_epi32(0x0FFFu, bot, v1_bot), 0xFE);
+    const __m512i v3_top = top;
+    const __m512i v3_bot = bot;
+
+    b3s23_step32_tb(top, bot, zero); // g+4
+    dt_top = _mm512_and_si512(_mm512_ternarylogic_epi32(dt_top, top, orig_top, 0xF6), mask24);
+    dt_bot = _mm512_and_si512(_mm512_ternarylogic_epi32(dt_bot, bot, orig_bot, 0xF6), mask24);
+    acc_d4 = _mm512_ternarylogic_epi32(acc_d4, _mm512_maskz_xor_epi32(0xFFF0u, top, v2_top), _mm512_maskz_xor_epi32(0x0FFFu, bot, v2_bot), 0xFE);
+
+    if ((_mm512_mask_test_epi32_mask(0xFFF0u, dt_top, dt_top) |
+         _mm512_mask_test_epi32_mask(0x0FFFu, dt_bot, dt_bot)) == 0) {
+        return false;
+    }
+
+    const __m512i mw = _mm512_set1_epi32(0x000000F0U);
+    const __m512i me = _mm512_set1_epi32(0x0F000000U);
+    out_dt_wm = compute_tile24_wm_branchless(dt_top, dt_bot, mw, me);
+
+    const __m512i c_v3t = _mm512_and_si512(_mm512_maskz_mov_epi32(0xFFF0u, v3_top), mask24);
+    const __m512i c_v3b = _mm512_and_si512(_mm512_maskz_mov_epi32(0x0FFFu, v3_bot), mask24);
+    _mm512_store_si512(t.r1, c_v3t);
+    _mm512_store_si512(t.r1 + 16, c_v3b);
+    t.r1_nz = (_mm512_test_epi32_mask(c_v3t, c_v3t) | _mm512_test_epi32_mask(c_v3b, c_v3b)) != 0;
+
+    const __m512i c_v4t = _mm512_and_si512(_mm512_maskz_mov_epi32(0xFFF0u, top), mask24);
+    const __m512i c_v4b = _mm512_and_si512(_mm512_maskz_mov_epi32(0x0FFFu, bot), mask24);
+    _mm512_mask_store_epi32(t.row, 0xFFF0u, _mm512_ternarylogic_epi32(orig_top, c_v4t, mask24, 0xD8));
+    _mm512_mask_store_epi32(t.row + 16, 0x0FFFu, _mm512_ternarylogic_epi32(orig_bot, c_v4b, mask24, 0xD8));
+
+    const uint16_t pop_s = static_cast<uint16_t>(_mm512_reduce_add_epi32(
+        _mm512_add_epi32(_mm512_popcnt_epi32(c_v4t), _mm512_popcnt_epi32(c_v4b))));
+    out_pop = pop_s;
+    out_v4_wm = (pop_s == 0) ? 0u : (((out_dt_wm & static_cast<uint8_t>(~t.nbr_nz_mask)) != 0) ? compute_tile24_wm_branchless(c_v4t, c_v4b, mw, me) : 0xFFu);
+    return true;
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vpopcntdq,avx2"), always_inline))
+inline uint16_t popcnt_tb_512(__m512i vt, __m512i vb) {
+    const __m512i p64 = _mm512_add_epi64(_mm512_popcnt_epi64(vt), _mm512_popcnt_epi64(vb));
+    const __m256i p256 = _mm256_add_epi64(_mm512_castsi512_si256(p64), _mm512_extracti64x4_epi64(p64, 1));
+    const __m128i p128 = _mm_add_epi64(_mm256_castsi256_si128(p256), _mm256_extracti128_si256(p256, 1));
+    return static_cast<uint16_t>(_mm_cvtsi128_si64(p128) + _mm_extract_epi64(p128, 1));
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vpopcntdq,avx2"), always_inline))
+inline void eval_tile24_4gen_inplace_2zmm_pair_avx512(Tile24& __restrict ta,
+                                                      Tile24& __restrict tb,
+                                                      __m512i& acc_d1,
+                                                      __m512i& acc_d2,
+                                                      __m512i& acc_d3,
+                                                      __m512i& acc_d4,
+                                                      bool& out_act_a, uint8_t& out_dt_a, uint8_t& out_v4_a, uint16_t& out_pop_a,
+                                                      bool& out_act_b, uint8_t& out_dt_b, uint8_t& out_v4_b, uint16_t& out_pop_b) {
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i mask24 = _mm512_set1_epi32(0x0FFFFFF0U);
+
+    __m512i top_a = _mm512_load_si512(ta.row);
+    __m512i bot_a = _mm512_load_si512(ta.row + 16);
+    __m512i top_b = _mm512_load_si512(tb.row);
+    __m512i bot_b = _mm512_load_si512(tb.row + 16);
+
+    b3s23_step32_tb(top_a, bot_a, zero); // g+1
+    b3s23_step32_tb(top_b, bot_b, zero);
+    const __m512i r1_ta = _mm512_load_si512(ta.r1);
+    const __m512i r1_ba = _mm512_load_si512(ta.r1 + 16);
+    const __m512i r1_tb = _mm512_load_si512(tb.r1);
+    const __m512i r1_bb = _mm512_load_si512(tb.r1 + 16);
+    __m512i dt_top_a = _mm512_xor_si512(top_a, r1_ta);
+    __m512i dt_bot_a = _mm512_xor_si512(bot_a, r1_ba);
+    __m512i dt_top_b = _mm512_xor_si512(top_b, r1_tb);
+    __m512i dt_bot_b = _mm512_xor_si512(bot_b, r1_bb);
+    acc_d1 = _mm512_ternarylogic_epi32(acc_d1, _mm512_maskz_mov_epi32(0xFFF0u, dt_top_a), _mm512_maskz_mov_epi32(0x0FFFu, dt_bot_a), 0xFE);
+    acc_d1 = _mm512_ternarylogic_epi32(acc_d1, _mm512_maskz_mov_epi32(0xFFF0u, dt_top_b), _mm512_maskz_mov_epi32(0x0FFFu, dt_bot_b), 0xFE);
+    const __m512i v1_top_a = top_a, v1_bot_a = bot_a;
+    const __m512i v1_top_b = top_b, v1_bot_b = bot_b;
+
+    b3s23_step32_tb(top_a, bot_a, zero); // g+2
+    b3s23_step32_tb(top_b, bot_b, zero);
+    {
+        const __m512i r0_ta = _mm512_load_si512(ta.row);
+        const __m512i r0_ba = _mm512_load_si512(ta.row + 16);
+        const __m512i r0_tb = _mm512_load_si512(tb.row);
+        const __m512i r0_bb = _mm512_load_si512(tb.row + 16);
+        dt_top_a = _mm512_ternarylogic_epi32(dt_top_a, top_a, r0_ta, 0xF6);
+        dt_bot_a = _mm512_ternarylogic_epi32(dt_bot_a, bot_a, r0_ba, 0xF6);
+        dt_top_b = _mm512_ternarylogic_epi32(dt_top_b, top_b, r0_tb, 0xF6);
+        dt_bot_b = _mm512_ternarylogic_epi32(dt_bot_b, bot_b, r0_bb, 0xF6);
+        acc_d2 = _mm512_ternarylogic_epi32(acc_d2, _mm512_maskz_xor_epi32(0xFFF0u, top_a, r0_ta), _mm512_maskz_xor_epi32(0x0FFFu, bot_a, r0_ba), 0xFE);
+        acc_d2 = _mm512_ternarylogic_epi32(acc_d2, _mm512_maskz_xor_epi32(0xFFF0u, top_b, r0_tb), _mm512_maskz_xor_epi32(0x0FFFu, bot_b, r0_bb), 0xFE);
+    }
+    const __m512i v2_top_a = top_a, v2_bot_a = bot_a;
+    const __m512i v2_top_b = top_b, v2_bot_b = bot_b;
+
+    b3s23_step32_tb(top_a, bot_a, zero); // g+3
+    b3s23_step32_tb(top_b, bot_b, zero);
+    dt_top_a = _mm512_ternarylogic_epi32(dt_top_a, top_a, r1_ta, 0xF6);
+    dt_bot_a = _mm512_ternarylogic_epi32(dt_bot_a, bot_a, r1_ba, 0xF6);
+    dt_top_b = _mm512_ternarylogic_epi32(dt_top_b, top_b, r1_tb, 0xF6);
+    dt_bot_b = _mm512_ternarylogic_epi32(dt_bot_b, bot_b, r1_bb, 0xF6);
+    acc_d3 = _mm512_ternarylogic_epi32(acc_d3, _mm512_maskz_xor_epi32(0xFFF0u, top_a, v1_top_a), _mm512_maskz_xor_epi32(0x0FFFu, bot_a, v1_bot_a), 0xFE);
+    acc_d3 = _mm512_ternarylogic_epi32(acc_d3, _mm512_maskz_xor_epi32(0xFFF0u, top_b, v1_top_b), _mm512_maskz_xor_epi32(0x0FFFu, bot_b, v1_bot_b), 0xFE);
+    const __m512i v3_top_a = top_a;
+    const __m512i v3_bot_a = bot_a;
+    const __m512i v3_top_b = top_b;
+    const __m512i v3_bot_b = bot_b;
+
+    b3s23_step32_tb(top_a, bot_a, zero); // g+4
+    b3s23_step32_tb(top_b, bot_b, zero);
+    const __m512i old_ta_t = _mm512_load_si512(ta.row);
+    const __m512i old_ta_b = _mm512_load_si512(ta.row + 16);
+    const __m512i old_tb_t = _mm512_load_si512(tb.row);
+    const __m512i old_tb_b = _mm512_load_si512(tb.row + 16);
+    dt_top_a = _mm512_and_si512(_mm512_ternarylogic_epi32(dt_top_a, top_a, old_ta_t, 0xF6), mask24);
+    dt_bot_a = _mm512_and_si512(_mm512_ternarylogic_epi32(dt_bot_a, bot_a, old_ta_b, 0xF6), mask24);
+    dt_top_b = _mm512_and_si512(_mm512_ternarylogic_epi32(dt_top_b, top_b, old_tb_t, 0xF6), mask24);
+    dt_bot_b = _mm512_and_si512(_mm512_ternarylogic_epi32(dt_bot_b, bot_b, old_tb_b, 0xF6), mask24);
+    acc_d4 = _mm512_ternarylogic_epi32(acc_d4, _mm512_maskz_xor_epi32(0xFFF0u, top_a, v2_top_a), _mm512_maskz_xor_epi32(0x0FFFu, bot_a, v2_bot_a), 0xFE);
+    acc_d4 = _mm512_ternarylogic_epi32(acc_d4, _mm512_maskz_xor_epi32(0xFFF0u, top_b, v2_top_b), _mm512_maskz_xor_epi32(0x0FFFu, bot_b, v2_bot_b), 0xFE);
+
+    const __m512i mw = _mm512_set1_epi32(0x000000F0U);
+    const __m512i me = _mm512_set1_epi32(0x0F000000U);
+
+    out_act_a = (_mm512_mask_test_epi32_mask(0xFFF0u, dt_top_a, dt_top_a) |
+                 _mm512_mask_test_epi32_mask(0x0FFFu, dt_bot_a, dt_bot_a)) != 0;
+    if (out_act_a) {
+        out_dt_a = compute_tile24_wm_branchless(dt_top_a, dt_bot_a, mw, me);
+        const __m512i c_v3t = _mm512_and_si512(_mm512_maskz_mov_epi32(0xFFF0u, v3_top_a), mask24);
+        const __m512i c_v3b = _mm512_and_si512(_mm512_maskz_mov_epi32(0x0FFFu, v3_bot_a), mask24);
+        _mm512_store_si512(ta.r1, c_v3t);
+        _mm512_store_si512(ta.r1 + 16, c_v3b);
+        const __m512i c_v4t = _mm512_and_si512(_mm512_maskz_mov_epi32(0xFFF0u, top_a), mask24);
+        const __m512i c_v4b = _mm512_and_si512(_mm512_maskz_mov_epi32(0x0FFFu, bot_a), mask24);
+        _mm512_mask_store_epi32(ta.row, 0xFFF0u, _mm512_ternarylogic_epi32(old_ta_t, c_v4t, mask24, 0xD8));
+        _mm512_mask_store_epi32(ta.row + 16, 0x0FFFu, _mm512_ternarylogic_epi32(old_ta_b, c_v4b, mask24, 0xD8));
+
+        const uint16_t pop_s = popcnt_tb_512(c_v4t, c_v4b);
+        ta.r1_nz = (pop_s != 0) ? true : ((_mm512_test_epi32_mask(c_v3t, c_v3t) | _mm512_test_epi32_mask(c_v3b, c_v3b)) != 0);
+        out_pop_a = pop_s;
+        out_v4_a = (pop_s == 0) ? 0u : (((out_dt_a & static_cast<uint8_t>(~ta.nbr_nz_mask)) != 0) ? compute_tile24_wm_branchless(c_v4t, c_v4b, mw, me) : 0xFFu);
+    }
+
+    out_act_b = (_mm512_mask_test_epi32_mask(0xFFF0u, dt_top_b, dt_top_b) |
+                 _mm512_mask_test_epi32_mask(0x0FFFu, dt_bot_b, dt_bot_b)) != 0;
+    if (out_act_b) {
+        out_dt_b = compute_tile24_wm_branchless(dt_top_b, dt_bot_b, mw, me);
+        const __m512i c_v3t = _mm512_and_si512(_mm512_maskz_mov_epi32(0xFFF0u, v3_top_b), mask24);
+        const __m512i c_v3b = _mm512_and_si512(_mm512_maskz_mov_epi32(0x0FFFu, v3_bot_b), mask24);
+        _mm512_store_si512(tb.r1, c_v3t);
+        _mm512_store_si512(tb.r1 + 16, c_v3b);
+        const __m512i c_v4t = _mm512_and_si512(_mm512_maskz_mov_epi32(0xFFF0u, top_b), mask24);
+        const __m512i c_v4b = _mm512_and_si512(_mm512_maskz_mov_epi32(0x0FFFu, bot_b), mask24);
+        _mm512_mask_store_epi32(tb.row, 0xFFF0u, _mm512_ternarylogic_epi32(old_tb_t, c_v4t, mask24, 0xD8));
+        _mm512_mask_store_epi32(tb.row + 16, 0x0FFFu, _mm512_ternarylogic_epi32(old_tb_b, c_v4b, mask24, 0xD8));
+
+        const uint16_t pop_s = popcnt_tb_512(c_v4t, c_v4b);
+        tb.r1_nz = (pop_s != 0) ? true : ((_mm512_test_epi32_mask(c_v3t, c_v3t) | _mm512_test_epi32_mask(c_v3b, c_v3b)) != 0);
+        out_pop_b = pop_s;
+        out_v4_b = (pop_s == 0) ? 0u : (((out_dt_b & static_cast<uint8_t>(~tb.nbr_nz_mask)) != 0) ? compute_tile24_wm_branchless(c_v4t, c_v4b, mw, me) : 0xFFu);
+    }
+}
+#endif
+
+// =============================================================================
+// Per-Worker State & Zero-Allocation Bitboard Component Extraction
+// =============================================================================
+
+struct WorkerContext {
+    const SoupConfig& cfg;
+    const RuleSpec& rule;
+    const CompiledRule& compiled;
+    const CpuFeatures cpu;
+    bool use_tile24 = false;
+    ParsedSym parsed_sym;
+    std::string prehash_prefix;
+    uint64_t prng_seed_hash = 0;
+
+    FastAshCache ash_cache;
+    BitboardAshCache bb_cache;
+
+    static constexpr int kStageBPoolSize = 16;
+    std::array<FastSparseGrid48, kStageBPoolSize> stage_b_pool;
+
+    FastSparseGrid24 stage_b_grid24;
+    struct StageA2Item {
+        uint64_t cur[64];
+        uint64_t prev[64];
+        int gen = 0;
+        uint64_t soup_idx = 0;
+    };
+    std::vector<StageA2Item> stage_a2_queue;
+    struct TileBox24 {
+        uint32_t tid;
+        int64_t x0, y0, x1, y1;
+    };
+    std::vector<TileBox24> peel_boxes_scratch;
+
+    // Reusable scratch buffers for 48x48 and 24x24 Moore-halo flood-fills
+    struct RemTile48 {
+        int32_t tx = 0;
+        int32_t ty = 0;
+        uint64_t rows[48]{};
+        bool empty = false;
+        uint8_t is_active = 1;
+    };
+    struct RemTile24 {
+        int32_t tx = 0;
+        int32_t ty = 0;
+        uint32_t rows[24]{};
+        bool empty = false;
+        uint8_t is_active = 1;
+    };
+    std::vector<RemTile48> rem_tiles_buf;
+    std::vector<RemTile24> rem_tiles24_buf;
+    std::vector<int32_t> rem_buckets_buf;
+    std::vector<uint64_t> rem_keys_buf;
+    std::vector<uint32_t> front_list_buf;
+    std::vector<uint32_t> next_front_list_buf;
+    std::vector<uint32_t> comp_list_buf;
+    std::vector<RemTile48> front_tiles_buf;
+    std::vector<RemTile48> next_front_tiles_buf;
+    std::vector<RemTile48> comp_tiles_buf;
+    std::vector<RemTile24> front_tiles24_buf;
+    std::vector<RemTile24> next_front_tiles24_buf;
+    std::vector<RemTile24> comp_tiles24_buf;
+    std::vector<uint8_t> in_front_buf;
+    std::vector<uint8_t> in_next_front_buf;
+    std::vector<uint8_t> in_comp_buf;
+    std::vector<std::pair<int64_t, int64_t>> abs_cells_scratch;
+
+    // Fast extracted component record (avoids Pattern2D allocs on bb_cache hits!)
+    struct FastComp {
+        int64_t min_x = 0, min_y = 0, max_x = 0, max_y = 0;
+        uint64_t bb = 0;
+        bool is_8x8 = false;
+        bool in_active_tile = true;
+        uint32_t pat_idx = 0;  // index into comp_pats if !is_8x8
+    };
+    std::vector<FastComp> fast_comps;
+    std::vector<Pattern2D> comp_pats;
+    size_t comp_pats_used = 0;
+
+    // Reusable per-batch buffers for StageBPool / StageBPool24
+    struct PendingTile {
+        int grid_slot = 0;
+        uint32_t tile_idx = 0;
+    };
+    std::vector<PendingTile> pool_pending;
+    std::vector<uint64_t> pool_buf_c;
+    std::vector<uint64_t> pool_buf_r1;
+    std::vector<uint8_t> pool_has_r1;
+    std::vector<Tile48BatchOut> pool_outs;
+
+    std::vector<uint32_t> eval24_tids;
+
+    std::vector<std::string> id_to_code;
+    std::unordered_map<std::string, uint32_t> code_to_id;
+    std::vector<uint64_t> id_counts;
+
+    Pattern2D scratch_pat;
+
+    uint32_t glider_code_id = UINT32_MAX;
+    uint32_t block_code_id = UINT32_MAX;
+    uint32_t blinker_code_id = UINT32_MAX;
+    uint64_t stage_a_stabilized = 0;
+    uint64_t stage_b_promoted = 0;
+    uint64_t actual_samples = 0;
+    std::vector<std::vector<std::pair<uint32_t, uint64_t>>> sample_local_counts;
+
+    WorkerContext(const SoupConfig& c,
+                  const RuleSpec& r,
+                  const CompiledRule& cr,
+                  const CpuFeatures& cf,
+                  uint64_t n_samples)
+        : cfg(c),
+          rule(r),
+          compiled(cr),
+          cpu(cf),
+          use_tile24(r.kind == RuleKind::B3S23 && cf.avx512f && cf.avx512bw &&
+                     cf.avx512dq && cf.avx512vl && cf.avx512vpopcntdq && cf.avx2),
+          parsed_sym(parse_soup_sym(c.symmetry)),
+          ash_cache(32768),
+          bb_cache(4096),
+          actual_samples(n_samples),
+          sample_local_counts(static_cast<size_t>(n_samples)) {
+        prehash_prefix = c.seed;
+        if (!prehash_prefix.empty() && prehash_prefix.front() == '@') {
+            prehash_prefix.erase(0, 1);
+        }
+        uint64_t sh = 0x123456789abcdef0ULL;
+        for (char ch : c.seed) {
+            sh = splitmix64(sh ^ static_cast<uint8_t>(ch));
+        }
+        prng_seed_hash = sh;
+        ash_cache.preseed(r, &cr);
+        if (r.kind == RuleKind::B3S23) {
+            glider_code_id = intern_code("xq4_153");
+        block_code_id = intern_code("xs4_33");
+        blinker_code_id = intern_code("xp2_7");
+        }
+    }
+
+    uint32_t intern_code(const std::string& code) {
+        auto it = code_to_id.find(code);
+        if (it != code_to_id.end()) return it->second;
+        const uint32_t id = static_cast<uint32_t>(id_to_code.size());
+        id_to_code.push_back(code);
+        id_counts.push_back(0);
+        code_to_id.emplace(code, id);
+        return id;
+    }
+
+    inline void record_code_id(uint32_t id, uint64_t soup_idx, bool is_sample) {
+        ++id_counts[id];
+        if (is_sample) {
+            auto& vec = sample_local_counts[static_cast<size_t>(soup_idx)];
+            for (auto& kv : vec) {
+                if (kv.first == id) {
+                    ++kv.second;
+                    return;
+                }
+            }
+            vec.emplace_back(id, 1);
+        }
+    }
+
+    uint32_t classify_pattern_slow(const Pattern2D& pat) {
+        const std::string& code = ash_cache.get_or_encode(pat, rule, &compiled, 1024);
+        return intern_code(code);
+    }
+
+    inline uint32_t classify_bb64(uint64_t bb, int w, int h,
+                                  uint8_t flags = 0, uint16_t period = 0,
+                                  int8_t dx = 0, int8_t dy = 0) {
+        if (const BbEntry* e = bb_cache.find(bb)) {
+            if (e->flags & 4u) {
+                if (flags && (e->flags & flags) != flags) {
+                    bb_cache.insert(bb, e->code_id, flags | 4u, period, dx, dy);
+                }
+                return e->code_id;
+            }
+        }
+        scratch_pat.width = w;
+        scratch_pat.height = h;
+        scratch_pat.cells.clear();
+        scratch_pat.lh_states.clear();
+        uint64_t tmp = bb;
+        while (tmp != 0) {
+            const int bit = ctz64(tmp);
+            scratch_pat.cells.emplace_back(bit & 7, bit >> 3);
+            tmp &= (tmp - 1);
+        }
+        const uint32_t cid = classify_pattern_slow(scratch_pat);
+        bb_cache.insert(bb, cid, flags | 4u, period, dx, dy);
+        return cid;
+    }
+
+    void extract_ash_64x64(const uint64_t rows[64], uint64_t soup_idx, bool verified_p2_stable = false) {
+        const bool is_sample = (soup_idx < actual_samples);
+        uint64_t rem[64];
+        uint64_t active_rows_mask = 0;
+        for (int y = 0; y < 64; ++y) {
+            const uint64_t r = rows[y];
+            rem[y] = r;
+            if (r != 0) active_rows_mask |= (1ULL << y);
+        }
+        if (active_rows_mask == 0) return;
+        if (verified_p2_stable && rule.kind == RuleKind::B3S23) {
+            uint64_t nb = 0, nbl = 0;
+            strip_blocks_blinkers_64(rem, nb, nbl);
+            if (nb + nbl != 0) {
+                for (uint64_t k = 0; k < nb; ++k) record_code_id(block_code_id, soup_idx, is_sample);
+                for (uint64_t k = 0; k < nbl; ++k) record_code_id(blinker_code_id, soup_idx, is_sample);
+                active_rows_mask = 0;
+                for (int y = 0; y < 64; ++y) {
+                    if (rem[y] != 0) active_rows_mask |= (1ULL << y);
+                }
+                if (active_rows_mask == 0) return;
+            }
+        }
+
+        uint64_t hd[64] = {};
+        uint64_t front[64] = {};
+        uint64_t comp[64] = {};
+
+        while (active_rows_mask != 0) {
+            const int start_y = ctz64(active_rows_mask);
+            while (rem[start_y] != 0) {
+                const uint64_t seed = rem[start_y] & (~rem[start_y] + 1ULL);
+                rem[start_y] ^= seed;
+                if (rem[start_y] == 0) active_rows_mask &= ~(1ULL << start_y);
+
+                int ay0 = std::max(0, start_y - 2);
+                int ay1 = std::min(63, start_y + 2);
+                int comp_min_y = start_y;
+                int comp_max_y = start_y;
+
+                front[start_y] = seed;
+                comp[start_y] = seed;
+                uint64_t comp_or_x = seed;
+                int f_y0 = start_y, f_y1 = start_y;
+
+                bool any_front = true;
+                while (any_front) {
+                    any_front = false;
+                    int ny0 = 64, ny1 = -1;
+                    for (int y = f_y0; y <= f_y1; ++y) {
+                        const uint64_t r = front[y];
+                        hd[y] = (r != 0) ? (r | (r << 1) | (r >> 1) | (r << 2) | (r >> 2)) : 0ULL;
+                        front[y] = 0;
+                    }
+                    const int scan0 = std::max(0, ay0);
+                    const int scan1 = std::min(63, ay1);
+                    for (int y = scan0; y <= scan1; ++y) {
+                        uint64_t v = 0;
+                        const int k0 = std::max(f_y0, y - 2);
+                        const int k1 = std::min(f_y1, y + 2);
+                        for (int k = k0; k <= k1; ++k) v |= hd[k];
+
+                        const uint64_t nf = v & rem[y];
+                        if (nf != 0) {
+                            front[y] = nf;
+                            rem[y] ^= nf;
+                            if (rem[y] == 0) active_rows_mask &= ~(1ULL << y);
+                            comp[y] |= nf;
+                            comp_or_x |= nf;
+                            any_front = true;
+                            ny0 = std::min(ny0, y);
+                            ny1 = std::max(ny1, y);
+                            comp_min_y = std::min(comp_min_y, y);
+                            comp_max_y = std::max(comp_max_y, y);
+                        }
+                    }
+                    f_y0 = ny0;
+                    f_y1 = ny1;
+                    ay0 = ny0 - 2;
+                    ay1 = ny1 + 2;
+                }
+
+                const int min_x = ctz64(comp_or_x);
+                const int max_x = 63 - clz64(comp_or_x);
+                const int w = max_x - min_x + 1;
+                const int h = comp_max_y - comp_min_y + 1;
+
+                if (w <= 8 && h <= 8) {
+                    uint64_t bb = 0;
+                    for (int y = comp_min_y; y <= comp_max_y; ++y) {
+                        bb |= ((comp[y] >> min_x) & 0xFFULL) << ((y - comp_min_y) * 8);
+                        comp[y] = 0;
+                    }
+                    const uint32_t cid = classify_bb64(bb, w, h, verified_p2_stable ? 1u : 0u, 2, 0, 0);
+                    record_code_id(cid, soup_idx, is_sample);
+                } else {
+                    scratch_pat.width = w;
+                    scratch_pat.height = h;
+                    scratch_pat.cells.clear();
+                    scratch_pat.lh_states.clear();
+                    for (int y = comp_min_y; y <= comp_max_y; ++y) {
+                        uint64_t r = comp[y];
+                        comp[y] = 0;
+                        while (r != 0) {
+                            const int x = ctz64(r);
+                            scratch_pat.cells.emplace_back(x - min_x, y - comp_min_y);
+                            r &= (r - 1);
+                        }
+                    }
+                    const uint32_t cid = classify_pattern_slow(scratch_pat);
+                    record_code_id(cid, soup_idx, is_sample);
+                }
+            }
+        }
+    }
+
+
+    static inline void strip_blocks_blinkers_64(uint64_t rem[64], uint64_t& out_blocks, uint64_t& out_blinkers) {
+        uint64_t d5[68]{};
+        uint64_t d6[68]{};
+        uint64_t d7[68]{};
+        for (int y = 0; y < 64; ++y) {
+            const uint64_t r = rem[y];
+            if (r == 0) continue;
+            const uint64_t v5 = r | (r << 1) | (r >> 1) | (r << 2) | (r >> 2);
+            d5[y + 2] = v5;
+            d6[y + 2] = v5 | (r >> 3); // bit x covers [x-2 .. x+3] (6 bits)
+            d7[y + 2] = v5 | (r >> 3) | (r >> 4); // bit x covers [x-2 .. x+4] (7 bits)
+        }
+        uint64_t n_blocks = 0, n_blinkers = 0;
+        // 2x2 blocks
+        for (int y = 0; y < 63; ++y) {
+            const uint64_t b2 = rem[y] & (rem[y] >> 1) & rem[y + 1] & (rem[y + 1] >> 1);
+            if (b2 == 0) continue;
+            const uint64_t r0 = rem[y], r1 = rem[y + 1];
+            const uint64_t bad0 = (r0 << 2) | (r0 << 1) | (r0 >> 2) | (r0 >> 3);
+            const uint64_t bad1 = (r1 << 2) | (r1 << 1) | (r1 >> 2) | (r1 >> 3);
+            const uint64_t iso = b2 & ~bad0 & ~bad1 & ~d6[y] & ~d6[y + 1] & ~d6[y + 4] & ~d6[y + 5];
+            if (iso != 0) {
+                n_blocks += static_cast<uint64_t>(fast_popcnt64(iso));
+                const uint64_t clr = iso | (iso << 1);
+                rem[y] &= ~clr;
+                rem[y + 1] &= ~clr;
+                // Note: since halo is empty (Chebyshev 2), clearing these bits won't make any remaining pattern falsely match a blinker/block!
+                // Wait: what if a nearby non-block pattern had distance >= 3? d5/d6/d7 already saw it, OR clearing updates d5/d6/d7 only makes halo *smaller* (no false matches? Wait: if object B was 3 cells away from block A, B's halo doesn't include A anyway!).
+            }
+        }
+        // 3x1 horizontal blinkers
+        for (int y = 0; y < 64; ++y) {
+            const uint64_t r = rem[y];
+            const uint64_t h3 = r & (r >> 1) & (r >> 2);
+            if (h3 == 0) continue;
+            const uint64_t bad = (r << 2) | (r << 1) | (r >> 3) | (r >> 4);
+            const uint64_t iso = h3 & ~bad & ~d7[y] & ~d7[y + 1] & ~d7[y + 3] & ~d7[y + 4];
+            if (iso != 0) {
+                n_blinkers += static_cast<uint64_t>(fast_popcnt64(iso));
+                const uint64_t clr = iso | (iso << 1) | (iso << 2);
+                rem[y] &= ~clr;
+            }
+        }
+        // 1x3 vertical blinkers
+        for (int y = 0; y < 62; ++y) {
+            const uint64_t v3 = rem[y] & rem[y + 1] & rem[y + 2];
+            if (v3 == 0) continue;
+            auto bad_v = [](uint64_t rv) -> uint64_t { return (rv << 2) | (rv << 1) | (rv >> 1) | (rv >> 2); };
+            const uint64_t iso = v3 & ~bad_v(rem[y]) & ~bad_v(rem[y + 1]) & ~bad_v(rem[y + 2])
+                                    & ~d5[y] & ~d5[y + 1] & ~d5[y + 5] & ~d5[y + 6];
+            if (iso != 0) {
+                n_blinkers += static_cast<uint64_t>(fast_popcnt64(iso));
+                rem[y] &= ~iso;
+                rem[y + 1] &= ~iso;
+                rem[y + 2] &= ~iso;
+            }
+        }
+        out_blocks = n_blocks;
+        out_blinkers = n_blinkers;
+    }
+
+    void extract_fast_comps_64(const uint64_t rows[64],
+                               int64_t origin_x,
+                               int64_t origin_y,
+                               const uint64_t* active_tile_rows = nullptr) {
+        uint64_t rem[64];
+        uint64_t active_rows_mask = 0;
+        for (int y = 0; y < 64; ++y) {
+            const uint64_t r = rows[y];
+            rem[y] = r;
+            if (r != 0) active_rows_mask |= (1ULL << y);
+        }
+        uint64_t hd[64] = {};
+        uint64_t front[64] = {};
+        uint64_t comp[64] = {};
+
+        while (active_rows_mask != 0) {
+            const int start_y = ctz64(active_rows_mask);
+            while (rem[start_y] != 0) {
+                const uint64_t seed = rem[start_y] & (~rem[start_y] + 1ULL);
+                rem[start_y] ^= seed;
+                if (rem[start_y] == 0) active_rows_mask &= ~(1ULL << start_y);
+
+                int ay0 = std::max(0, start_y - 2);
+                int ay1 = std::min(63, start_y + 2);
+                int comp_min_y = start_y;
+                int comp_max_y = start_y;
+
+                front[start_y] = seed;
+                comp[start_y] = seed;
+                uint64_t comp_or_x = seed;
+                int f_y0 = start_y, f_y1 = start_y;
+
+                bool any_front = true;
+                while (any_front) {
+                    any_front = false;
+                    int ny0 = 64, ny1 = -1;
+                    for (int y = f_y0; y <= f_y1; ++y) {
+                        const uint64_t r = front[y];
+                        hd[y] = (r != 0) ? (r | (r << 1) | (r >> 1) | (r << 2) | (r >> 2)) : 0ULL;
+                        front[y] = 0;
+                    }
+                    const int scan0 = std::max(0, ay0);
+                    const int scan1 = std::min(63, ay1);
+                    for (int y = scan0; y <= scan1; ++y) {
+                        uint64_t v = 0;
+                        const int k0 = std::max(f_y0, y - 2);
+                        const int k1 = std::min(f_y1, y + 2);
+                        for (int k = k0; k <= k1; ++k) v |= hd[k];
+
+                        const uint64_t nf = v & rem[y];
+                        if (nf != 0) {
+                            front[y] = nf;
+                            rem[y] ^= nf;
+                            if (rem[y] == 0) active_rows_mask &= ~(1ULL << y);
+                            comp[y] |= nf;
+                            comp_or_x |= nf;
+                            any_front = true;
+                            ny0 = std::min(ny0, y);
+                            ny1 = std::max(ny1, y);
+                            comp_min_y = std::min(comp_min_y, y);
+                            comp_max_y = std::max(comp_max_y, y);
+                        }
+                    }
+                    f_y0 = ny0;
+                    f_y1 = ny1;
+                    ay0 = ny0 - 2;
+                    ay1 = ny1 + 2;
+                }
+
+                const int min_x = ctz64(comp_or_x);
+                const int max_x = 63 - clz64(comp_or_x);
+                const int w = max_x - min_x + 1;
+                const int h = comp_max_y - comp_min_y + 1;
+
+                FastComp fc;
+                fc.min_x = origin_x + min_x;
+                fc.min_y = origin_y + comp_min_y;
+                fc.max_x = origin_x + max_x;
+                fc.max_y = origin_y + comp_max_y;
+
+                uint64_t hit_act = (active_tile_rows == nullptr) ? 1ULL : 0ULL;
+                if (w <= 8 && h <= 8) {
+                    uint64_t bb = 0;
+                    for (int y = comp_min_y; y <= comp_max_y; ++y) {
+                        if (active_tile_rows) hit_act |= (comp[y] & active_tile_rows[y]);
+                        bb |= ((comp[y] >> min_x) & 0xFFULL) << ((y - comp_min_y) * 8);
+                        comp[y] = 0;
+                    }
+                    fc.is_8x8 = true;
+                    fc.bb = bb;
+                } else {
+                    if (comp_pats_used >= comp_pats.size()) comp_pats.emplace_back();
+                    Pattern2D& p = comp_pats[comp_pats_used];
+                    p.width = w;
+                    p.height = h;
+                    p.cells.clear();
+                    p.lh_states.clear();
+                    for (int y = comp_min_y; y <= comp_max_y; ++y) {
+                        uint64_t r = comp[y];
+                        if (active_tile_rows) hit_act |= (r & active_tile_rows[y]);
+                        comp[y] = 0;
+                        while (r != 0) {
+                            const int x = ctz64(r);
+                            p.cells.emplace_back(x - min_x, y - comp_min_y);
+                            r &= (r - 1);
+                        }
+                    }
+                    fc.is_8x8 = false;
+                    fc.pat_idx = static_cast<uint32_t>(comp_pats_used++);
+                }
+                fc.in_active_tile = (hit_act != 0);
+                fast_comps.push_back(fc);
+            }
+        }
+    }
+
+    void extract_fast_comps_48(const FastSparseGrid48& g) {
+        fast_comps.clear();
+        comp_pats_used = 0;
+        int64_t min_x = 0, min_y = 0, max_x = 0, max_y = 0;
+        if (!g.bounding_box(min_x, min_y, max_x, max_y)) return;
+
+        if ((max_x - min_x + 1) <= 64 && (max_y - min_y + 1) <= 64) {
+            uint64_t rows[64]{};
+            uint64_t act_rows[64]{};
+            for (const Tile48& t : g.tiles) {
+                if (t.pop == 0) continue;
+                const int64_t bx = static_cast<int64_t>(t.tx) * 48 - min_x;
+                const int64_t by = static_cast<int64_t>(t.ty) * 48 - min_y;
+                for (int y = 0; y < 48; ++y) {
+                    uint64_t r = t.rows[0][y];
+                    if (r == 0) continue;
+                    const int64_t gy = by + y;
+                    if (bx >= 0 && bx <= 16) {
+                        const uint64_t shifted = r << bx;
+                        rows[gy] |= shifted;
+                        if (t.active) act_rows[gy] |= shifted;
+                    } else {
+                        while (r != 0) {
+                            const int lx = ctz64(r);
+                            const uint64_t bit = 1ULL << (bx + lx);
+                            rows[gy] |= bit;
+                            if (t.active) act_rows[gy] |= bit;
+                            r &= (r - 1);
+                        }
+                    }
+                }
+            }
+            extract_fast_comps_64(rows, min_x, min_y, act_rows);
+            return;
+        }
+
+        // Zero-allocation sparse 48x48 tile flood-fill
+        rem_tiles_buf.clear();
+        for (const Tile48& t : g.tiles) {
+            if (t.pop == 0) continue;
+            rem_tiles_buf.emplace_back();
+            RemTile48& rt = rem_tiles_buf.back();
+            rt.tx = t.tx;
+            rt.ty = t.ty;
+            std::memcpy(rt.rows, t.rows[0], sizeof(rt.rows));
+            rt.empty = false;
+            rt.is_active = t.active ? 1 : 0;
+        }
+
+        size_t bcap = 64;
+        while (bcap < rem_tiles_buf.size() * 2 + 16) bcap <<= 1;
+        rem_buckets_buf.assign(bcap, -1);
+        rem_keys_buf.assign(bcap, 0);
+        const size_t bmask = bcap - 1;
+
+        for (uint32_t i = 0; i < static_cast<uint32_t>(rem_tiles_buf.size()); ++i) {
+            const uint64_t k = FastSparseGrid48::pack_key(rem_tiles_buf[i].tx, rem_tiles_buf[i].ty);
+            size_t pos = static_cast<size_t>(splitmix64(k)) & bmask;
+            while (rem_buckets_buf[pos] >= 0) pos = (pos + 1) & bmask;
+            rem_buckets_buf[pos] = static_cast<int32_t>(i);
+            rem_keys_buf[pos] = k;
+        }
+
+        auto find_rem = [&](int32_t tx, int32_t ty) -> int32_t {
+            const uint64_t k = FastSparseGrid48::pack_key(tx, ty);
+            size_t pos = static_cast<size_t>(splitmix64(k)) & bmask;
+            while (true) {
+                const int32_t idx = rem_buckets_buf[pos];
+                if (idx < 0) return -1;
+                if (rem_keys_buf[pos] == k) return idx;
+                pos = (pos + 1) & bmask;
+            }
+        };
+
+        const size_t n_rt = rem_tiles_buf.size();
+        front_tiles_buf.resize(n_rt);
+        next_front_tiles_buf.resize(n_rt);
+        comp_tiles_buf.resize(n_rt);
+        in_front_buf.assign(n_rt, 0);
+        in_next_front_buf.assign(n_rt, 0);
+        in_comp_buf.assign(n_rt, 0);
+
+        for (uint32_t seed_tid = 0; seed_tid < static_cast<uint32_t>(n_rt); ++seed_tid) {
+            while (!rem_tiles_buf[seed_tid].empty) {
+                RemTile48& st = rem_tiles_buf[seed_tid];
+                int seed_y = -1;
+                uint64_t seed_bit = 0;
+                for (int y = 0; y < 48; ++y) {
+                    if (st.rows[y] != 0) {
+                        seed_y = y;
+                        seed_bit = st.rows[y] & (~st.rows[y] + 1ULL);
+                        st.rows[y] ^= seed_bit;
+                        break;
+                    }
+                }
+                if (seed_y < 0) {
+                    st.empty = true;
+                    break;
+                }
+
+                front_list_buf.clear();
+                comp_list_buf.clear();
+
+                std::memset(front_tiles_buf[seed_tid].rows, 0, sizeof(front_tiles_buf[seed_tid].rows));
+                front_tiles_buf[seed_tid].rows[seed_y] = seed_bit;
+                in_front_buf[seed_tid] = 1;
+                front_list_buf.push_back(seed_tid);
+
+                std::memset(comp_tiles_buf[seed_tid].rows, 0, sizeof(comp_tiles_buf[seed_tid].rows));
+                comp_tiles_buf[seed_tid].rows[seed_y] = seed_bit;
+                in_comp_buf[seed_tid] = 1;
+                comp_list_buf.push_back(seed_tid);
+
+                while (!front_list_buf.empty()) {
+                    next_front_list_buf.clear();
+                    for (uint32_t ftid : front_list_buf) {
+                        const RemTile48& ft = front_tiles_buf[ftid];
+                        const int32_t ftx = rem_tiles_buf[ftid].tx;
+                        const int32_t fty = rem_tiles_buf[ftid].ty;
+
+                        // 48 bits + 2 padding each side = 52 bits; 48 rows + 4 = 52 rows
+                        uint64_t dil[52]{};
+                        for (int y = 0; y < 48; ++y) {
+                            const uint64_t row = ft.rows[y];
+                            if (row == 0) continue;
+                            const uint64_t r = row << 2;
+                            const uint64_t hd = r | (r << 1) | (r >> 1) | (r << 2) | (r >> 2);
+                            dil[y + 0] |= hd;
+                            dil[y + 1] |= hd;
+                            dil[y + 2] |= hd;
+                            dil[y + 3] |= hd;
+                            dil[y + 4] |= hd;
+                        }
+
+                        for (int dy = -1; dy <= 1; ++dy) {
+                            const int ry0 = (dy == -1) ? 0 : (dy == 0 ? 2 : 50);
+                            const int ry_cnt = (dy == 0) ? 48 : 2;
+                            const int dst_y0 = (dy == -1) ? 46 : 0;
+
+                            for (int dx = -1; dx <= 1; ++dx) {
+                                const int32_t ntid_s = find_rem(ftx + dx, fty + dy);
+                                if (ntid_s < 0) continue;
+                                const uint32_t ntid = static_cast<uint32_t>(ntid_s);
+                                RemTile48& rt = rem_tiles_buf[ntid];
+                                if (rt.empty) continue;
+
+                                for (int i = 0; i < ry_cnt; ++i) {
+                                    const uint64_t row64 = dil[ry0 + i];
+                                    if (row64 == 0) continue;
+                                    uint64_t mask48 = 0;
+                                    if (dx == -1) {
+                                        mask48 = (row64 & 3ULL) << 46;
+                                    } else if (dx == 0) {
+                                        mask48 = (row64 >> 2) & kMask48;
+                                    } else {
+                                        mask48 = (row64 >> 50) & 3ULL;
+                                    }
+                                    const int ty_row = dst_y0 + i;
+                                    const uint64_t hit = mask48 & rt.rows[ty_row];
+                                    if (hit != 0) {
+                                        rt.rows[ty_row] ^= hit;
+                                        if (!in_next_front_buf[ntid]) {
+                                            in_next_front_buf[ntid] = 1;
+                                            std::memset(next_front_tiles_buf[ntid].rows, 0,
+                                                        sizeof(next_front_tiles_buf[ntid].rows));
+                                            next_front_list_buf.push_back(ntid);
+                                        }
+                                        next_front_tiles_buf[ntid].rows[ty_row] |= hit;
+                                        if (!in_comp_buf[ntid]) {
+                                            in_comp_buf[ntid] = 1;
+                                            std::memset(comp_tiles_buf[ntid].rows, 0,
+                                                        sizeof(comp_tiles_buf[ntid].rows));
+                                            comp_list_buf.push_back(ntid);
+                                        }
+                                        comp_tiles_buf[ntid].rows[ty_row] |= hit;
+                                    }
+                                }
+                            }
+                        }
+                        in_front_buf[ftid] = 0;
+                    }
+                    front_list_buf.swap(next_front_list_buf);
+                    front_tiles_buf.swap(next_front_tiles_buf);
+                    for (uint32_t id : front_list_buf) {
+                        in_front_buf[id] = 1;
+                        in_next_front_buf[id] = 0;
+                    }
+                }
+
+                int64_t cx0 = std::numeric_limits<int64_t>::max();
+                int64_t cy0 = std::numeric_limits<int64_t>::max();
+                int64_t cx1 = std::numeric_limits<int64_t>::min();
+                int64_t cy1 = std::numeric_limits<int64_t>::min();
+                bool any_active = false;
+
+                for (uint32_t ctid : comp_list_buf) {
+                    any_active |= (rem_tiles_buf[ctid].is_active != 0);
+                    const int64_t bx = static_cast<int64_t>(rem_tiles_buf[ctid].tx) * 48;
+                    const int64_t by = static_cast<int64_t>(rem_tiles_buf[ctid].ty) * 48;
+                    const RemTile48& ct = comp_tiles_buf[ctid];
+                    uint64_t or_x = 0;
+                    for (int y = 0; y < 48; ++y) {
+                        const uint64_t r = ct.rows[y];
+                        if (r == 0) continue;
+                        or_x |= r;
+                        const int64_t gy = by + y;
+                        cy0 = std::min(cy0, gy);
+                        cy1 = std::max(cy1, gy);
+                    }
+                    if (or_x != 0) {
+                        cx0 = std::min(cx0, bx + ctz64(or_x));
+                        cx1 = std::max(cx1, bx + (63 - clz64(or_x)));
+                    }
+                }
+
+                const int64_t cw = cx1 - cx0 + 1;
+                const int64_t ch = cy1 - cy0 + 1;
+                FastComp fc;
+                fc.min_x = cx0;
+                fc.min_y = cy0;
+                fc.max_x = cx1;
+                fc.max_y = cy1;
+                fc.in_active_tile = any_active;
+
+                if (cw <= 8 && ch <= 8) {
+                    uint64_t bb = 0;
+                    for (uint32_t ctid : comp_list_buf) {
+                        in_comp_buf[ctid] = 0;
+                        const int64_t bx = static_cast<int64_t>(rem_tiles_buf[ctid].tx) * 48;
+                        const int64_t by = static_cast<int64_t>(rem_tiles_buf[ctid].ty) * 48;
+                        const RemTile48& ct = comp_tiles_buf[ctid];
+                        for (int y = 0; y < 48; ++y) {
+                            uint64_t r = ct.rows[y];
+                            if (r == 0) continue;
+                            const int ry = static_cast<int>(by + y - cy0);
+                            while (r != 0) {
+                                const int lx = ctz64(r);
+                                const int rx = static_cast<int>(bx + lx - cx0);
+                                bb |= (1ULL << (ry * 8 + rx));
+                                r &= (r - 1);
+                            }
+                        }
+                    }
+                    fc.is_8x8 = true;
+                    fc.bb = bb;
+                } else {
+                    abs_cells_scratch.clear();
+                    for (uint32_t ctid : comp_list_buf) {
+                        in_comp_buf[ctid] = 0;
+                        const int64_t bx = static_cast<int64_t>(rem_tiles_buf[ctid].tx) * 48;
+                        const int64_t by = static_cast<int64_t>(rem_tiles_buf[ctid].ty) * 48;
+                        const RemTile48& ct = comp_tiles_buf[ctid];
+                        for (int y = 0; y < 48; ++y) {
+                            uint64_t r = ct.rows[y];
+                            while (r != 0) {
+                                const int lx = ctz64(r);
+                                abs_cells_scratch.emplace_back(bx + lx, by + y);
+                                r &= (r - 1);
+                            }
+                        }
+                    }
+                    std::sort(abs_cells_scratch.begin(), abs_cells_scratch.end(),
+                              [](const auto& a, const auto& b) {
+                                  return (a.second != b.second) ? (a.second < b.second) : (a.first < b.first);
+                              });
+                    if (comp_pats_used >= comp_pats.size()) comp_pats.emplace_back();
+                    Pattern2D& p = comp_pats[comp_pats_used];
+                    p.width = static_cast<int>(cw);
+                    p.height = static_cast<int>(ch);
+                    p.cells.clear();
+                    p.lh_states.clear();
+                    p.cells.reserve(abs_cells_scratch.size());
+                    for (const auto& c : abs_cells_scratch) {
+                        p.cells.emplace_back(static_cast<int>(c.first - cx0),
+                                             static_cast<int>(c.second - cy0));
+                    }
+                    fc.is_8x8 = false;
+                    fc.pat_idx = static_cast<uint32_t>(comp_pats_used++);
+                }
+                fast_comps.push_back(fc);
+            }
+        }
+    }
+
+    static inline void strip_blocks_blinkers_24_int(uint32_t rem[24], uint64_t& out_blocks, uint64_t& out_blinkers) {
+        uint32_t d5[28]{}, d6[28]{}, d7[28]{};
+        for (int y = 0; y < 24; ++y) {
+            const uint32_t r = rem[y];
+            if (r == 0) continue;
+            const uint32_t v5 = r | (r << 1) | (r >> 1) | (r << 2) | (r >> 2);
+            d5[y + 2] = v5;
+            d6[y + 2] = v5 | (r >> 3);
+            d7[y + 2] = v5 | (r >> 3) | (r >> 4);
+        }
+        uint64_t nb = 0, nbl = 0;
+        constexpr uint32_t kIntMask2 = 0x001FFFFCU;
+        for (int y = 2; y <= 20; ++y) {
+            const uint32_t b2 = rem[y] & (rem[y] >> 1) & rem[y + 1] & (rem[y + 1] >> 1) & kIntMask2;
+            if (b2 == 0) continue;
+            const uint32_t r0 = rem[y], r1 = rem[y + 1];
+            const uint32_t bad0 = (r0 << 2) | (r0 << 1) | (r0 >> 2) | (r0 >> 3);
+            const uint32_t bad1 = (r1 << 2) | (r1 << 1) | (r1 >> 2) | (r1 >> 3);
+            const uint32_t iso = b2 & ~bad0 & ~bad1 & ~d6[y] & ~d6[y + 1] & ~d6[y + 4] & ~d6[y + 5];
+            if (iso != 0) {
+                nb += static_cast<uint64_t>(__builtin_popcount(iso));
+                const uint32_t clr = iso | (iso << 1);
+                rem[y] &= ~clr;
+                rem[y + 1] &= ~clr;
+            }
+        }
+        constexpr uint32_t kIntMask3 = 0x000FFFFCU;
+        for (int y = 2; y <= 21; ++y) {
+            const uint32_t r = rem[y];
+            const uint32_t h3 = r & (r >> 1) & (r >> 2) & kIntMask3;
+            if (h3 == 0) continue;
+            const uint32_t bad = (r << 2) | (r << 1) | (r >> 3) | (r >> 4);
+            const uint32_t iso = h3 & ~bad & ~d7[y] & ~d7[y + 1] & ~d7[y + 3] & ~d7[y + 4];
+            if (iso != 0) {
+                nbl += static_cast<uint64_t>(__builtin_popcount(iso));
+                const uint32_t clr = iso | (iso << 1) | (iso << 2);
+                rem[y] &= ~clr;
+            }
+        }
+        constexpr uint32_t kIntMask1 = 0x003FFFFCU;
+        for (int y = 2; y <= 19; ++y) {
+            const uint32_t v3 = rem[y] & rem[y + 1] & rem[y + 2] & kIntMask1;
+            if (v3 == 0) continue;
+            auto bv = [](uint32_t rv) -> uint32_t { return (rv << 2) | (rv << 1) | (rv >> 1) | (rv >> 2); };
+            const uint32_t iso = v3 & ~bv(rem[y]) & ~bv(rem[y + 1]) & ~bv(rem[y + 2])
+                                    & ~d5[y] & ~d5[y + 1] & ~d5[y + 5] & ~d5[y + 6];
+            if (iso != 0) {
+                nbl += static_cast<uint64_t>(__builtin_popcount(iso));
+                rem[y] &= ~iso;
+                rem[y + 1] &= ~iso;
+                rem[y + 2] &= ~iso;
+            }
+        }
+        out_blocks += nb;
+        out_blinkers += nbl;
+    }
+
+    void extract_fast_comps_24(const FastSparseGrid24& g, bool use_r1 = false, uint64_t* out_blocks = nullptr, uint64_t* out_blinkers = nullptr) {
+        fast_comps.clear();
+        comp_pats_used = 0;
+        int64_t min_x = 0, min_y = 0, max_x = 0, max_y = 0;
+        if (!g.bounding_box(min_x, min_y, max_x, max_y, use_r1)) return;
+
+        if ((max_x - min_x + 1) <= 64 && (max_y - min_y + 1) <= 64) {
+            uint64_t rows[64]{};
+            uint64_t act_rows[64]{};
+            for (const Tile24& t : g.tiles) {
+                if (t.pop == 0 && !use_r1) continue;
+                const int64_t bx = static_cast<int64_t>(t.tx) * 24 - min_x;
+                const int64_t by = static_cast<int64_t>(t.ty) * 24 - min_y;
+                for (int y = 0; y < 24; ++y) {
+                    const uint64_t r = static_cast<uint64_t>(((use_r1 ? t.r1[4 + y] : t.row[4 + y]) >> 4) & 0xFFFFFFU);
+                    if (r == 0) continue;
+                    const int64_t gy = by + y;
+                    const uint64_t shifted = (bx >= 0) ? (r << bx) : (r >> (-bx));
+                    rows[gy] |= shifted;
+                    if (t.active) act_rows[gy] |= shifted;
+                }
+            }
+            extract_fast_comps_64(rows, min_x, min_y, act_rows);
+            return;
+        }
+
+        // Zero-allocation sparse 24x24 tile flood-fill
+        rem_tiles24_buf.clear();
+        for (const Tile24& t : g.tiles) {
+            if (t.pop == 0 && !use_r1) continue;
+            uint32_t any = 0;
+            if (use_r1) {
+                for (int y = 0; y < 24; ++y) any |= t.r1[4 + y];
+                if (any == 0) continue;
+            }
+            rem_tiles24_buf.emplace_back();
+            RemTile24& rt = rem_tiles24_buf.back();
+            rt.tx = t.tx;
+            rt.ty = t.ty;
+            for (int y = 0; y < 24; ++y) rt.rows[y] = ((use_r1 ? t.r1[4 + y] : t.row[4 + y]) >> 4) & 0xFFFFFFU;
+            if (out_blocks != nullptr) {
+                strip_blocks_blinkers_24_int(rt.rows, *out_blocks, *out_blinkers);
+                uint32_t rem_or = 0;
+                for (int y = 0; y < 24; ++y) rem_or |= rt.rows[y];
+                if (rem_or == 0) { rem_tiles24_buf.pop_back(); continue; }
+            }
+            rt.empty = false;
+            rt.is_active = t.active ? 1 : 0;
+        }
+
+        size_t bcap = 64;
+        while (bcap < rem_tiles24_buf.size() * 2 + 16) bcap <<= 1;
+        rem_buckets_buf.assign(bcap, -1);
+        rem_keys_buf.assign(bcap, 0);
+        const size_t bmask = bcap - 1;
+
+        for (uint32_t i = 0; i < static_cast<uint32_t>(rem_tiles24_buf.size()); ++i) {
+            const uint64_t k = FastSparseGrid24::pack_key(rem_tiles24_buf[i].tx, rem_tiles24_buf[i].ty);
+            size_t pos = static_cast<size_t>(splitmix64(k)) & bmask;
+            while (rem_buckets_buf[pos] >= 0) pos = (pos + 1) & bmask;
+            rem_buckets_buf[pos] = static_cast<int32_t>(i);
+            rem_keys_buf[pos] = k;
+        }
+
+        auto find_rem = [&](int32_t tx, int32_t ty) -> int32_t {
+            const uint64_t k = FastSparseGrid24::pack_key(tx, ty);
+            size_t pos = static_cast<size_t>(splitmix64(k)) & bmask;
+            while (true) {
+                const int32_t idx = rem_buckets_buf[pos];
+                if (idx < 0) return -1;
+                if (rem_keys_buf[pos] == k) return idx;
+                pos = (pos + 1) & bmask;
+            }
+        };
+
+        const size_t n_rt = rem_tiles24_buf.size();
+        front_tiles24_buf.resize(n_rt);
+        next_front_tiles24_buf.resize(n_rt);
+        comp_tiles24_buf.resize(n_rt);
+        in_front_buf.assign(n_rt, 0);
+        in_next_front_buf.assign(n_rt, 0);
+        in_comp_buf.assign(n_rt, 0);
+
+        for (uint32_t seed_tid = 0; seed_tid < static_cast<uint32_t>(n_rt); ++seed_tid) {
+            while (!rem_tiles24_buf[seed_tid].empty) {
+                RemTile24& st = rem_tiles24_buf[seed_tid];
+                int seed_y = -1;
+                uint32_t seed_bit = 0;
+                for (int y = 0; y < 24; ++y) {
+                    if (st.rows[y] != 0) {
+                        seed_y = y;
+                        seed_bit = st.rows[y] & (~st.rows[y] + 1U);
+                        st.rows[y] ^= seed_bit;
+                        break;
+                    }
+                }
+                if (seed_y < 0) {
+                    st.empty = true;
+                    break;
+                }
+
+                front_list_buf.clear();
+                comp_list_buf.clear();
+
+                std::memset(front_tiles24_buf[seed_tid].rows, 0, sizeof(front_tiles24_buf[seed_tid].rows));
+                front_tiles24_buf[seed_tid].rows[seed_y] = seed_bit;
+                in_front_buf[seed_tid] = 1;
+                front_list_buf.push_back(seed_tid);
+
+                std::memset(comp_tiles24_buf[seed_tid].rows, 0, sizeof(comp_tiles24_buf[seed_tid].rows));
+                comp_tiles24_buf[seed_tid].rows[seed_y] = seed_bit;
+                in_comp_buf[seed_tid] = 1;
+                comp_list_buf.push_back(seed_tid);
+
+                while (!front_list_buf.empty()) {
+                    next_front_list_buf.clear();
+                    for (uint32_t ftid : front_list_buf) {
+                        const RemTile24& ft = front_tiles24_buf[ftid];
+                        const int32_t ftx = rem_tiles24_buf[ftid].tx;
+                        const int32_t fty = rem_tiles24_buf[ftid].ty;
+
+                        // 24 bits + 2 padding each side = 28 bits; 24 rows + 4 = 28 rows
+                        uint32_t dil[28]{};
+                        for (int y = 0; y < 24; ++y) {
+                            const uint32_t row = ft.rows[y];
+                            if (row == 0) continue;
+                            const uint32_t r = row << 2;
+                            const uint32_t hd = r | (r << 1) | (r >> 1) | (r << 2) | (r >> 2);
+                            dil[y + 0] |= hd;
+                            dil[y + 1] |= hd;
+                            dil[y + 2] |= hd;
+                            dil[y + 3] |= hd;
+                            dil[y + 4] |= hd;
+                        }
+
+                        for (int dy = -1; dy <= 1; ++dy) {
+                            const int ry0 = (dy == -1) ? 0 : (dy == 0 ? 2 : 26);
+                            const int ry_cnt = (dy == 0) ? 24 : 2;
+                            const int dst_y0 = (dy == -1) ? 22 : 0;
+
+                            for (int dx = -1; dx <= 1; ++dx) {
+                                const int32_t ntid_s = find_rem(ftx + dx, fty + dy);
+                                if (ntid_s < 0) continue;
+                                const uint32_t ntid = static_cast<uint32_t>(ntid_s);
+                                RemTile24& rt = rem_tiles24_buf[ntid];
+                                if (rt.empty) continue;
+
+                                for (int i = 0; i < ry_cnt; ++i) {
+                                    const uint32_t row32 = dil[ry0 + i];
+                                    if (row32 == 0) continue;
+                                    uint32_t mask24 = 0;
+                                    if (dx == -1) {
+                                        mask24 = (row32 & 3U) << 22;
+                                    } else if (dx == 0) {
+                                        mask24 = (row32 >> 2) & 0xFFFFFFU;
+                                    } else {
+                                        mask24 = (row32 >> 26) & 3U;
+                                    }
+                                    const int ty_row = dst_y0 + i;
+                                    const uint32_t hit = mask24 & rt.rows[ty_row];
+                                    if (hit != 0) {
+                                        rt.rows[ty_row] ^= hit;
+                                        if (!in_next_front_buf[ntid]) {
+                                            in_next_front_buf[ntid] = 1;
+                                            std::memset(next_front_tiles24_buf[ntid].rows, 0,
+                                                        sizeof(next_front_tiles24_buf[ntid].rows));
+                                            next_front_list_buf.push_back(ntid);
+                                        }
+                                        next_front_tiles24_buf[ntid].rows[ty_row] |= hit;
+                                        if (!in_comp_buf[ntid]) {
+                                            in_comp_buf[ntid] = 1;
+                                            std::memset(comp_tiles24_buf[ntid].rows, 0,
+                                                        sizeof(comp_tiles24_buf[ntid].rows));
+                                            comp_list_buf.push_back(ntid);
+                                        }
+                                        comp_tiles24_buf[ntid].rows[ty_row] |= hit;
+                                    }
+                                }
+                            }
+                        }
+                        in_front_buf[ftid] = 0;
+                    }
+                    front_list_buf.swap(next_front_list_buf);
+                    front_tiles24_buf.swap(next_front_tiles24_buf);
+                    for (uint32_t id : front_list_buf) {
+                        in_front_buf[id] = 1;
+                        in_next_front_buf[id] = 0;
+                    }
+                }
+
+                int64_t cx0 = std::numeric_limits<int64_t>::max();
+                int64_t cy0 = std::numeric_limits<int64_t>::max();
+                int64_t cx1 = std::numeric_limits<int64_t>::min();
+                int64_t cy1 = std::numeric_limits<int64_t>::min();
+                bool any_active = false;
+
+                for (uint32_t ctid : comp_list_buf) {
+                    any_active |= (rem_tiles24_buf[ctid].is_active != 0);
+                    const int64_t bx = static_cast<int64_t>(rem_tiles24_buf[ctid].tx) * 24;
+                    const int64_t by = static_cast<int64_t>(rem_tiles24_buf[ctid].ty) * 24;
+                    const RemTile24& ct = comp_tiles24_buf[ctid];
+                    uint32_t or_x = 0;
+                    for (int y = 0; y < 24; ++y) {
+                        const uint32_t r = ct.rows[y];
+                        if (r == 0) continue;
+                        or_x |= r;
+                        const int64_t gy = by + y;
+                        cy0 = std::min(cy0, gy);
+                        cy1 = std::max(cy1, gy);
+                    }
+                    if (or_x != 0) {
+                        cx0 = std::min(cx0, bx + ctz32(or_x));
+                        cx1 = std::max(cx1, bx + (31 - clz32(or_x)));
+                    }
+                }
+
+                const int64_t cw = cx1 - cx0 + 1;
+                const int64_t ch = cy1 - cy0 + 1;
+                FastComp fc;
+                fc.min_x = cx0;
+                fc.min_y = cy0;
+                fc.max_x = cx1;
+                fc.max_y = cy1;
+                fc.in_active_tile = any_active;
+
+                if (cw <= 8 && ch <= 8) {
+                    uint64_t bb = 0;
+                    for (uint32_t ctid : comp_list_buf) {
+                        in_comp_buf[ctid] = 0;
+                        const int64_t bx = static_cast<int64_t>(rem_tiles24_buf[ctid].tx) * 24;
+                        const int64_t by = static_cast<int64_t>(rem_tiles24_buf[ctid].ty) * 24;
+                        const RemTile24& ct = comp_tiles24_buf[ctid];
+                        for (int y = 0; y < 24; ++y) {
+                            uint32_t r = ct.rows[y];
+                            if (r == 0) continue;
+                            const int ry = static_cast<int>(by + y - cy0);
+                            while (r != 0) {
+                                const int lx = ctz32(r);
+                                const int rx = static_cast<int>(bx + lx - cx0);
+                                bb |= (1ULL << (ry * 8 + rx));
+                                r &= (r - 1);
+                            }
+                        }
+                    }
+                    fc.is_8x8 = true;
+                    fc.bb = bb;
+                } else {
+                    abs_cells_scratch.clear();
+                    for (uint32_t ctid : comp_list_buf) {
+                        in_comp_buf[ctid] = 0;
+                        const int64_t bx = static_cast<int64_t>(rem_tiles24_buf[ctid].tx) * 24;
+                        const int64_t by = static_cast<int64_t>(rem_tiles24_buf[ctid].ty) * 24;
+                        const RemTile24& ct = comp_tiles24_buf[ctid];
+                        for (int y = 0; y < 24; ++y) {
+                            uint32_t r = ct.rows[y];
+                            while (r != 0) {
+                                const int lx = ctz32(r);
+                                abs_cells_scratch.emplace_back(bx + lx, by + y);
+                                r &= (r - 1);
+                            }
+                        }
+                    }
+                    std::sort(abs_cells_scratch.begin(), abs_cells_scratch.end(),
+                              [](const auto& a, const auto& b) {
+                                  return (a.second != b.second) ? (a.second < b.second) : (a.first < b.first);
+                              });
+                    if (comp_pats_used >= comp_pats.size()) comp_pats.emplace_back();
+                    Pattern2D& p = comp_pats[comp_pats_used];
+                    p.width = static_cast<int>(cw);
+                    p.height = static_cast<int>(ch);
+                    p.cells.clear();
+                    p.lh_states.clear();
+                    p.cells.reserve(abs_cells_scratch.size());
+                    for (const auto& c : abs_cells_scratch) {
+                        p.cells.emplace_back(static_cast<int>(c.first - cx0),
+                                             static_cast<int>(c.second - cy0));
+                    }
+                    fc.is_8x8 = false;
+                    fc.pat_idx = static_cast<uint32_t>(comp_pats_used++);
+                }
+                fast_comps.push_back(fc);
+            }
+        }
+    }
+
+    SparseTileGrid::PeriodInfo detect_period_fast(const Pattern2D& pat, int max_period, bool allow_sparse = true) {
+        if (pat.cells.empty()) {
+            return SparseTileGrid::PeriodInfo{true, 1, 0, 0, true, false};
+        }
+        if (pat.width <= 40 && pat.height <= 40) {
+            uint64_t rows[64]{};
+            uint64_t next_rows[64]{};
+            uint64_t gen0_rows[40]{};
+            const int ox = 12;
+            const int oy = 12;
+            for (const auto& c : pat.cells) {
+                rows[oy + c.second] |= (1ULL << (ox + c.first));
+                gen0_rows[c.second] |= (1ULL << c.first);
+            }
+            const int gen0_w = pat.width;
+            const int gen0_h = pat.height;
+            int64_t acc_dx = 0;
+            int64_t acc_dy = 0;
+            bool fell_back = false;
+
+            for (int t = 1; t <= max_period; ++t) {
+                compiled.step_64x64_scalar(rows, next_rows);
+
+                int min_x = 64, max_x = -1, min_y = 64, max_y = -1;
+                uint64_t or_x = 0;
+                for (int y = 0; y < 64; ++y) {
+                    const uint64_t r = next_rows[y];
+                    if (r != 0) {
+                        if (min_y == 64) min_y = y;
+                        max_y = y;
+                        or_x |= r;
+                    }
+                }
+                if (or_x == 0) {
+                    return SparseTileGrid::PeriodInfo{true, 1, 0, 0, true, false};
+                }
+                min_x = ctz64(or_x);
+                max_x = 63 - clz64(or_x);
+                const int w = max_x - min_x + 1;
+                const int h = max_y - min_y + 1;
+
+                if (w > 56 || h > 56) {
+                    fell_back = true;
+                    break;
+                }
+
+                if (w == gen0_w && h == gen0_h) {
+                    bool match = true;
+                    for (int y = 0; y < h; ++y) {
+                        if ((next_rows[min_y + y] >> min_x) != gen0_rows[y]) {
+                            match = false;
+                            break;
+                        }
+                    }
+                    if (match) {
+                        SparseTileGrid::PeriodInfo pi;
+                        pi.periodic = true;
+                        pi.period = t;
+                        pi.dx = acc_dx + (min_x - ox);
+                        pi.dy = acc_dy + (min_y - oy);
+                        return pi;
+                    }
+                }
+
+                if (min_x <= 2 || max_x >= 61 || min_y <= 2 || max_y >= 61) {
+                    if (w > 40 || h > 40) {
+                        fell_back = true;
+                        break;
+                    }
+                    std::memset(rows, 0, sizeof(rows));
+                    for (int y = 0; y < h; ++y) {
+                        rows[oy + y] = (next_rows[min_y + y] >> min_x) << ox;
+                    }
+                    acc_dx += (min_x - ox);
+                    acc_dy += (min_y - oy);
+                } else {
+                    std::memcpy(rows, next_rows, sizeof(rows));
+                }
+            }
+            if (!fell_back) {
+                SparseTileGrid::PeriodInfo pi;
+                pi.pathological = true;
+                return pi;
+            }
+        }
+
+        if (!allow_sparse) {
+            SparseTileGrid::PeriodInfo pi;
+            pi.pathological = true;
+            return pi;
+        }
+        SparseTileGrid g(&compiled);
+        g.load_pattern(pat, 0, 0);
+        return g.detect_period_or_ship(compiled, max_period, max_period);
+    }
+
+    struct StatBox {
+        int64_t x0, x1, y0, y1;
+    };
+    struct MoverInfo {
+        int64_t x0, x1, y0, y1;
+        int64_t p, dx, dy;
+    };
+    std::vector<StatBox> stat_boxes_scratch;
+    std::vector<MoverInfo> movers_scratch;
+
+    bool check_fast_comps_stabilized(int large_max_p = 256,
+                                     const std::vector<PeeledGlider>* peeled = nullptr,
+                                     int tg = 0,
+                                     bool* peeled_collision = nullptr) {
+        if (peeled_collision) *peeled_collision = false;
+        stat_boxes_scratch.clear();
+        movers_scratch.clear();
+
+        for (const FastComp& fc : fast_comps) {
+            if (!fc.in_active_tile) {
+                stat_boxes_scratch.push_back(StatBox{fc.min_x, fc.max_x, fc.min_y, fc.max_y});
+                continue;
+            }
+            if (fc.is_8x8) {
+                if (const BbEntry* e = bb_cache.find(fc.bb)) {
+                    if (e->flags & 2u) return false;
+                    if (e->flags & 1u) {
+                        if (e->dx == 0 && e->dy == 0) {
+                            stat_boxes_scratch.push_back(StatBox{fc.min_x, fc.max_x, fc.min_y, fc.max_y});
+                        } else {
+                            movers_scratch.push_back(MoverInfo{fc.min_x, fc.max_x, fc.min_y, fc.max_y,
+                                                               e->period, e->dx, e->dy});
+                        }
+                        continue;
+                    }
+                }
+                // Build scratch_pat for bb
+                scratch_pat.width = static_cast<int>(fc.max_x - fc.min_x + 1);
+                scratch_pat.height = static_cast<int>(fc.max_y - fc.min_y + 1);
+                scratch_pat.cells.clear();
+                scratch_pat.lh_states.clear();
+                uint64_t tmp = fc.bb;
+                while (tmp != 0) {
+                    const int bit = ctz64(tmp);
+                    scratch_pat.cells.emplace_back(bit & 7, bit >> 3);
+                    tmp &= (tmp - 1);
+                }
+                auto pi = detect_period_fast(scratch_pat, 256, false);
+                if (!pi.periodic || pi.empty || pi.pathological) {
+                    bb_cache.insert(fc.bb, 0, 2u);
+                    return false;
+                }
+                classify_bb64(fc.bb, scratch_pat.width, scratch_pat.height,
+                              1u, static_cast<uint16_t>(pi.period),
+                              static_cast<int8_t>(pi.dx), static_cast<int8_t>(pi.dy));
+                if (pi.dx == 0 && pi.dy == 0) {
+                    stat_boxes_scratch.push_back(StatBox{fc.min_x, fc.max_x, fc.min_y, fc.max_y});
+                } else {
+                    movers_scratch.push_back(MoverInfo{fc.min_x, fc.max_x, fc.min_y, fc.max_y,
+                                                       pi.period, pi.dx, pi.dy});
+                }
+            } else {
+                const Pattern2D& pat = comp_pats[fc.pat_idx];
+                auto pi = detect_period_fast(pat, large_max_p, large_max_p >= 256);
+                if (!pi.periodic || pi.empty || pi.pathological) {
+                    return false;
+                }
+                if (pi.dx == 0 && pi.dy == 0) {
+                    stat_boxes_scratch.push_back(StatBox{fc.min_x, fc.max_x, fc.min_y, fc.max_y});
+                } else {
+                    movers_scratch.push_back(MoverInfo{fc.min_x, fc.max_x, fc.min_y, fc.max_y,
+                                                       pi.period, pi.dx, pi.dy});
+                }
+            }
+        }
+
+        if (movers_scratch.empty() && (!peeled || peeled->empty())) return true;
+
+        auto check_all_collisions = [&]() -> bool {
+            for (const auto& m : movers_scratch) {
+                for (const auto& sb : stat_boxes_scratch) {
+                    const bool sep = (m.dx > 0 && m.x0 > sb.x1 + 3) ||
+                                     (m.dx < 0 && m.x1 < sb.x0 - 3) ||
+                                     (m.dy > 0 && m.y0 > sb.y1 + 3) ||
+                                     (m.dy < 0 && m.y1 < sb.y0 - 3);
+                    if (!sep) return false;
+                }
+            }
+            for (size_t i = 0; i < movers_scratch.size(); ++i) {
+                const auto& a = movers_scratch[i];
+                for (size_t j = i + 1; j < movers_scratch.size(); ++j) {
+                    const auto& b = movers_scratch[j];
+                    const int64_t rdx = a.dx * b.p - b.dx * a.p;
+                    const int64_t rdy = a.dy * b.p - b.dy * a.p;
+                    if (rdx == 0 && rdy == 0) continue;
+                    const bool sep = (rdx > 0 && a.x0 > b.x1 + 3) ||
+                                     (rdx < 0 && a.x1 < b.x0 - 3) ||
+                                     (rdy > 0 && a.y0 > b.y1 + 3) ||
+                                     (rdy < 0 && a.y1 < b.y0 - 3);
+                    if (!sep) return false;
+                }
+            }
+            return true;
+        };
+
+        if (!check_all_collisions()) return false;
+
+        if (peeled && !peeled->empty()) {
+            for (const PeeledGlider& pg : *peeled) {
+                const int64_t steps = static_cast<int64_t>(tg - pg.gen_peeled) >> 2;
+                const int64_t px0 = pg.x0 + steps * pg.dx;
+                const int64_t py0 = pg.y0 + steps * pg.dy;
+                movers_scratch.push_back(MoverInfo{px0, px0 + 2, py0, py0 + 2, 4, pg.dx, pg.dy});
+            }
+            if (!check_all_collisions()) {
+                if (peeled_collision) *peeled_collision = true;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void finish_stage_b_grid(FastSparseGrid48& g, bool already_extracted = false) {
+        const uint64_t soup_idx = g.soup_idx;
+        const bool is_sample = (soup_idx < actual_samples);
+
+        if (!already_extracted) {
+            int64_t min_x = 0, min_y = 0, max_x = 0, max_y = 0;
+            if (!g.bounding_box(min_x, min_y, max_x, max_y)) {
+                g.reset();
+                return;
+            }
+            if ((max_x - min_x + 1) <= 64 && (max_y - min_y + 1) <= 64) {
+                uint64_t rows[64]{};
+                for (const Tile48& t : g.tiles) {
+                    if (t.pop == 0) continue;
+                    const int64_t bx = static_cast<int64_t>(t.tx) * 48 - min_x;
+                    const int64_t by = static_cast<int64_t>(t.ty) * 48 - min_y;
+                    for (int y = 0; y < 48; ++y) {
+                        uint64_t r = t.rows[0][y];
+                        if (r == 0) continue;
+                        const int64_t gy = by + y;
+                        if (bx >= 0 && bx <= 16) {
+                            rows[gy] |= (r << bx);
+                        } else {
+                            while (r != 0) {
+                                const int lx = ctz64(r);
+                                rows[gy] |= (1ULL << (bx + lx));
+                                r &= (r - 1);
+                            }
+                        }
+                    }
+                }
+                extract_ash_64x64(rows, soup_idx, g.active_tiles.empty());
+                g.reset();
+                return;
+            }
+            extract_fast_comps_48(g);
+        }
+
+        for (const FastComp& fc : fast_comps) {
+            uint32_t cid = 0;
+            if (fc.is_8x8) {
+                cid = classify_bb64(fc.bb,
+                                    static_cast<int>(fc.max_x - fc.min_x + 1),
+                                    static_cast<int>(fc.max_y - fc.min_y + 1));
+            } else {
+                cid = classify_pattern_slow(comp_pats[fc.pat_idx]);
+            }
+            record_code_id(cid, soup_idx, is_sample);
+        }
+        g.reset();
+    }
+
+    template <int NLanes>
+    void step_stage_b_pool_once() {
+        pool_pending.clear();
+        for (int s = 0; s < kStageBPoolSize; ++s) {
+            FastSparseGrid48& g = stage_b_pool[s];
+            if (!g.in_use) continue;
+            g.next_active_tiles.clear();
+            for (uint32_t tid : g.active_tiles) {
+                pool_pending.push_back(PendingTile{s, tid});
+            }
+        }
+
+        const size_t total_tiles = pool_pending.size();
+        if (total_tiles > 0) {
+            const size_t n_batches = (total_tiles + NLanes - 1) / NLanes;
+            const size_t c_words = n_batches * 64 * NLanes;
+            const size_t r1_words = n_batches * 48 * NLanes;
+            if (pool_buf_c.size() < c_words) pool_buf_c.resize(c_words);
+            if (pool_buf_r1.size() < r1_words) pool_buf_r1.resize(r1_words);
+            if (pool_has_r1.size() < n_batches * NLanes) pool_has_r1.resize(n_batches * NLanes);
+            if (pool_outs.size() < n_batches) pool_outs.resize(n_batches);
+
+            static const uint64_t kZero48[48] = {};
+
+            // Phase A: Pack ALL active tiles across the pool
+            for (size_t b = 0; b < n_batches; ++b) {
+                uint64_t* dst = pool_buf_c.data() + b * 64 * NLanes;
+                uint64_t* dst_r1 = pool_buf_r1.data() + b * 48 * NLanes;
+                uint8_t* dst_has_r1 = pool_has_r1.data() + b * NLanes;
+                const size_t count = std::min<size_t>(NLanes, total_tiles - b * NLanes);
+
+                for (size_t l = 0; l < count; ++l) {
+                    const PendingTile pt = pool_pending[b * NLanes + l];
+                    const FastSparseGrid48& g = stage_b_pool[pt.grid_slot];
+                    const Tile48& t = g.tiles[pt.tile_idx];
+                    dst_has_r1[l] = g.has_prev_odd ? 1 : 0;
+
+                    auto get_r = [&](int d) -> const uint64_t* {
+                        const int32_t ni = t.nbr[d];
+                        return (ni >= 0) ? g.tiles[static_cast<uint32_t>(ni)].rows[0] : kZero48;
+                    };
+                    const uint64_t* nw = get_r(0);
+                    const uint64_t* n  = get_r(1);
+                    const uint64_t* ne = get_r(2);
+                    const uint64_t* w  = get_r(3);
+                    const uint64_t* e  = get_r(4);
+                    const uint64_t* sw = get_r(5);
+                    const uint64_t* s  = get_r(6);
+                    const uint64_t* se = get_r(7);
+
+                    for (int y = 0; y < 8; ++y) {
+                        dst[y * NLanes + l] =
+                            ((nw[40 + y] >> 40) & 0xFFULL) |
+                            (n[40 + y] << 8) |
+                            ((ne[40 + y] & 0xFFULL) << 56);
+                    }
+                    for (int y = 0; y < 48; ++y) {
+                        dst[(8 + y) * NLanes + l] =
+                            ((w[y] >> 40) & 0xFFULL) |
+                            (t.rows[0][y] << 8) |
+                            ((e[y] & 0xFFULL) << 56);
+                        dst_r1[y * NLanes + l] = t.rows[1][y];
+                    }
+                    for (int y = 0; y < 8; ++y) {
+                        dst[(56 + y) * NLanes + l] =
+                            ((sw[y] >> 40) & 0xFFULL) |
+                            (s[y] << 8) |
+                            ((se[y] & 0xFFULL) << 56);
+                    }
+                }
+                for (size_t l = count; l < NLanes; ++l) {
+                    dst_has_r1[l] = 1;
+                    for (int y = 0; y < 64; ++y) dst[y * NLanes + l] = 0ULL;
+                    for (int y = 0; y < 48; ++y) dst_r1[y * NLanes + l] = 0ULL;
+                }
+            }
+
+            // Phase B: L1d-resident 8-gen SIMD step + diff + popcount per batch
+            for (size_t b = 0; b < n_batches; ++b) {
+                const int count = static_cast<int>(std::min<size_t>(NLanes, total_tiles - b * NLanes));
+                eval_tile48_8gen_generic<NLanes>(
+                    compiled, cpu, rule.kind == RuleKind::B3S23,
+                    pool_buf_c.data() + b * 64 * NLanes,
+                    pool_buf_r1.data() + b * 48 * NLanes,
+                    pool_has_r1.data() + b * NLanes,
+                    count,
+                    pool_outs[b]);
+            }
+
+            // Phase C: Clear queued flags before commits/wakeups
+            for (size_t idx = 0; idx < total_tiles; ++idx) {
+                const PendingTile pt = pool_pending[idx];
+                stage_b_pool[pt.grid_slot].tiles[pt.tile_idx].queued = false;
+            }
+
+            for (size_t idx = 0; idx < total_tiles; ++idx) {
+                const size_t b = idx / NLanes;
+                const size_t l = idx % NLanes;
+                const Tile48BatchOut& bo = pool_outs[b];
+                const PendingTile pt = pool_pending[idx];
+                FastSparseGrid48& g = stage_b_pool[pt.grid_slot];
+                const uint32_t tid = pt.tile_idx;
+                Tile48& t = g.tiles[tid];
+
+                const uint64_t diff_all = bo.diff_all[l];
+                if (diff_all == 0) {
+                    t.active = false;
+                    continue;
+                }
+
+                for (int y = 0; y < 48; ++y) {
+                    t.rows[0][y] = bo.v8[y * 8 + l];
+                    t.rows[1][y] = bo.v7[y * 8 + l];
+                }
+                const uint32_t new_pop = bo.new_pop[l];
+                g.live_pop += static_cast<int64_t>(new_pop) - static_cast<int64_t>(t.pop);
+                t.pop = new_pop;
+
+                g.mark_next_active(tid);
+
+                const uint64_t dn = bo.diff_n[l];
+                const uint64_t ds = bo.diff_s[l];
+                uint8_t wm = 0;
+                if (dn & 0xFFULL) wm |= (1u << 0);
+                if (dn != 0) wm |= (1u << 1);
+                if ((dn >> 40) & 0xFFULL) wm |= (1u << 2);
+                if (diff_all & 0xFFULL) wm |= (1u << 3);
+                if ((diff_all >> 40) & 0xFFULL) wm |= (1u << 4);
+                if (ds & 0xFFULL) wm |= (1u << 5);
+                if (ds != 0) wm |= (1u << 6);
+                if ((ds >> 40) & 0xFFULL) wm |= (1u << 7);
+
+                if (wm != 0) {
+                    const uint64_t vn = bo.v8_n[l];
+                    const uint64_t vs = bo.v8_s[l];
+                    const uint64_t va = bo.v8_all[l];
+                    uint8_t v8wm = 0;
+                    if (vn & 0xFFULL) v8wm |= (1u << 0);
+                    if (vn != 0) v8wm |= (1u << 1);
+                    if ((vn >> 40) & 0xFFULL) v8wm |= (1u << 2);
+                    if (va & 0xFFULL) v8wm |= (1u << 3);
+                    if ((va >> 40) & 0xFFULL) v8wm |= (1u << 4);
+                    if (vs & 0xFFULL) v8wm |= (1u << 5);
+                    if (vs != 0) v8wm |= (1u << 6);
+                    if ((vs >> 40) & 0xFFULL) v8wm |= (1u << 7);
+
+                    const int32_t tx = t.tx;
+                    const int32_t ty = t.ty;
+                    int32_t nbr_copy[8];
+                    std::memcpy(nbr_copy, t.nbr, sizeof(nbr_copy));
+                    for (int d = 0; d < 8; ++d) {
+                        if (wm & (1u << d)) {
+                            const int32_t ni = nbr_copy[d];
+                            if (ni >= 0) {
+                                if (g.tiles[static_cast<uint32_t>(ni)].pop != 0 || (v8wm & (1u << d)) != 0) {
+                                    g.mark_next_active(static_cast<uint32_t>(ni));
+                                }
+                            } else if (v8wm & (1u << d)) {
+                                const uint32_t nidx = g.get_or_create_tile(tx + kNbrDx[d], ty + kNbrDy[d]);
+                                g.mark_next_active(nidx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int s = 0; s < kStageBPoolSize; ++s) {
+            FastSparseGrid48& g = stage_b_pool[s];
+            if (!g.in_use) continue;
+            g.active_tiles.swap(g.next_active_tiles);
+            g.gen += 8;
+            g.has_prev_odd = true;
+            g.pop_hist[g.pop_count++ & 31] = g.live_pop;
+
+            const int tg = g.total_gen();
+            if (g.active_tiles.empty() || g.live_pop == 0 || tg >= cfg.max_gen) {
+                finish_stage_b_grid(g, false);
+                continue;
+            }
+
+            const bool force_check = (tg >= g.unconditional_next);
+            if (force_check) {
+                while (g.unconditional_next <= tg) g.unconditional_next *= 2;
+            }
+
+            if (force_check || (tg >= g.next_check_gen && g.is_pop_periodic())) {
+                extract_fast_comps_48(g);
+                const int large_max_p = (force_check || tg >= 2048) ? 256 : 32;
+                if (check_fast_comps_stabilized(large_max_p)) {
+                    finish_stage_b_grid(g, true);
+                    continue;
+                }
+                const int cd = (tg < 1024) ? 64 : (tg < 2560 ? 128 : 256);
+                g.next_check_gen = tg + cd;
+            }
+        }
+    }
+
+    int find_free_stage_b_slot() const {
+        for (int s = 0; s < kStageBPoolSize; ++s) {
+            if (!stage_b_pool[s].in_use) return s;
+        }
+        return -1;
+    }
+
+    bool any_stage_b_active() const {
+        for (int s = 0; s < kStageBPoolSize; ++s) {
+            if (stage_b_pool[s].in_use) return true;
+        }
+        return false;
+    }
+
+    template <int NLanes>
+    void drain_stage_b_pool(bool drain_all) {
+        while (any_stage_b_active()) {
+            step_stage_b_pool_once<NLanes>();
+            if (!drain_all && find_free_stage_b_slot() >= 0) break;
+        }
+    }
+
+    static inline int64_t floor_div24(int64_t a) {
+        return (a >= 0) ? (a / 24) : ((a - 23) / 24);
+    }
+
+    static inline bool glider_ray_clear(const PeeledGlider& pg, int tg,
+                                        int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
+        const int64_t steps = static_cast<int64_t>(tg - pg.gen_peeled) >> 2;
+        const int64_t px0 = pg.x0 + steps * pg.dx;
+        const int64_t py0 = pg.y0 + steps * pg.dy;
+        const int64_t px1 = px0 + 2;
+        const int64_t py1 = py0 + 2;
+        const bool sep_x = (pg.dx > 0) ? (px0 >= x1 + 8) : (px1 <= x0 - 8);
+        const bool sep_y = (pg.dy > 0) ? (py0 >= y1 + 8) : (py1 <= y0 - 8);
+        return sep_x || sep_y;
+    }
+
+    void reinject_glider_24(FastSparseGrid24& g, const PeeledGlider& pg, int tg) {
+        const int64_t steps = static_cast<int64_t>(tg - pg.gen_peeled) >> 2;
+        const int64_t cx0 = pg.x0 + steps * pg.dx;
+        const int64_t cy0 = pg.y0 + steps * pg.dy;
+        for (int ry = 0; ry < 5; ++ry) {
+            const int64_t gy = cy0 - 1 + ry;
+            const int32_t ty = static_cast<int32_t>(floor_div24(gy));
+            const int ly = static_cast<int>(gy - static_cast<int64_t>(ty) * 24);
+            for (int rx = 0; rx < 5; ++rx) {
+                const bool in_r1 = ((pg.m25_r1 >> (ry * 5 + rx)) & 1U) != 0;
+                const bool in_r0 = (ry >= 1 && ry <= 3 && rx >= 1 && rx <= 3) &&
+                                   (((pg.m9 >> ((ry - 1) * 3 + (rx - 1))) & 1U) != 0);
+                if (!in_r1 && !in_r0) continue;
+                const int64_t gx = cx0 - 1 + rx;
+                const int32_t tx = static_cast<int32_t>(floor_div24(gx));
+                const int lx = static_cast<int>(gx - static_cast<int64_t>(tx) * 24);
+                const uint32_t tid = g.get_or_create_tile(tx, ty);
+                Tile24& t = g.tiles[tid];
+                if (in_r1) {
+                    t.r1[4 + ly] |= (1U << (lx + 4));
+                    t.r1_nz = true;
+                }
+                if (in_r0) {
+                    const uint32_t bit = (1U << (lx + 4));
+                    if ((t.row[4 + ly] & bit) == 0) {
+                        t.row[4 + ly] |= bit;
+                        g.set_tile_pop(tid, static_cast<uint16_t>(t.pop + 1));
+                    }
+                }
+                t.dirty_mask = 0xFFu;
+                for (int d = 0; d < 8; ++d) {
+                    const int32_t ni = t.nbr[d];
+                    if (ni >= 0) g.tiles[static_cast<uint32_t>(ni)].dirty_mask |= static_cast<uint8_t>(1u << (7 - d));
+                }
+                g.mark_active(tid);
+                if (lx < 4 || lx >= 20 || ly < 4 || ly >= 20) {
+                    for (int d = 0; d < 8; ++d) {
+                        const uint32_t ni = g.get_or_create_tile(tx + kNbrDx[d], ty + kNbrDy[d]);
+                        g.mark_active(ni);
+                    }
+                }
+            }
+        }
+    }
+
+    void try_peel_gliders_24(FastSparseGrid24& g) {
+        if (!g.peel_enabled || g.active_tiles.empty()) return;
+        const int tg = g.total_gen();
+        bool boxes_built = false;
+
+        for (size_t idx = 0; idx < g.active_tiles.size(); ) {
+            const uint32_t tid = g.active_tiles[idx];
+            Tile24& t = g.tiles[tid];
+            if (t.pop != 5 || t.nbr_nz_mask != 0) { ++idx; continue; }
+
+            int y0 = 24, y1 = -1;
+            uint32_t or_x = 0;
+            for (int y = 0; y < 24; ++y) {
+                const uint32_t r = (t.row[4 + y] >> 4) & 0xFFFFFFU;
+                if (r != 0) {
+                    if (y0 == 24) y0 = y;
+                    y1 = y;
+                    or_x |= r;
+                }
+            }
+            if (y1 - y0 != 2) { ++idx; continue; }
+            const int x0 = ctz32(or_x);
+            const int x1 = 31 - clz32(or_x);
+            if (x1 - x0 != 2 || x0 < 1 || x1 > 22 || y0 < 1 || y1 > 22) { ++idx; continue; }
+
+            const uint32_t m9 = (((t.row[4 + y0 + 0] >> (x0 + 4)) & 7U)) |
+                                (((t.row[4 + y0 + 1] >> (x0 + 4)) & 7U) << 3) |
+                                (((t.row[4 + y0 + 2] >> (x0 + 4)) & 7U) << 6);
+            const uint8_t dir = kGliderDirLut[m9];
+            if (dir == 0) { ++idx; continue; }
+
+            if (!boxes_built) {
+                boxes_built = true;
+                peel_boxes_scratch.clear();
+                int32_t mn_tx = INT32_MAX, mx_tx = INT32_MIN, mn_ty = INT32_MAX, mx_ty = INT32_MIN;
+                for (uint32_t j = 0; j < static_cast<uint32_t>(g.tiles.size()); ++j) {
+                    const Tile24& ot = g.tiles[j];
+                    if (ot.pop == 0 || j == tid) continue;
+                    if (ot.tx < mn_tx) mn_tx = ot.tx;
+                    if (ot.tx > mx_tx) mx_tx = ot.tx;
+                    if (ot.ty < mn_ty) mn_ty = ot.ty;
+                    if (ot.ty > mx_ty) mx_ty = ot.ty;
+                }
+                for (uint32_t j = 0; j < static_cast<uint32_t>(g.tiles.size()); ++j) {
+                    const Tile24& ot = g.tiles[j];
+                    if (ot.pop == 0) continue;
+                    const int64_t bx = static_cast<int64_t>(ot.tx) * 24;
+                    const int64_t by = static_cast<int64_t>(ot.ty) * 24;
+                    if (j != tid && ot.tx > mn_tx + 1 && ot.tx < mx_tx - 1 && ot.ty > mn_ty + 1 && ot.ty < mx_ty - 1) {
+                        peel_boxes_scratch.push_back(TileBox24{j, bx, by, bx + 23, by + 23});
+                    } else {
+                        uint32_t oo = 0;
+                        int fy = 24, ly = -1;
+                        for (int y = 0; y < 24; ++y) {
+                            const uint32_t r = (ot.row[4 + y] >> 4) & 0xFFFFFFU;
+                            if (r != 0) { oo |= r; if (fy == 24) fy = y; ly = y; }
+                        }
+                        if (oo == 0) continue;
+                        peel_boxes_scratch.push_back(TileBox24{
+                            j, bx + ctz32(oo), by + fy, bx + (31 - clz32(oo)), by + ly});
+                    }
+                }
+            }
+
+            const int8_t dx = (dir == 1 || dir == 3) ? 1 : -1;
+            const int8_t dy = (dir == 1 || dir == 2) ? 1 : -1;
+            const int64_t gx0 = static_cast<int64_t>(t.tx) * 24 + x0;
+            const int64_t gy0 = static_cast<int64_t>(t.ty) * 24 + y0;
+            const int64_t gx1 = gx0 + 2;
+            const int64_t gy1 = gy0 + 2;
+
+            int64_t ox0 = std::numeric_limits<int64_t>::max();
+            int64_t oy0 = std::numeric_limits<int64_t>::max();
+            int64_t ox1 = std::numeric_limits<int64_t>::min();
+            int64_t oy1 = std::numeric_limits<int64_t>::min();
+            for (const TileBox24& tb : peel_boxes_scratch) {
+                if (tb.tid == tid) continue;
+                ox0 = std::min(ox0, tb.x0);
+                oy0 = std::min(oy0, tb.y0);
+                ox1 = std::max(ox1, tb.x1);
+                oy1 = std::max(oy1, tb.y1);
+            }
+            if (ox1 >= ox0) {
+                const bool sep_x = (dx > 0) ? (gx0 >= ox1 + 8) : (gx1 <= ox0 - 8);
+                const bool sep_y = (dy > 0) ? (gy0 >= oy1 + 8) : (gy1 <= oy0 - 8);
+                if (!sep_x && !sep_y) { ++idx; continue; }
+            }
+
+            bool ok_pg = true;
+            for (const PeeledGlider& pg : g.peeled_gliders) {
+                const int64_t steps = static_cast<int64_t>(tg - pg.gen_peeled) >> 2;
+                const int64_t px0 = pg.x0 + steps * pg.dx;
+                const int64_t py0 = pg.y0 + steps * pg.dy;
+                if (std::max(std::abs(gx0 - px0), std::abs(gy0 - py0)) < 8) {
+                    ok_pg = false;
+                    break;
+                }
+                const int64_t rdx = static_cast<int64_t>(dx - pg.dx);
+                const int64_t rdy = static_cast<int64_t>(dy - pg.dy);
+                if (rdx != 0 || rdy != 0) {
+                    const bool sep = (rdx > 0 && gx0 > px0 + 5) ||
+                                     (rdx < 0 && gx1 < px0 - 3) ||
+                                     (rdy > 0 && gy0 > py0 + 5) ||
+                                     (rdy < 0 && gy1 < py0 - 3);
+                    if (!sep) { ok_pg = false; break; }
+                }
+            }
+            if (!ok_pg) { ++idx; continue; }
+
+            uint32_t m25 = 0;
+            for (int ry = 0; ry < 5; ++ry) {
+                m25 |= ((t.r1[4 + y0 - 1 + ry] >> (x0 + 4 - 1)) & 0x1FU) << (ry * 5);
+            }
+            g.next_ray_gen = 0;
+            g.peeled_gliders.push_back(PeeledGlider{gx0, gy0, dx, dy, tg, static_cast<uint16_t>(m9), m25});
+            g.set_tile_pop(tid, 0);
+            t.active = false;
+            t.queued = false;
+            std::memset(t.row, 0, sizeof(t.row));
+            std::memset(t.r1, 0, sizeof(t.r1));
+            t.r1_nz = false;
+            t.dirty_mask = 0xFFu;
+            for (int d = 0; d < 8; ++d) {
+                const int32_t ni = t.nbr[d];
+                if (ni >= 0) g.tiles[static_cast<uint32_t>(ni)].dirty_mask |= static_cast<uint8_t>(1u << (7 - d));
+            }
+            for (size_t bi = 0; bi < peel_boxes_scratch.size(); ++bi) {
+                if (peel_boxes_scratch[bi].tid == tid) {
+                    peel_boxes_scratch[bi] = peel_boxes_scratch.back();
+                    peel_boxes_scratch.pop_back();
+                    break;
+                }
+            }
+            g.active_tiles[idx] = g.active_tiles.back();
+            g.active_tiles.pop_back();
+        }
+    }
+
+    void finish_stage_b_grid24(FastSparseGrid24& g, bool already_extracted = false) {
+        const uint64_t soup_idx = g.soup_idx;
+        const bool is_sample = (soup_idx < actual_samples);
+        const size_t n_peeled = g.peeled_gliders.size();
+
+        if (!already_extracted) {
+            if (n_peeled > 0 && g.live_pop > 0) {
+                extract_fast_comps_24(g);
+                bool peel_coll = false;
+                if (!check_fast_comps_stabilized(256, &g.peeled_gliders, g.total_gen(), &peel_coll)) {
+                    if (peel_coll && !cfg.allow_glider_peeling) {
+                        const int tg_cur = g.total_gen();
+                        for (const PeeledGlider& pg : g.peeled_gliders) {
+                            reinject_glider_24(g, pg, tg_cur);
+                        }
+                        g.peeled_gliders.clear();
+                        g.peel_enabled = false;
+                        return;
+                    }
+                }
+                for (const FastComp& fc : fast_comps) {
+                    uint32_t cid = fc.is_8x8
+                        ? classify_bb64(fc.bb,
+                                        static_cast<int>(fc.max_x - fc.min_x + 1),
+                                        static_cast<int>(fc.max_y - fc.min_y + 1))
+                        : classify_pattern_slow(comp_pats[fc.pat_idx]);
+                    record_code_id(cid, soup_idx, is_sample);
+                }
+                for (size_t i = 0; i < n_peeled; ++i) {
+                    record_code_id(glider_code_id, soup_idx, is_sample);
+                }
+                g.reset();
+                return;
+            }
+
+            const bool use_r1 = (g.active_tiles.empty() && g.peeled_gliders.empty() && g.last_stab_odd);
+            int64_t min_x = 0, min_y = 0, max_x = 0, max_y = 0;
+            if (!g.bounding_box(min_x, min_y, max_x, max_y, use_r1)) {
+                for (size_t i = 0; i < n_peeled; ++i) {
+                    record_code_id(glider_code_id, soup_idx, is_sample);
+                }
+                g.reset();
+                return;
+            }
+            if ((max_x - min_x + 1) <= 64 && (max_y - min_y + 1) <= 64) {
+                uint64_t rows[64]{};
+                for (const Tile24& t : g.tiles) {
+                    if (t.pop == 0 && !use_r1) continue;
+                    const int64_t bx = static_cast<int64_t>(t.tx) * 24 - min_x;
+                    const int64_t by = static_cast<int64_t>(t.ty) * 24 - min_y;
+                    for (int y = 0; y < 24; ++y) {
+                        const uint64_t r = static_cast<uint64_t>(((use_r1 ? t.r1[4 + y] : t.row[4 + y]) >> 4) & 0xFFFFFFU);
+                        if (r != 0) rows[by + y] |= ((bx >= 0) ? (r << bx) : (r >> (-bx)));
+                    }
+                }
+                extract_ash_64x64(rows, soup_idx, g.active_tiles.empty());
+                for (size_t i = 0; i < n_peeled; ++i) {
+                    record_code_id(glider_code_id, soup_idx, is_sample);
+                }
+                g.reset();
+                return;
+            }
+            uint64_t nb24 = 0, nbl24 = 0;
+            if (g.active_tiles.empty() && rule.kind == RuleKind::B3S23) {
+                extract_fast_comps_24(g, use_r1, &nb24, &nbl24);
+                for (uint64_t k = 0; k < nb24; ++k) record_code_id(block_code_id, soup_idx, is_sample);
+                for (uint64_t k = 0; k < nbl24; ++k) record_code_id(blinker_code_id, soup_idx, is_sample);
+            } else {
+                extract_fast_comps_24(g, use_r1);
+            }
+        }
+
+        for (const FastComp& fc : fast_comps) {
+            uint32_t cid = 0;
+            if (fc.is_8x8) {
+                cid = classify_bb64(fc.bb,
+                                    static_cast<int>(fc.max_x - fc.min_x + 1),
+                                    static_cast<int>(fc.max_y - fc.min_y + 1));
+            } else {
+                cid = classify_pattern_slow(comp_pats[fc.pat_idx]);
+            }
+            record_code_id(cid, soup_idx, is_sample);
+        }
+        for (size_t i = 0; i < n_peeled; ++i) {
+            record_code_id(glider_code_id, soup_idx, is_sample);
+        }
+        g.reset();
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vpopcntdq,avx2")))
+    void run_stage_b_grid24() {
+        FastSparseGrid24& g = stage_b_grid24;
+        while (g.in_use) {
+            const size_t total_tiles = g.active_tiles.size();
+            if (total_tiles > 0) {
+                g.next_active_tiles.clear();
+                if (eval24_tids.size() < total_tiles) eval24_tids.resize(total_tiles);
+
+                size_t eval_n = 0;
+                for (size_t idx = 0; idx < total_tiles; ++idx) {
+                    const uint32_t tid = g.active_tiles[idx];
+                    Tile24& t = g.tiles[tid];
+                    t.queued = false;
+                    if (update_tile24_boundary_avx512(g, t)) {
+                        eval24_tids[eval_n++] = tid;
+                    } else {
+                        t.active = false;
+                    }
+                }
+
+                auto commit_tile24 = [&](uint32_t tid, uint8_t dtwm, uint8_t v4wm, uint16_t new_pop) {
+                    Tile24& t = g.tiles[tid];
+                    const uint16_t old_pop = t.pop;
+                    if (old_pop != 0 && new_pop != 0) {
+                        g.live_pop += static_cast<int64_t>(new_pop) - static_cast<int64_t>(old_pop);
+                        t.pop = new_pop;
+                    } else {
+                        g.set_tile_pop(tid, new_pop);
+                    }
+
+                    if (new_pop != 0 || t.r1_nz) {
+                        g.mark_next_active(tid);
+                    } else {
+                        t.active = false;
+                    }
+
+                    if (dtwm != 0) {
+                        const int32_t tx = t.tx;
+                        const int32_t ty = t.ty;
+                        uint32_t m = dtwm;
+                        while (m != 0) {
+                            const int d = ctz32(m);
+                            m &= (m - 1);
+                            const int32_t ni = g.tiles[tid].nbr[d];
+                            if (ni >= 0) {
+                                Tile24& nt = g.tiles[static_cast<uint32_t>(ni)];
+                                nt.dirty_mask |= static_cast<uint8_t>(1u << (7 - d));
+                                if (!nt.queued && (nt.pop != 0 || (v4wm & (1u << d)) != 0)) {
+                                    g.mark_next_active(static_cast<uint32_t>(ni));
+                                }
+                            } else if (v4wm & (1u << d)) {
+                                const uint32_t nidx = g.get_or_create_tile(tx + kNbrDx[d], ty + kNbrDy[d]);
+                                g.mark_next_active(nidx);
+                            }
+                        }
+                    }
+                };
+
+                __m512i acc_d1 = _mm512_setzero_si512();
+                __m512i acc_d2 = _mm512_setzero_si512();
+                __m512i acc_d3 = _mm512_setzero_si512();
+                __m512i acc_d4 = _mm512_setzero_si512();
+
+                size_t ei = 0;
+                for (; ei + 1 < eval_n; ei += 2) {
+                    const uint32_t tid_a = eval24_tids[ei];
+                    const uint32_t tid_b = eval24_tids[ei + 1];
+                    if (ei + 3 < eval_n) {
+                        const Tile24& pa = g.tiles[eval24_tids[ei + 2]];
+                        const Tile24& pb = g.tiles[eval24_tids[ei + 3]];
+                        __builtin_prefetch(pa.row, 0, 3);
+                        __builtin_prefetch(pa.r1, 0, 3);
+                        __builtin_prefetch(pb.row, 0, 3);
+                        __builtin_prefetch(pb.r1, 0, 3);
+                    }
+                    bool act_a = false, act_b = false;
+                    uint8_t dtwm_a = 0, v4wm_a = 0, dtwm_b = 0, v4wm_b = 0;
+                    uint16_t pop_a = 0, pop_b = 0;
+                    eval_tile24_4gen_inplace_2zmm_pair_avx512(
+                        g.tiles[tid_a], g.tiles[tid_b],
+                        acc_d1, acc_d2, acc_d3, acc_d4,
+                        act_a, dtwm_a, v4wm_a, pop_a,
+                        act_b, dtwm_b, v4wm_b, pop_b);
+                    if (act_a) commit_tile24(tid_a, dtwm_a, v4wm_a, pop_a);
+                    else g.tiles[tid_a].active = false;
+                    if (act_b) commit_tile24(tid_b, dtwm_b, v4wm_b, pop_b);
+                    else g.tiles[tid_b].active = false;
+                }
+                if (ei < eval_n) {
+                    const uint32_t tid = eval24_tids[ei];
+                    Tile24& t = g.tiles[tid];
+                    uint8_t dtwm = 0, v4wm = 0;
+                    uint16_t new_pop = 0;
+                    if (eval_tile24_4gen_inplace_2zmm_avx512(t, acc_d1, acc_d2, acc_d3, acc_d4, dtwm, v4wm, new_pop)) {
+                        commit_tile24(tid, dtwm, v4wm, new_pop);
+                    } else {
+                        t.active = false;
+                    }
+                }
+                if (eval_n > 0) {
+                    const __m512i m24 = _mm512_set1_epi32(0x0FFFFFF0U);
+                    const bool b1 = (_mm512_test_epi32_mask(acc_d1, m24) != 0);
+                    const bool b2 = (_mm512_test_epi32_mask(acc_d2, m24) != 0);
+                    const bool b3 = (_mm512_test_epi32_mask(acc_d3, m24) != 0);
+                    const bool b4 = (_mm512_test_epi32_mask(acc_d4, m24) != 0);
+                    if (g.last_b4 && !b1)      g.last_stab_odd = true;
+                    else if (b1 && !b2)        g.last_stab_odd = false;
+                    else if (b2 && !b3)        g.last_stab_odd = true;
+                    else if (b3 && !b4)        g.last_stab_odd = false;
+                    g.last_b4 = b4;
+                }
+            } else {
+                g.next_active_tiles.clear();
+            }
+
+            g.active_tiles.swap(g.next_active_tiles);
+            g.gen += 4;
+            g.has_prev_odd = true;
+            g.pop_hist[g.pop_count++ & 31] = g.live_pop;
+
+            const int tg = g.total_gen();
+            if (!g.peeled_gliders.empty() && !cfg.allow_glider_peeling) {
+                if (tg >= cfg.max_gen) {
+                    for (const PeeledGlider& pg : g.peeled_gliders) {
+                        reinject_glider_24(g, pg, tg);
+                    }
+                    g.peeled_gliders.clear();
+                    g.peel_enabled = false;
+                    finish_stage_b_grid24(g, false);
+                    return;
+                }
+                if (tg >= g.next_ray_gen) {
+                    int64_t act_x0 = std::numeric_limits<int64_t>::max();
+                    int64_t act_y0 = std::numeric_limits<int64_t>::max();
+                    int64_t act_x1 = std::numeric_limits<int64_t>::min();
+                    int64_t act_y1 = std::numeric_limits<int64_t>::min();
+                    for (uint32_t tid : g.active_tiles) {
+                        const Tile24& at = g.tiles[tid];
+                        if (at.pop == 0) continue;
+                        const int64_t bx = static_cast<int64_t>(at.tx) * 24;
+                        const int64_t by = static_cast<int64_t>(at.ty) * 24;
+                        act_x0 = std::min(act_x0, bx);
+                        act_y0 = std::min(act_y0, by);
+                        act_x1 = std::max(act_x1, bx + 23);
+                        act_y1 = std::max(act_y1, by + 23);
+                    }
+                    int min_safe_gens = 1000000;
+                    if (act_x1 >= act_x0) {
+                        for (size_t pi = 0; pi < g.peeled_gliders.size(); ) {
+                            const PeeledGlider& pg = g.peeled_gliders[pi];
+                            if (glider_ray_clear(pg, tg, act_x0, act_y0, act_x1, act_y1)) {
+                                const int64_t steps = static_cast<int64_t>(tg - pg.gen_peeled) >> 2;
+                                const int64_t px0 = pg.x0 + steps * pg.dx;
+                                const int64_t py0 = pg.y0 + steps * pg.dy;
+                                const int64_t gx_gap = std::max<int64_t>(0, std::max(act_x0 - (px0 + 2), px0 - act_x1));
+                                const int64_t gy_gap = std::max<int64_t>(0, std::max(act_y0 - (py0 + 2), py0 - act_y1));
+                                const int64_t gap = std::max(gx_gap, gy_gap);
+                                if (gap > 8) {
+                                    const int sg = static_cast<int>(((gap - 6) / 5) * 4);
+                                    if (sg < min_safe_gens) min_safe_gens = sg;
+                                } else {
+                                    min_safe_gens = 0;
+                                }
+                                ++pi;
+                                continue;
+                            }
+                            bool violated = false;
+                            for (uint32_t tid : g.active_tiles) {
+                                const Tile24& at = g.tiles[tid];
+                                if (at.pop == 0) continue;
+                                const int64_t bx = static_cast<int64_t>(at.tx) * 24;
+                                const int64_t by = static_cast<int64_t>(at.ty) * 24;
+                                if (!glider_ray_clear(pg, tg, bx, by, bx + 23, by + 23)) {
+                                    uint32_t oo = 0;
+                                    int fy = 24, ly = -1;
+                                    for (int y = 0; y < 24; ++y) {
+                                        const uint32_t r = (at.row[4 + y] >> 4) & 0xFFFFFFU;
+                                        if (r != 0) { oo |= r; if (fy == 24) fy = y; ly = y; }
+                                    }
+                                    if (oo != 0 && !glider_ray_clear(pg, tg,
+                                                                     bx + ctz32(oo), by + fy,
+                                                                     bx + (31 - clz32(oo)), by + ly)) {
+                                        violated = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (violated) {
+                                reinject_glider_24(g, pg, tg);
+                                g.peeled_gliders[pi] = g.peeled_gliders.back();
+                                g.peeled_gliders.pop_back();
+                            } else {
+                                min_safe_gens = 0;
+                                ++pi;
+                            }
+                        }
+                    }
+                    g.next_ray_gen = tg + min_safe_gens;
+                }
+            }
+
+            if (g.active_tiles.empty() || g.live_pop == 0 || tg >= cfg.max_gen) {
+                finish_stage_b_grid24(g, false);
+                return;
+            }
+
+            if (g.peel_enabled && tg >= g.next_peel_gen) {
+                try_peel_gliders_24(g);
+                g.next_peel_gen = tg + 16;
+                bool any_nonempty_act = false;
+                for (uint32_t tid : g.active_tiles) {
+                    if (g.tiles[tid].pop != 0) { any_nonempty_act = true; break; }
+                }
+                if (!any_nonempty_act) {
+                    for (uint32_t tid : g.active_tiles) g.tiles[tid].active = false;
+                    g.active_tiles.clear();
+                }
+                if (g.active_tiles.empty() || g.live_pop == 0) {
+                    finish_stage_b_grid24(g, false);
+                    return;
+                }
+            }
+
+            const bool force_check = (tg >= g.unconditional_next);
+            if (force_check) {
+                while (g.unconditional_next <= tg) g.unconditional_next *= 2;
+            }
+
+            if (force_check || (tg >= g.next_check_gen && g.is_pop_periodic())) {
+                if (g.peel_enabled) {
+                    try_peel_gliders_24(g);
+                    bool any_nonempty_act = false;
+                    for (uint32_t tid : g.active_tiles) {
+                        if (g.tiles[tid].pop != 0) { any_nonempty_act = true; break; }
+                    }
+                    if (!any_nonempty_act) {
+                        for (uint32_t tid : g.active_tiles) g.tiles[tid].active = false;
+                        g.active_tiles.clear();
+                        finish_stage_b_grid24(g, false);
+                        return;
+                    }
+                }
+                extract_fast_comps_24(g);
+                const int large_max_p = (force_check || tg >= 2048) ? 256 : 32;
+                bool peel_coll = false;
+                if (check_fast_comps_stabilized(large_max_p, &g.peeled_gliders, tg, &peel_coll)) {
+                    finish_stage_b_grid24(g, true);
+                    return;
+                }
+                if (peel_coll && !cfg.allow_glider_peeling) {
+                    for (const PeeledGlider& pg : g.peeled_gliders) {
+                        reinject_glider_24(g, pg, tg);
+                    }
+                    g.peeled_gliders.clear();
+                    g.peel_enabled = false;
+                    g.next_check_gen = tg + 24;
+                    continue;
+                }
+                const int cd = (tg < 512) ? 24 : (tg < 2048 ? 48 : 96);
+                g.next_check_gen = tg + cd;
+            }
+        }
+    }
+#endif
+
+    void drain_stage_b_pool24(bool drain_all) {
+        (void)drain_all;
+#if defined(__GNUC__) || defined(__clang__)
+        run_stage_b_grid24();
+#endif
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+    void flush_stage_a2_queue() {
+        if (stage_a2_queue.empty()) return;
+
+        alignas(64) uint64_t buf0[128 * 16]{};
+        alignas(64) uint64_t buf1[128 * 16]{};
+        alignas(64) uint64_t buf2[128 * 16]{};
+        alignas(64) uint64_t buf3[128 * 16]{};
+        uint64_t* cur = buf0;
+        uint64_t* p1  = buf1;
+        uint64_t* p2  = buf2;
+        uint64_t* p3  = buf3;
+
+        uint64_t lane_soup[8]{};
+        int lane_gen[8]{};
+        int lane_steps[8]{};
+        uint8_t active_mask = 0;
+        size_t qpos = 0;
+        const size_t qn = stage_a2_queue.size();
+
+        auto load_lane128 = [&](int l, const StageA2Item& it) {
+            lane_soup[l] = it.soup_idx;
+            lane_gen[l] = it.gen;
+            lane_steps[l] = 0;
+            for (int y = 0; y < 32; ++y) {
+                cur[y * 16 + l] = 0; cur[y * 16 + 8 + l] = 0;
+                p1[y * 16 + l]  = 0; p1[y * 16 + 8 + l]  = 0;
+                p2[y * 16 + l]  = 0; p2[y * 16 + 8 + l]  = 0;
+                p3[y * 16 + l]  = 0; p3[y * 16 + 8 + l]  = 0;
+            }
+            for (int y = 0; y < 64; ++y) {
+                const uint64_t cw = it.cur[y];
+                const uint64_t pw = it.prev[y];
+                cur[(32 + y) * 16 + l]     = cw << 32;
+                cur[(32 + y) * 16 + 8 + l] = cw >> 32;
+                p1[(32 + y) * 16 + l]      = pw << 32;
+                p1[(32 + y) * 16 + 8 + l]  = pw >> 32;
+                p2[(32 + y) * 16 + l]      = 0; p2[(32 + y) * 16 + 8 + l] = 0;
+                p3[(32 + y) * 16 + l]      = 0; p3[(32 + y) * 16 + 8 + l] = 0;
+            }
+            for (int y = 96; y < 128; ++y) {
+                cur[y * 16 + l] = 0; cur[y * 16 + 8 + l] = 0;
+                p1[y * 16 + l]  = 0; p1[y * 16 + 8 + l]  = 0;
+                p2[y * 16 + l]  = 0; p2[y * 16 + 8 + l]  = 0;
+                p3[y * 16 + l]  = 0; p3[y * 16 + 8 + l]  = 0;
+            }
+        };
+        auto clear_lane128 = [&](int l) {
+            for (int y = 0; y < 128; ++y) {
+                cur[y * 16 + l] = 0; cur[y * 16 + 8 + l] = 0;
+                p1[y * 16 + l]  = 0; p1[y * 16 + 8 + l]  = 0;
+                p2[y * 16 + l]  = 0; p2[y * 16 + 8 + l]  = 0;
+                p3[y * 16 + l]  = 0; p3[y * 16 + 8 + l]  = 0;
+            }
+        };
+
+        int band_y0 = 32;
+        int band_y1 = 95;
+        for (int l = 0; l < 8; ++l) {
+            if (qpos < qn) {
+                load_lane128(l, stage_a2_queue[qpos++]);
+                active_mask |= static_cast<uint8_t>(1u << l);
+            }
+        }
+
+        const int eff_a2_max = std::min(cfg.max_gen, std::max(cfg.stage_a_max_gen, 320));
+        constexpr uint64_t kLeftBorderMask  = 0x0000000000000003ULL;
+        constexpr uint64_t kRightBorderMask = 0xC000000000000000ULL;
+
+        while (active_mask != 0) {
+            b3s23_step_8x128_avx512(cur, p3, band_y0, band_y1);
+            const int ay0 = (band_y0 > 0) ? (band_y0 - 1) : 0;
+            const int ay1 = (band_y1 < 127) ? (band_y1 + 1) : 127;
+            if (ay0 > 0) std::memset(p3 + (ay0 - 1) * 16, 0, 16 * sizeof(uint64_t));
+            if (ay0 > 1) std::memset(p3 + (ay0 - 2) * 16, 0, 16 * sizeof(uint64_t));
+            if (ay1 < 127) std::memset(p3 + (ay1 + 1) * 16, 0, 16 * sizeof(uint64_t));
+            if (ay1 < 126) std::memset(p3 + (ay1 + 2) * 16, 0, 16 * sizeof(uint64_t));
+            b3s23_step_8x128_avx512(p3, p2, ay0, ay1);
+
+            uint64_t* old_cur = cur;
+            uint64_t* old_p1  = p1;
+            cur = p2;
+            p1  = p3;
+            p2  = old_cur;
+            p3  = old_p1;
+
+            const int sy0 = (ay0 > 0) ? (ay0 - 1) : 0;
+            const int sy1 = (ay1 < 127) ? (ay1 + 1) : 127;
+            int next_y0 = 128;
+            int next_y1 = -1;
+
+            uint64_t diff[8]{};
+            uint64_t col_l_or[8]{}, col_r_or[8]{};
+            uint64_t row_border_or[8]{};
+
+            for (int y = sy0; y <= sy1; ++y) {
+                const uint64_t* cl = cur + y * 16;
+                const uint64_t* cr = cur + y * 16 + 8;
+                const uint64_t* pl_1 = p1 + y * 16;
+                const uint64_t* pr_1 = p1 + y * 16 + 8;
+                const uint64_t* pl_2 = p2 + y * 16;
+                const uint64_t* pr_2 = p2 + y * 16 + 8;
+                const bool is_border_row = (y <= 1 || y >= 126);
+                uint64_t row_any = 0;
+                for (int l = 0; l < 8; ++l) {
+                    diff[l] |= (cl[l] ^ pl_2[l]) | (cr[l] ^ pr_2[l]);
+                    const uint64_t bl = cl[l] | pl_1[l];
+                    const uint64_t br = cr[l] | pr_1[l];
+                    col_l_or[l] |= bl;
+                    col_r_or[l] |= br;
+                    row_any |= bl | br | pl_2[l] | pr_2[l];
+                    if (is_border_row) row_border_or[l] |= (bl | br);
+                }
+                if (row_any != 0) {
+                    if (y < next_y0) next_y0 = y;
+                    next_y1 = y;
+                }
+            }
+            if (next_y1 >= next_y0) {
+                band_y0 = next_y0;
+                band_y1 = next_y1;
+            } else {
+                band_y0 = 60;
+                band_y1 = 67;
+            }
+
+            for (int l = 0; l < 8; ++l) {
+                if ((active_mask & (1u << l)) == 0) continue;
+                lane_gen[l] += 2;
+                ++lane_steps[l];
+
+                const bool border = (row_border_or[l] != 0) ||
+                                    ((col_l_or[l] & kLeftBorderMask) != 0) ||
+                                    ((col_r_or[l] & kRightBorderMask) != 0);
+                const bool p2_eq = (lane_steps[l] >= 1 && diff[l] == 0);
+                const bool timeout = (lane_gen[l] >= eff_a2_max);
+
+                if (border || p2_eq || timeout) {
+                    uint64_t cl_out[128], cr_out[128];
+                    for (int y = 0; y < 128; ++y) {
+                        cl_out[y] = cur[y * 16 + l];
+                        cr_out[y] = cur[y * 16 + 8 + l];
+                    }
+
+                    if (p2_eq && !border) {
+                        ++stage_a_stabilized;
+                        if (lane_steps[l] >= 2) {
+                            uint64_t diff_odd = 0;
+                            for (int y = sy0; y <= sy1; ++y) {
+                                diff_odd |= (p1[y * 16 + l] ^ p3[y * 16 + l]) |
+                                            (p1[y * 16 + 8 + l] ^ p3[y * 16 + 8 + l]);
+                            }
+                            if (diff_odd == 0) {
+                                for (int y = 0; y < 128; ++y) {
+                                    cl_out[y] = p1[y * 16 + l];
+                                    cr_out[y] = p1[y * 16 + 8 + l];
+                                }
+                            }
+                        }
+
+                        int y0 = 128, y1 = -1;
+                        uint64_t or_l = 0, or_r = 0;
+                        for (int y = 0; y < 128; ++y) {
+                            if ((cl_out[y] | cr_out[y]) != 0) {
+                                if (y0 == 128) y0 = y;
+                                y1 = y;
+                                or_l |= cl_out[y];
+                                or_r |= cr_out[y];
+                            }
+                        }
+                        if (y1 < y0) {
+                            uint64_t empty64[64]{};
+                            extract_ash_64x64(empty64, lane_soup[l], true);
+                        } else {
+                            const int min_x = (or_l != 0) ? ctz64(or_l) : (64 + ctz64(or_r));
+                            const int max_x = (or_r != 0) ? (64 + 63 - clz64(or_r)) : (63 - clz64(or_l));
+                            if ((max_x - min_x + 1) <= 64 && (y1 - y0 + 1) <= 64) {
+                                uint64_t rows64[64]{};
+                                for (int y = y0; y <= y1; ++y) {
+                                    uint64_t v = 0;
+                                    if (min_x < 64) v |= (cl_out[y] >> min_x);
+                                    if (min_x > 0 && min_x < 64) v |= (cr_out[y] << (64 - min_x));
+                                    else if (min_x >= 64) v |= (cr_out[y] >> (min_x - 64));
+                                    rows64[y - y0] = v;
+                                }
+                                extract_ash_64x64(rows64, lane_soup[l], true);
+                            } else {
+                                stage_b_grid24.load_128x128(cl_out, cr_out, nullptr, nullptr, lane_gen[l], lane_soup[l]);
+                                for (uint32_t tid : stage_b_grid24.active_tiles) {
+                                    stage_b_grid24.tiles[tid].active = false;
+                                }
+                                stage_b_grid24.active_tiles.clear();
+                                finish_stage_b_grid24(stage_b_grid24, false);
+                            }
+                        }
+                    } else if (lane_gen[l] >= cfg.max_gen) {
+                        stage_b_grid24.load_128x128(cl_out, cr_out, nullptr, nullptr, lane_gen[l], lane_soup[l]);
+                        finish_stage_b_grid24(stage_b_grid24, false);
+                    } else {
+                        ++stage_b_promoted;
+                        uint64_t pl_out[128], pr_out[128];
+                        for (int y = 0; y < 128; ++y) {
+                            pl_out[y] = p1[y * 16 + l];
+                            pr_out[y] = p1[y * 16 + 8 + l];
+                        }
+                        stage_b_grid24.load_128x128(cl_out, cr_out, pl_out, pr_out, lane_gen[l], lane_soup[l]);
+                        run_stage_b_grid24();
+                    }
+
+                    if (qpos < qn) {
+                        load_lane128(l, stage_a2_queue[qpos++]);
+                        if (32 < band_y0) band_y0 = 32;
+                        if (95 > band_y1) band_y1 = 95;
+                    } else {
+                        clear_lane128(l);
+                        active_mask &= static_cast<uint8_t>(~(1u << l));
+                    }
+                }
+            }
+        }
+        stage_a2_queue.clear();
+    }
+#endif
+
+    inline void make_seed(uint64_t soup_idx, SoupSeed& seed_out) const {
+        if (cfg.use_hashsoup) {
+            fast_hashsoup(prehash_prefix, soup_idx, parsed_sym, cfg.symmetry, seed_out);
+        } else {
+            fast_prng_soup(soup_idx, prng_seed_hash, seed_out);
+        }
+    }
+
+    inline void load_seed_soa(uint64_t* plane, int stride, int lane, const SoupSeed& seed) {
+        const int w = std::clamp(seed.width, 0, 64);
+        const int h = std::clamp(seed.height, 0, 32);
+        const int ox = (64 - w) / 2;
+        const int oy = (64 - h) / 2;
+        const uint64_t mask = (w == 64) ? ~0ULL : ((w == 0) ? 0ULL : ((1ULL << w) - 1ULL));
+        for (int y = 0; y < oy; ++y) plane[y * stride + lane] = 0ULL;
+        for (int y = 0; y < h; ++y) plane[(oy + y) * stride + lane] = (seed.rows[y] & mask) << ox;
+        for (int y = oy + h; y < 64; ++y) plane[y * stride + lane] = 0ULL;
+    }
+
+    inline void clear_lane_soa(uint64_t* plane, int stride, int lane) {
+        for (int y = 0; y < 64; ++y) plane[y * stride + lane] = 0ULL;
+    }
+
+    template <int NLanes>
+    void process_chunk_simd(uint64_t start_idx, uint64_t end_idx) {
+        const int eff_stage_a_max = std::max(0, std::min(cfg.stage_a_max_gen, cfg.max_gen));
+        if (eff_stage_a_max < 2 || rule.lut[0] != 0) {
+            SoupSeed seed;
+            uint64_t rows[64];
+            for (uint64_t idx = start_idx; idx < end_idx; ++idx) {
+                make_seed(idx, seed);
+                load_seed_soa(rows, 1, 0, seed);
+                if (cfg.max_gen == 0) {
+                    ++stage_a_stabilized;
+                    extract_ash_64x64(rows, idx, false);
+                } else {
+                    ++stage_b_promoted;
+                    if (use_tile24) {
+                        stage_b_grid24.load_64x64(rows, nullptr, 0, idx);
+                        run_stage_b_grid24();
+                    } else {
+                        int slot = find_free_stage_b_slot();
+                        if (slot < 0) {
+                            drain_stage_b_pool<NLanes>(false);
+                            slot = find_free_stage_b_slot();
+                        }
+                        stage_b_pool[slot].load_64x64(rows, nullptr, 0, idx);
+                    }
+                }
+            }
+            if (use_tile24) drain_stage_b_pool24(true);
+            else drain_stage_b_pool<NLanes>(true);
+            return;
+        }
+
+        // 4 rotating 4 KiB planes (16 KiB total, L1d resident) for exact odd/even p2 parity
+        alignas(64) uint64_t buf0[64 * NLanes]{};
+        alignas(64) uint64_t buf1[64 * NLanes]{};
+        alignas(64) uint64_t buf2[64 * NLanes]{};
+        alignas(64) uint64_t buf3[64 * NLanes]{};
+        uint64_t* cur = buf0;
+        uint64_t* p1 = buf1;
+        uint64_t* p2 = buf2;
+        uint64_t* p3 = buf3;
+
+        uint64_t lane_soup[NLanes]{};
+        int lane_gen[NLanes]{};
+        uint8_t active_mask = 0;
+
+        uint64_t next_idx = start_idx;
+        SoupSeed seed;
+
+        for (int l = 0; l < NLanes; ++l) {
+            if (next_idx < end_idx) {
+                lane_soup[l] = next_idx++;
+                lane_gen[l] = 0;
+                make_seed(lane_soup[l], seed);
+                load_seed_soa(cur, NLanes, l, seed);
+                active_mask |= static_cast<uint8_t>(1u << l);
+            }
+        }
+
+        constexpr uint64_t kColBorderMask = 0xC000000000000003ULL;
+
+        while (active_mask != 0) {
+            if constexpr (NLanes == 8) {
+#if defined(__GNUC__) || defined(__clang__)
+                if (rule.kind == RuleKind::B3S23) {
+                    b3s23_step_8x64_avx512(cur, p3);
+                    b3s23_step_8x64_avx512(p3, p2);
+                } else {
+                    compiled.step_8x64_avx512(cur, p3);
+                    compiled.step_8x64_avx512(p3, p2);
+                }
+#else
+                compiled.step_8x64_avx512(cur, p3);
+                compiled.step_8x64_avx512(p3, p2);
+#endif
+            } else if constexpr (NLanes == 4) {
+                compiled.step_4x64_avx2(cur, p3);
+                compiled.step_4x64_avx2(p3, p2);
+            } else {
+                compiled.step_64x64_scalar(cur, p3);
+                compiled.step_64x64_scalar(p3, p2);
+            }
+
+            uint64_t* old_cur = cur;
+            uint64_t* old_p1 = p1;
+            cur = p2;
+            p1 = p3;
+            p2 = old_cur;
+            p3 = old_p1;
+
+            uint8_t diff_nz_mask = 0;
+            uint8_t border_mask = 0;
+            if constexpr (NLanes == 8) {
+#if defined(__GNUC__) || defined(__clang__)
+                check_8x64_avx512(cur, p1, p2, diff_nz_mask, border_mask);
+#else
+                for (int y = 0; y < 64; ++y) {
+                    const uint64_t* c_r = cur + y * 8;
+                    const uint64_t* p1_r = p1 + y * 8;
+                    const uint64_t* p2_r = p2 + y * 8;
+                    const bool is_border_row = (y <= 1 || y >= 62);
+                    for (int l = 0; l < 8; ++l) {
+                        if (c_r[l] != p2_r[l]) diff_nz_mask |= static_cast<uint8_t>(1u << l);
+                        const uint64_t both = c_r[l] | p1_r[l];
+                        if (both & kColBorderMask) border_mask |= static_cast<uint8_t>(1u << l);
+                        if (is_border_row && both) border_mask |= static_cast<uint8_t>(1u << l);
+                    }
+                }
+#endif
+            } else {
+                uint64_t diff[NLanes]{};
+                uint64_t col_or[NLanes]{};
+                uint64_t row_border_or[NLanes]{};
+                for (int y = 0; y < 64; ++y) {
+                    const uint64_t* c_r = cur + y * NLanes;
+                    const uint64_t* p1_r = p1 + y * NLanes;
+                    const uint64_t* p2_r = p2 + y * NLanes;
+                    const bool is_border_row = (y <= 1 || y >= 62);
+                    for (int l = 0; l < NLanes; ++l) {
+                        diff[l] |= (c_r[l] ^ p2_r[l]);
+                        const uint64_t both = c_r[l] | p1_r[l];
+                        col_or[l] |= both;
+                        if (is_border_row) row_border_or[l] |= both;
+                    }
+                }
+                for (int l = 0; l < NLanes; ++l) {
+                    if (diff[l] != 0) diff_nz_mask |= static_cast<uint8_t>(1u << l);
+                    if ((row_border_or[l] != 0) || ((col_or[l] & kColBorderMask) != 0)) {
+                        border_mask |= static_cast<uint8_t>(1u << l);
+                    }
+                }
+            }
+
+            for (int l = 0; l < NLanes; ++l) {
+                if ((active_mask & (1u << l)) == 0) continue;
+                lane_gen[l] += 2;
+
+                const bool border = ((border_mask & (1u << l)) != 0);
+                const bool p2_eq = ((diff_nz_mask & (1u << l)) == 0);
+                const bool timeout = (lane_gen[l] >= eff_stage_a_max);
+
+                if (border || p2_eq || timeout) {
+                    uint64_t lane_rows[64];
+                    for (int y = 0; y < 64; ++y) lane_rows[y] = cur[y * NLanes + l];
+
+                    if (p2_eq && !border) {
+                        ++stage_a_stabilized;
+                        if (lane_gen[l] >= 4) {
+                            uint64_t diff_odd = 0;
+                            for (int y = 0; y < 64; ++y) {
+                                diff_odd |= (p1[y * NLanes + l] ^ p3[y * NLanes + l]);
+                            }
+                            if (diff_odd == 0) {
+                                for (int y = 0; y < 64; ++y) lane_rows[y] = p1[y * NLanes + l];
+                            }
+                        }
+                        extract_ash_64x64(lane_rows, lane_soup[l], true);
+                    } else if (lane_gen[l] >= cfg.max_gen) {
+                        extract_ash_64x64(lane_rows, lane_soup[l], false);
+                    } else {
+                        uint64_t prev_rows[64];
+                        for (int y = 0; y < 64; ++y) prev_rows[y] = p1[y * NLanes + l];
+
+                        if (use_tile24) {
+                            ++stage_b_promoted;
+                            stage_b_grid24.load_64x64(lane_rows, prev_rows, lane_gen[l], lane_soup[l]);
+                            run_stage_b_grid24();
+                        } else {
+                            ++stage_b_promoted;
+                            int slot = find_free_stage_b_slot();
+                            if (slot < 0) {
+                                drain_stage_b_pool<NLanes>(false);
+                                slot = find_free_stage_b_slot();
+                            }
+                            stage_b_pool[slot].load_64x64(lane_rows, prev_rows, lane_gen[l], lane_soup[l]);
+                        }
+                    }
+
+                    if (next_idx < end_idx) {
+                        lane_soup[l] = next_idx++;
+                        lane_gen[l] = 0;
+                        make_seed(lane_soup[l], seed);
+                        load_seed_soa(cur, NLanes, l, seed);
+                    } else {
+                        clear_lane_soa(cur, NLanes, l);
+                        active_mask &= static_cast<uint8_t>(~(1u << l));
+                    }
+                }
+            }
+        }
+
+        if (use_tile24) {
+#if defined(__GNUC__) || defined(__clang__)
+            flush_stage_a2_queue();
+#endif
+            drain_stage_b_pool24(true);
+        } else {
+            drain_stage_b_pool<NLanes>(true);
+        }
+    }
+
+    void run_chunk(uint64_t start_idx, uint64_t end_idx) {
+        if (cpu.avx512f && cpu.avx512bw && cpu.avx512dq && cpu.avx512vl) {
+            process_chunk_simd<8>(start_idx, end_idx);
+        } else if (cpu.avx2) {
+            process_chunk_simd<4>(start_idx, end_idx);
+        } else {
+            process_chunk_simd<1>(start_idx, end_idx);
+        }
+    }
+};
+
+}  // namespace
+
+SoupResult run_soup_search(const SoupConfig& cfg,
+                           const RuleSpec& rule,
+                           const CompiledRule& compiled) {
+    const auto t0 = std::chrono::steady_clock::now();
+
+    SoupResult res;
+    res.rule = rule.canonical_name;
+    res.symmetry = cfg.symmetry;
+    res.seed = cfg.seed;
+
+    const uint64_t total_soups = cfg.soups;
+    const uint64_t actual_samples = std::min<uint64_t>(total_soups, cfg.sample_count);
+    res.sample_indices.reserve(static_cast<size_t>(actual_samples));
+    for (uint64_t i = 0; i < actual_samples; ++i) {
+        res.sample_indices.push_back(i);
+    }
+
+    if (total_soups == 0) {
+        const auto t1 = std::chrono::steady_clock::now();
+        res.elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
+        return res;
+    }
+
+    const CpuFeatures cpu = compiled.cpu();
+
+#ifdef GOLX_HAS_CUDA
+    if (cfg.use_gpu && cuda::is_cuda_available() && rule.lut[0] == 0) {
+        const ParsedSym parsed_sym = parse_soup_sym(cfg.symmetry);
+        std::string prefix = cfg.seed;
+        if (!prefix.empty() && prefix.front() == '@') prefix.erase(0, 1);
+        uint64_t sh = 0x123456789abcdef0ULL;
+        for (char ch : cfg.seed) sh = splitmix64(sh ^ static_cast<uint8_t>(ch));
+
+        constexpr uint64_t kGpuBatch = 4096;
+        WorkerContext host_ctx(cfg, rule, compiled, cpu, actual_samples);
+        const int eff_stage_a_max = std::max(0, std::min(cfg.stage_a_max_gen, cfg.max_gen));
+
+        std::vector<SoupSeed> seeds;
+        std::vector<cuda::CudaSoupOutcome> outcomes;
+        bool gpu_ok = true;
+
+        for (uint64_t base = 0; base < total_soups; base += kGpuBatch) {
+            const uint64_t cnt = std::min(kGpuBatch, total_soups - base);
+            seeds.resize(static_cast<size_t>(cnt));
+            for (uint64_t i = 0; i < cnt; ++i) {
+                if (cfg.use_hashsoup) {
+                    fast_hashsoup(prefix, base + i, parsed_sym, cfg.symmetry, seeds[static_cast<size_t>(i)]);
+                } else {
+                    fast_prng_soup(base + i, sh, seeds[static_cast<size_t>(i)]);
+                }
+            }
+            if (!cuda::eval_soups_stage_a_cuda(rule.lut, seeds, eff_stage_a_max, outcomes)) {
+                gpu_ok = false;
+                break;
+            }
+            for (uint64_t i = 0; i < cnt; ++i) {
+                const auto& o = outcomes[static_cast<size_t>(i)];
+                if (o.p2_stable && !o.border_touched) {
+                    ++host_ctx.stage_a_stabilized;
+                    host_ctx.extract_ash_64x64(o.rows.data(), base + i, true);
+                } else if (o.gen >= cfg.max_gen) {
+                    host_ctx.extract_ash_64x64(o.rows.data(), base + i, false);
+                } else {
+                    ++host_ctx.stage_b_promoted;
+                    int slot = host_ctx.find_free_stage_b_slot();
+                    if (slot < 0) {
+                        host_ctx.drain_stage_b_pool<8>(false);
+                        slot = host_ctx.find_free_stage_b_slot();
+                    }
+                    host_ctx.stage_b_pool[slot].load_64x64(o.rows.data(), o.prev_rows.data(), o.gen, base + i);
+                }
+            }
+            host_ctx.drain_stage_b_pool<8>(true);
+        }
+
+        if (gpu_ok) {
+            res.soups_completed = total_soups;
+            res.stage_a_stabilized = host_ctx.stage_a_stabilized;
+            res.stage_b_promoted = host_ctx.stage_b_promoted;
+            for (size_t id = 0; id < host_ctx.id_to_code.size(); ++id) {
+                const uint64_t c = host_ctx.id_counts[id];
+                if (c > 0) {
+                    res.census[host_ctx.id_to_code[id]] += c;
+                    res.total_objects += c;
+                }
+            }
+            for (uint64_t s = 0; s < actual_samples; ++s) {
+                auto& sc_map = res.sample_censuses[s];
+                for (const auto& kv : host_ctx.sample_local_counts[static_cast<size_t>(s)]) {
+                    sc_map[host_ctx.id_to_code[kv.first]] += kv.second;
+                }
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            res.elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
+            res.soups_per_sec = (res.elapsed_sec > 0.0) ? (static_cast<double>(total_soups) / res.elapsed_sec) : 0.0;
+            return res;
+        }
+    }
+#endif
+
+    const int n_threads = std::max(1, cfg.threads);
+    const uint64_t chunk_size = (total_soups >= static_cast<uint64_t>(n_threads) * 2048ULL) ? 256ULL
+                              : std::max<uint64_t>(8ULL, total_soups / static_cast<uint64_t>(n_threads * 4));
+
+    std::atomic<uint64_t> next_soup{0};
+    std::vector<std::unique_ptr<WorkerContext>> workers;
+    workers.reserve(static_cast<size_t>(n_threads));
+    for (int t = 0; t < n_threads; ++t) {
+        workers.push_back(std::make_unique<WorkerContext>(cfg, rule, compiled, cpu, actual_samples));
+    }
+
+    auto worker_fn = [&](int tid) {
+        WorkerContext& ctx = *workers[static_cast<size_t>(tid)];
+        while (true) {
+            const uint64_t start = next_soup.fetch_add(chunk_size, std::memory_order_relaxed);
+            if (start >= total_soups) break;
+            const uint64_t end = std::min(total_soups, start + chunk_size);
+            ctx.run_chunk(start, end);
+        }
+    };
+
+    if (n_threads == 1) {
+        worker_fn(0);
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(static_cast<size_t>(n_threads - 1));
+        for (int t = 1; t < n_threads; ++t) {
+            pool.emplace_back(worker_fn, t);
+        }
+        worker_fn(0);
+        for (auto& th : pool) th.join();
+    }
+
+    for (const auto& wptr : workers) {
+        const WorkerContext& ctx = *wptr;
+        res.stage_a_stabilized += ctx.stage_a_stabilized;
+        res.stage_b_promoted += ctx.stage_b_promoted;
+        for (size_t id = 0; id < ctx.id_to_code.size(); ++id) {
+            const uint64_t c = ctx.id_counts[id];
+            if (c > 0) {
+                res.census[ctx.id_to_code[id]] += c;
+                res.total_objects += c;
+            }
+        }
+        for (uint64_t s = 0; s < actual_samples; ++s) {
+            const auto& vec = ctx.sample_local_counts[static_cast<size_t>(s)];
+            if (!vec.empty()) {
+                auto& sc_map = res.sample_censuses[s];
+                for (const auto& kv : vec) {
+                    sc_map[ctx.id_to_code[kv.first]] += kv.second;
+                }
+            }
+        }
+    }
+    for (uint64_t s = 0; s < actual_samples; ++s) {
+        res.sample_censuses[s];
+    }
+
+    res.soups_completed = total_soups;
+    const auto t1 = std::chrono::steady_clock::now();
+    res.elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
+    res.soups_per_sec = (res.elapsed_sec > 0.0) ? (static_cast<double>(total_soups) / res.elapsed_sec) : 0.0;
+    return res;
+}
+
+}  // namespace golx
