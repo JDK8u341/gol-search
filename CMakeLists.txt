@@ -1,0 +1,116 @@
+cmake_minimum_required(VERSION 3.20)
+project(gol_search LANGUAGES CXX)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(GOLX_ENABLE_CUDA "Enable optional CUDA soup acceleration" OFF)
+option(GOLX_ENABLE_JIT "Enable optional guarded x86-64 JIT for Tier-2 rules" OFF)
+
+if(MSVC)
+    add_compile_options(/W3)
+else()
+    add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+    if(CMAKE_BUILD_TYPE STREQUAL "Release")
+        add_compile_options(-O3)
+    endif()
+endif()
+
+find_package(Threads REQUIRED)
+
+set(GOLX_CANDIDATE_SOURCES
+    src/common/cpu_features.cpp
+    src/common/rle.cpp
+    src/common/hashsoup.cpp
+    src/rules/rule_ir.cpp
+    src/rules/rule_compiler.cpp
+    src/rules/rule_kernels_scalar.cpp
+    src/rules/rule_kernels_avx2.cpp
+    src/rules/rule_kernels_avx512.cpp
+    src/core/bit_sim.cpp
+    src/core/apgcode.cpp
+    src/solver/mini_cdcl.cpp
+    src/engines/soup_engine.cpp
+    src/engines/ship_engine.cpp
+    src/engines/react_engine.cpp
+)
+
+set(GOLX_LIB_SOURCES)
+foreach(src_file IN LISTS GOLX_CANDIDATE_SOURCES)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${src_file}")
+        list(APPEND GOLX_LIB_SOURCES "${src_file}")
+    endif()
+endforeach()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/rules/rule_kernels_avx512.cpp")
+    if(MSVC)
+        set_source_files_properties(src/rules/rule_kernels_avx512.cpp
+            PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    else()
+        set_source_files_properties(src/rules/rule_kernels_avx512.cpp
+            PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512vpopcntdq;-mbmi2")
+    endif()
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/rules/rule_kernels_avx2.cpp")
+    if(MSVC)
+        set_source_files_properties(src/rules/rule_kernels_avx2.cpp
+            PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    else()
+        set_source_files_properties(src/rules/rule_kernels_avx2.cpp
+            PROPERTIES COMPILE_OPTIONS "-mavx2;-mbmi2")
+    endif()
+endif()
+
+if(GOLX_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/soup_cuda.cu")
+    enable_language(CUDA)
+    set(CMAKE_CUDA_STANDARD 17)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+    list(APPEND GOLX_LIB_SOURCES src/cuda/soup_cuda.cu)
+endif()
+
+add_library(golx_lib STATIC ${GOLX_LIB_SOURCES})
+target_include_directories(golx_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(golx_lib PUBLIC Threads::Threads)
+
+if(GOLX_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/soup_cuda.cu")
+    target_compile_definitions(golx_lib PUBLIC GOLX_HAS_CUDA=1)
+endif()
+
+if(GOLX_ENABLE_JIT)
+    target_compile_definitions(golx_lib PUBLIC GOLX_ENABLE_JIT=1)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/main.cpp")
+    add_executable(golx src/cli/main.cpp)
+    target_link_libraries(golx PRIVATE golx_lib Threads::Threads)
+endif()
+
+enable_testing()
+
+set(GOLX_REGISTERED_TESTS)
+foreach(test_name test_rules test_core_solver test_engines)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${test_name}.cpp")
+        add_executable(${test_name} "tests/${test_name}.cpp")
+        target_link_libraries(${test_name} PRIVATE golx_lib Threads::Threads)
+        add_test(NAME ${test_name} COMMAND ${test_name})
+        list(APPEND GOLX_REGISTERED_TESTS "${test_name}")
+    endif()
+endforeach()
+
+file(GLOB GOLX_EXTRA_TEST_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_*.cpp")
+foreach(test_path IN LISTS GOLX_EXTRA_TEST_FILES)
+    get_filename_component(test_name "${test_path}" NAME_WE)
+    list(FIND GOLX_REGISTERED_TESTS "${test_name}" idx)
+    if(idx EQUAL -1)
+        add_executable(${test_name} "${test_path}")
+        target_link_libraries(${test_name} PRIVATE golx_lib Threads::Threads)
+        add_test(NAME ${test_name} COMMAND ${test_name})
+        list(APPEND GOLX_REGISTERED_TESTS "${test_name}")
+    endif()
+endforeach()

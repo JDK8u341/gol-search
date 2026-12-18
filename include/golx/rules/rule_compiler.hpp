@@ -1,0 +1,119 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+#include "golx/common/cpu_features.hpp"
+#include "golx/common/types.hpp"
+#include "golx/rules/rule_ir.hpp"
+
+namespace golx {
+
+struct TernaryLutOp {
+    uint8_t dst = 0;
+    uint8_t a = 0;
+    uint8_t b = 0;
+    uint8_t c = 0;
+    uint8_t imm8 = 0;
+};
+
+struct TriRuleTables {
+    // 262,144 entries = 2 MiB, indexed by ((may1_9 & 0x1FF) << 9) | (may0_9 & 0x1FF)
+    // bit  0:      out_may1
+    // bit  1:      out_may0
+    // bit  2:      conflict_t1
+    // bit  3:      conflict_t0
+    // bits [8..16]:  force_on_t1
+    // bits [17..25]: force_off_t1
+    // bits [26..34]: force_on_t0
+    // bits [35..43]: force_off_t0
+    // bits [44..52]: bg_force_on
+    // bits [53..61]: bg_force_off
+    // bit  62:     bg_inconsistent
+    std::vector<uint64_t> tri_ac;
+
+    // CNF prime-implicate clauses for (y <-> lut(x_0..x_8)):
+    //   prime_implicants_0: clauses forcing y=0 (k=9 is 0b01 = ~y)
+    //   prime_implicants_1: clauses forcing y=1 (k=9 is 0b10 = +y)
+    // Exact 20-bit literal packing for k in [0..9] (0..8 = se..nw, 9 = output):
+    //   bits [2k .. 2k+1]: 0b00 = absent, 0b01 = ~x_k, 0b10 = +x_k
+    std::vector<uint32_t> prime_implicants_0;
+    std::vector<uint32_t> prime_implicants_1;
+
+    bool use_tseitin_cnf() const {
+        return (prime_implicants_0.size() + prime_implicants_1.size()) > 160;
+    }
+};
+
+enum class KernelTier { B3S23Fast, TotalisticBS, IntPatch, Robdd3Lut };
+
+namespace detail {
+
+struct KernelPlan {
+    KernelTier tier = KernelTier::Robdd3Lut;
+    uint32_t base_birth_mask = 0;
+    uint32_t base_surv_mask = 0;
+
+    // Compact register-allocated ops for fast L1-resident SIMD evaluation
+    std::vector<TernaryLutOp> exec_ops;
+    uint8_t exec_out_reg = 9;
+    uint8_t exec_num_regs = 10;
+
+    // SSA ops over full 512-entry LUT (used for Tseitin CNF in MiniCDCL)
+    std::vector<TernaryLutOp> ssa_lut3_ops;
+    uint8_t ssa_lut3_out_reg = 9;
+};
+
+void step_8x64_avx512_impl(const KernelPlan& plan, const uint64_t* in_soa_rows_64x8,
+                           uint64_t* out_soa_rows_64x8);
+void step_tile32x32_avx512_impl(const KernelPlan& plan, const uint64_t in_halo_34rows[34],
+                                uint32_t out_rows[32]);
+
+void step_4x64_avx2_impl(const KernelPlan& plan, const uint64_t* in_soa_rows_64x4,
+                         uint64_t* out_soa_rows_64x4);
+void step_tile32x32_avx2_impl(const KernelPlan& plan, const uint64_t in_halo_34rows[34],
+                              uint32_t out_rows[32]);
+
+void step_64x64_scalar_impl(const KernelPlan& plan, const uint64_t in_rows[64],
+                            uint64_t out_rows[64]);
+void step_tile32x32_scalar_impl(const KernelPlan& plan, const uint64_t in_halo_34rows[34],
+                                uint32_t out_rows[32]);
+
+}  // namespace detail
+
+class CompiledRule {
+public:
+    explicit CompiledRule(const RuleSpec& spec, const CpuFeatures& cpu = detect_cpu_features());
+
+    KernelTier tier() const { return plan_.tier; }
+    const RuleSpec& spec() const { return spec_; }
+    const CpuFeatures& cpu() const { return cpu_; }
+
+    const TriRuleTables& tri_tables() const;
+
+    // Additional read-only accessors for Tseitin CNF & inspection
+    const std::vector<TernaryLutOp>& lut3_ops() const { return plan_.ssa_lut3_ops; }
+    uint8_t lut3_out_reg() const { return plan_.ssa_lut3_out_reg; }
+    uint32_t base_birth_mask() const { return plan_.base_birth_mask; }
+    uint32_t base_surv_mask() const { return plan_.base_surv_mask; }
+
+    void step_8x64_avx512(const uint64_t* in_soa_rows_64x8, uint64_t* out_soa_rows_64x8) const;
+    void step_4x64_avx2(const uint64_t* in_soa_rows_64x4, uint64_t* out_soa_rows_64x4) const;
+    void step_64x64_scalar(const uint64_t in_rows[64], uint64_t out_rows[64]) const;
+    void step_tile32x32(const uint64_t in_halo_34rows[34], uint32_t out_rows[32]) const;
+
+private:
+    struct LazyTriState {
+        std::once_flag once;
+        TriRuleTables tables;
+    };
+
+    RuleSpec spec_;
+    CpuFeatures cpu_;
+    detail::KernelPlan plan_;
+    std::shared_ptr<LazyTriState> tri_state_;
+};
+
+}  // namespace golx

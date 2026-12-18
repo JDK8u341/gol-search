@@ -1,0 +1,35 @@
+# Build artifacts
+/build/
+/build_*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+Makefile
+build.ninja
+.ninja_deps
+.ninja_log
+
+# Compiled binaries & objects
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.dylib
+*.exe
+/golx
+
+# External baselines & benchmark outputs
+/baselines/
+/results/
+
+# Logs, temp files, IDE
+*.log
+*.tmp
+.vscode/
+.idea/
+__pycache__/
+*.pyc
