@@ -11,7 +11,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <deque>
 #include <mutex>
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("popcnt")
+#endif
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -68,6 +72,10 @@ struct GridTraits<64> {
     static constexpr Word zero() { return 0ULL; }
     static constexpr Word ones() { return ~0ULL; }
     static constexpr bool any(Word w) { return w != 0ULL; }
+    static constexpr bool le2(Word w) {
+        Word w1 = w & (w - 1ULL);
+        return (w1 & (w1 - 1ULL)) == 0ULL;
+    }
     static constexpr Word shl1(Word w) { return w << 1; }
     static constexpr Word shr1(Word w) { return w >> 1; }
     static inline int popcnt(Word w) { return std::popcount(w); }
@@ -97,6 +105,9 @@ struct GridTraits<128> {
     static constexpr Word zero() { return {0ULL, 0ULL}; }
     static constexpr Word ones() { return {~0ULL, ~0ULL}; }
     static constexpr bool any(const Word& w) { return (w.lo | w.hi) != 0ULL; }
+    static inline bool le2(const Word& w) {
+        return popcnt(w) <= 2;
+    }
     static constexpr Word shl1(const Word& w) {
         return {w.lo << 1, (w.hi << 1) | (w.lo >> 63)};
     }
@@ -708,6 +719,149 @@ DrSetup parse_dr_setup(const ReactConfig& cfg) {
 // 3. Bit-Sliced Differential Wavefront Drifter (Templated on 64 or 128)
 // =============================================================================
 
+struct RuleInterval {
+    uint8_t lo = 0;
+    uint8_t hi = 0;
+};
+
+struct SplitGroup {
+    uint8_t center = 0;          // 0 or 1
+    uint8_t k = 0;               // neighbor popcount in 0..8
+    bool minority_is_1 = true;   // true => stored masks give lut=1; false => lut=0
+    uint8_t count = 0;           // 1..16
+    std::array<uint8_t, 16> masks{};
+    std::array<uint8_t, 16> fast_masks{};
+    struct TPair {
+        uint8_t t = 0;
+        uint8_t mn = 0;
+        uint8_t mx = 0;
+    };
+    std::array<TPair, 16> t_pairs{};  // (mn, mx) with mn < k < mx and 2 <= binom(mx-mn, k-mn) <= count
+    uint8_t num_t_pairs = 0;
+};
+
+struct RuleAccel {
+    uint16_t unif_b1 = 0;
+    uint16_t unif_b0 = 0;
+    uint16_t split_b = 0;
+    uint16_t unif_s1 = 0;
+    uint16_t unif_s0 = 0;
+    uint16_t split_s = 0;
+    uint16_t tri_fb_b = 0;  // split counts (c=0) not covered by SplitGroup
+    uint16_t tri_fb_s = 0;  // split counts (c=1) not covered by SplitGroup
+    std::array<RuleInterval, 5> iv_b1{};
+    std::array<RuleInterval, 5> iv_b0{};
+    std::array<RuleInterval, 5> iv_s1{};
+    std::array<RuleInterval, 5> iv_s0{};
+    uint8_t n_b1 = 0, n_b0 = 0, n_s1 = 0, n_s0 = 0;
+    bool has_splits = false;
+    bool has_tri_fallback = false;
+    bool unif_both_all = false;
+    std::vector<SplitGroup> groups;
+};
+
+static inline void extract_intervals(uint16_t mask, std::array<RuleInterval, 5>& out, uint8_t& count) {
+    count = 0;
+    int k = 0;
+    while (k < 9) {
+        if (!((mask >> k) & 1u)) {
+            ++k;
+            continue;
+        }
+        int lo = k;
+        while (k + 1 < 9 && ((mask >> (k + 1)) & 1u)) ++k;
+        out[count++] = {static_cast<uint8_t>(lo), static_cast<uint8_t>(k)};
+        ++k;
+    }
+}
+
+RuleAccel build_rule_accel(const RuleSpec& rule) {
+    RuleAccel a;
+    static constexpr int kBinom[9][9] = {
+        {1, 0, 0, 0, 0, 0, 0, 0, 0},
+        {1, 1, 0, 0, 0, 0, 0, 0, 0},
+        {1, 2, 1, 0, 0, 0, 0, 0, 0},
+        {1, 3, 3, 1, 0, 0, 0, 0, 0},
+        {1, 4, 6, 4, 1, 0, 0, 0, 0},
+        {1, 5, 10, 10, 5, 1, 0, 0, 0},
+        {1, 6, 15, 20, 15, 6, 1, 0, 0},
+        {1, 7, 21, 35, 35, 21, 7, 1, 0},
+        {1, 8, 28, 56, 70, 56, 28, 8, 1},
+    };
+    for (int c = 0; c < 2; ++c) {
+        std::array<std::vector<uint8_t>, 9> m1_by_k;
+        std::array<std::vector<uint8_t>, 9> m0_by_k;
+        for (uint16_t m = 0; m < 256; ++m) {
+            int k = kPop8[m];
+            if (rule.lut[(c << 8) | m]) {
+                m1_by_k[k].push_back(static_cast<uint8_t>(m));
+            } else {
+                m0_by_k[k].push_back(static_cast<uint8_t>(m));
+            }
+        }
+        for (int k = 0; k < 9; ++k) {
+            uint16_t bit = static_cast<uint16_t>(1u << k);
+            if (m0_by_k[k].empty()) {
+                if (c == 0) a.unif_b1 |= bit;
+                else a.unif_s1 |= bit;
+            } else if (m1_by_k[k].empty()) {
+                if (c == 0) a.unif_b0 |= bit;
+                else a.unif_s0 |= bit;
+            } else {
+                if (c == 0) a.split_b |= bit;
+                else a.split_s |= bit;
+                bool min_is_1 = (m1_by_k[k].size() <= m0_by_k[k].size());
+                const auto& min_vec = min_is_1 ? m1_by_k[k] : m0_by_k[k];
+                if (min_vec.size() <= 16) {
+                    SplitGroup g;
+                    g.center = static_cast<uint8_t>(c);
+                    g.k = static_cast<uint8_t>(k);
+                    g.minority_is_1 = min_is_1;
+                    g.count = static_cast<uint8_t>(min_vec.size());
+                    for (size_t i = 0; i < min_vec.size(); ++i) {
+                        uint8_t M = min_vec[i];
+                        g.masks[i] = M;
+                        uint8_t fm = 0;
+                        if (M & (1u << 2)) fm |= (1u << 0);
+                        if (M & (1u << 1)) fm |= (1u << 1);
+                        if (M & (1u << 0)) fm |= (1u << 2);
+                        if (M & (1u << 7)) fm |= (1u << 3);
+                        if (M & (1u << 6)) fm |= (1u << 4);
+                        if (M & (1u << 5)) fm |= (1u << 5);
+                        if (M & (1u << 4)) fm |= (1u << 6);
+                        if (M & (1u << 3)) fm |= (1u << 7);
+                        g.fast_masks[i] = fm;
+                    }
+                    for (int mn = 0; mn < k; ++mn) {
+                        for (int mx = k + 1; mx <= 8; ++mx) {
+                            int t = kBinom[mx - mn][k - mn];
+                            if (t >= 2 && t <= static_cast<int>(g.count)) {
+                                g.t_pairs[g.num_t_pairs++] = {
+                                    static_cast<uint8_t>(t),
+                                    static_cast<uint8_t>(mn),
+                                    static_cast<uint8_t>(mx)
+                                };
+                            }
+                        }
+                    }
+                    a.groups.push_back(g);
+                } else {
+                    if (c == 0) a.tri_fb_b |= bit;
+                    else a.tri_fb_s |= bit;
+                }
+            }
+        }
+    }
+    extract_intervals(a.unif_b1, a.iv_b1, a.n_b1);
+    extract_intervals(a.unif_b0, a.iv_b0, a.n_b0);
+    extract_intervals(a.unif_s1, a.iv_s1, a.n_s1);
+    extract_intervals(a.unif_s0, a.iv_s0, a.n_s0);
+    a.has_splits = !a.groups.empty();
+    a.has_tri_fallback = (a.tri_fb_b != 0 || a.tri_fb_s != 0);
+    a.unif_both_all = ((a.unif_s1 | a.unif_b0) & 0x1FFu) == 0x1FFu;
+    return a;
+}
+
 struct SharedDrifterOutcome {
     uint64_t reaction_hash = 0;
     bool is_fizzle = false;
@@ -731,9 +885,12 @@ struct DrifterShared {
     const RuleSpec* rule = nullptr;
     const CompiledRule* compiled = nullptr;
     const TriRuleTables* tri = nullptr;
+    RuleAccel accel;
     DrSetup setup;
 
     std::atomic<bool> stop{false};
+    std::atomic<bool> exhausted_done{false};
+    std::atomic<bool> any_slice_aborted{false};
     std::atomic<size_t> emitted_count{0};
     std::atomic<uint64_t> nodes_explored{0};
     std::atomic<uint64_t> prunes_changed{0};
@@ -748,9 +905,14 @@ struct DrifterShared {
     // Work-stealing pool
     std::mutex pool_mtx;
     std::condition_variable pool_cv;
-    std::vector<std::vector<uint8_t>> task_queue;
+    std::deque<std::vector<uint8_t>> task_queue;
+    std::atomic<size_t> queue_size{0};
+    std::atomic<int> idle_workers{0};
     std::atomic<int> active_workers{0};
     std::atomic<int> num_threads{1};
+    uint64_t restart_slice_nodes = 131072ULL;
+    uint64_t restart_round = 0;
+    size_t round_donations = 0;
     bool all_done = false;
 };
 
@@ -761,7 +923,7 @@ public:
     using Word = typename Traits::Word;
 
     static constexpr int kMaxHistory = 512;
-    static constexpr size_t kNogoodSize = 1u << 14;  // 16384 slots = 256 KiB/worker (L2 resident)
+    static constexpr size_t kNogoodSize = 1u << 12;  // 4096 slots = 64 KiB/worker (L2 resident)
 
     struct TrailEntry {
         uint16_t r = 0;
@@ -822,6 +984,10 @@ public:
     std::array<Word, N> sc_cand_unk{};
     std::array<Word, N> sc_sig{};
     std::array<Word, N> sc_bg_unk{};
+    std::array<Word, N> sc_k_h1{};
+    std::array<Word, N> sc_k_h0{};
+    std::array<Word, N> sc_m_h1{};
+    std::array<Word, N> sc_m_h0{};
 
     std::vector<TrailEntry> trail;
     std::vector<ChoiceFrame> choices;
@@ -834,14 +1000,27 @@ public:
     uint64_t local_prunes_changed = 0;
     uint64_t local_prunes_cons = 0;
     uint64_t local_nogood_hits = 0;
+    size_t local_outcomes = 0;
+    size_t last_local_outcomes = 0;
+    std::deque<std::vector<uint8_t>> local_queue;
+    uint64_t slice_start_nodes = 0;
+    uint64_t cur_slice_len = 131072ULL;
+    uint64_t slice_end_nodes = std::numeric_limits<uint64_t>::max();
+    size_t local_round_donations = 0;
+    int eff_max_gen = 64;
+    bool enable_restarts = false;
+    bool slice_aborted = false;
+    uint64_t restart_attempt = 0;
+    Word cached_row_inner{};
 
     std::vector<NogoodSlot> nogood;
     std::array<std::array<uint64_t, 2>, N * N> z_cell{};
     std::array<uint64_t, kMaxHistory + 2> z_gen{};
 
-    // Scratch queue for bg consistency propagation (tiny fixed array)
-    std::vector<std::pair<uint16_t, uint16_t>> bg_prop_q;
+    // Scratch queue for bg consistency propagation (packed (r << 7) | c)
+    std::vector<uint16_t> bg_prop_q;
     std::array<Word, N> bg_prop_queued{};
+    std::unordered_set<uint64_t> local_seen_reactions;
 
     explicit DrifterWorker(DrifterShared& sh, int H_, int W_, int sr, int sc, uint64_t worker_seed)
         : shared(sh),
@@ -851,6 +1030,7 @@ public:
           shift_c(sc),
           symm(gate_symmetry_by_rule(sh.setup.symm, sh.rule->sym)),
           rng(worker_seed ? worker_seed : 1),
+          eff_max_gen(sh.setup.max_gen),
           nogood(kNogoodSize) {
         changed_hist.resize(static_cast<size_t>(sh.setup.max_gen) + 2);
         chg_rmin.assign(static_cast<size_t>(sh.setup.max_gen) + 2, H);
@@ -860,6 +1040,7 @@ public:
         trail.reserve(4096);
         choices.reserve(512);
         bg_prop_q.reserve(256);
+        cached_row_inner = Traits::prefix_mask(W - 1) & ~Traits::prefix_mask(1);
 
         for (int r = 0; r < N; ++r) {
             for (int c = 0; c < N; ++c) {
@@ -885,8 +1066,12 @@ public:
             return replay_prefix[replay_idx++];
         }
         int prob = shared.setup.prob;
-        if (prob <= 0) return 0;
-        if (prob >= 100) return 1;
+        if (prob <= 0) {
+            return 0;
+        }
+        if (prob >= 100) {
+            return 1;
+        }
         return (static_cast<int>(next_rand_u64() % 100ULL) < prob) ? 1 : 0;
     }
 
@@ -933,16 +1118,19 @@ public:
     }
 
     inline void enqueue_bg_3x3(int r, int c) {
-        for (int dr = -1; dr <= 1; ++dr) {
-            int nr = r + dr;
-            if (nr < 1 || nr >= H - 1) continue;
-            for (int dc = -1; dc <= 1; ++dc) {
-                int nc = c + dc;
-                if (nc < 1 || nc >= W - 1) continue;
-                if (Traits::test_bit(bg_dont_check[nr], nc)) continue;
-                if (!Traits::test_bit(bg_prop_queued[nr], nc)) {
-                    Traits::set_bit(bg_prop_queued[nr], nc);
-                    bg_prop_q.emplace_back(static_cast<uint16_t>(nr), static_cast<uint16_t>(nc));
+        Word cb = Traits::bit(c);
+        Word cols_mask = (Traits::shl1(cb) | cb | Traits::shr1(cb)) & cached_row_inner;
+        const int r0 = (r > 1) ? (r - 1) : 1;
+        const int r1 = (r + 1 < H - 1) ? (r + 1) : (H - 2);
+        for (int nr = r0; nr <= r1; ++nr) {
+            Word add = cols_mask & ~bg_dont_check[nr] & ~bg_prop_queued[nr];
+            if (Traits::any(add)) {
+                bg_prop_queued[nr] |= add;
+                uint16_t row_tag = static_cast<uint16_t>(nr << 7);
+                while (Traits::any(add)) {
+                    int nc = Traits::ctz(add);
+                    add &= ~Traits::bit(nc);
+                    bg_prop_q.push_back(static_cast<uint16_t>(row_tag | nc));
                 }
             }
         }
@@ -1008,25 +1196,163 @@ public:
         return true;
     }
 
+    void clear_prop_queue(size_t qhead) {
+        while (qhead < bg_prop_q.size()) {
+            uint16_t p = bg_prop_q[qhead++];
+            Traits::clear_bit(bg_prop_queued[p >> 7], p & 127u);
+        }
+        bg_prop_q.clear();
+    }
+
+    bool force_unk_neighbors(int r, int c, uint16_t unk_8, uint8_t val, size_t qhead) {
+        uint16_t u = unk_8;
+        while (u) {
+            int k = std::countr_zero(u);
+            u &= static_cast<uint16_t>(u - 1u);
+            if (!assign_bg_with_symm(r + kNbrDr[k], c + kNbrDc[k], val)) {
+                clear_prop_queue(qhead);
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool propagate_bg() {
         if (shared.rule->kind == RuleKind::B3S23) {
             return propagate_bg_b3s23();
         }
+        const auto& accel = shared.accel;
         const uint64_t* tri_ac = shared.tri->tri_ac.data();
+        const bool unif_both_all = accel.unif_both_all;
+
         size_t qhead = 0;
         while (qhead < bg_prop_q.size()) {
-            auto [r, c] = bg_prop_q[qhead++];
+            uint16_t packed = bg_prop_q[qhead++];
+            int r = packed >> 7;
+            int c = packed & 127;
             Traits::clear_bit(bg_prop_queued[r], c);
+
+            uint16_t m1_bot = Traits::extract_3bits(bg_may1[r + 1], c);
+            uint16_t m1_top = Traits::extract_3bits(bg_may1[r - 1], c);
+            uint16_t m1_mid = Traits::extract_3bits(bg_may1[r], c);
+            uint16_t m0_bot = Traits::extract_3bits(bg_may0[r + 1], c);
+            uint16_t m0_top = Traits::extract_3bits(bg_may0[r - 1], c);
+            uint16_t m0_mid = Traits::extract_3bits(bg_may0[r], c);
+
+            bool c_m1 = (m1_mid & 2u) != 0;
+            bool c_m0 = (m0_mid & 2u) != 0;
+            if (!c_m1 && !c_m0) {
+                clear_prop_queue(qhead);
+                return false;
+            }
+
+            uint8_t m1_8_fast = static_cast<uint8_t>(m1_bot | (m1_top << 3) | ((m1_mid & 1u) << 6) | ((m1_mid & 4u) << 5));
+            uint8_t m0_8_fast = static_cast<uint8_t>(m0_bot | (m0_top << 3) | ((m0_mid & 1u) << 6) | ((m0_mid & 4u) << 5));
+            uint8_t k1_8_fast = static_cast<uint8_t>(m1_8_fast & ~m0_8_fast);
+            uint8_t unk_8_fast = static_cast<uint8_t>(m1_8_fast & m0_8_fast);
+
+            int min_on = kPop8[k1_8_fast];
+            int max_on = kPop8[m1_8_fast];
+            uint16_t rng_mask = static_cast<uint16_t>(((1u << (max_on + 1)) - 1u) & ~((1u << min_on) - 1u));
+
+            if (c_m1 && c_m0) {
+                uint16_t valid1 = static_cast<uint16_t>(rng_mask & accel.unif_s1);
+                uint16_t valid0 = static_cast<uint16_t>(rng_mask & accel.unif_b0);
+                if (valid1 != 0 && valid0 != 0) {
+                    if (unif_both_all || !unk_8_fast) continue;
+                    uint16_t valid_either = static_cast<uint16_t>(valid1 | valid0);
+                    if ((valid_either != static_cast<uint16_t>(1u << min_on)) &&
+                        (valid_either != static_cast<uint16_t>(1u << max_on))) {
+                        continue;
+                    }
+                }
+                if ((rng_mask & (accel.split_b | accel.split_s)) == 0) {
+                    uint16_t valid_either = static_cast<uint16_t>(valid1 | valid0);
+                    if (valid_either == 0) {
+                        clear_prop_queue(qhead);
+                        return false;
+                    }
+                    uint16_t m1 = extract_9bits<N>(bg_may1.data(), r, c);
+                    uint16_t m0 = extract_9bits<N>(bg_may0.data(), r, c);
+                    uint16_t unk_8 = static_cast<uint16_t>((m1 & m0) & 0xFFu);
+                    if (valid1 == 0) {
+                        if (!assign_bg_with_symm(r, c, 0)) {
+                            clear_prop_queue(qhead);
+                            return false;
+                        }
+                        if (unk_8) {
+                            if (valid0 == static_cast<uint16_t>(1u << min_on)) {
+                                if (!force_unk_neighbors(r, c, unk_8, 0, qhead)) return false;
+                            } else if (valid0 == static_cast<uint16_t>(1u << max_on)) {
+                                if (!force_unk_neighbors(r, c, unk_8, 1, qhead)) return false;
+                            }
+                        }
+                    } else if (valid0 == 0) {
+                        if (!assign_bg_with_symm(r, c, 1)) {
+                            clear_prop_queue(qhead);
+                            return false;
+                        }
+                        if (unk_8) {
+                            if (valid1 == static_cast<uint16_t>(1u << min_on)) {
+                                if (!force_unk_neighbors(r, c, unk_8, 0, qhead)) return false;
+                            } else if (valid1 == static_cast<uint16_t>(1u << max_on)) {
+                                if (!force_unk_neighbors(r, c, unk_8, 1, qhead)) return false;
+                            }
+                        }
+                    } else if (unk_8) {
+                        if (valid_either == static_cast<uint16_t>(1u << min_on)) {
+                            if (!force_unk_neighbors(r, c, unk_8, 0, qhead)) return false;
+                        } else if (valid_either == static_cast<uint16_t>(1u << max_on)) {
+                            if (!force_unk_neighbors(r, c, unk_8, 1, qhead)) return false;
+                        }
+                    }
+                    continue;
+                }
+            } else if (c_m1) {
+                uint16_t valid_unif = static_cast<uint16_t>(rng_mask & accel.unif_s1);
+                if (valid_unif != 0) {
+                    if (!unk_8_fast) continue;
+                    bool singleton_edge = (valid_unif == static_cast<uint16_t>(1u << min_on)) ||
+                                          (valid_unif == static_cast<uint16_t>(1u << max_on));
+                    if (!singleton_edge) continue;
+                    if ((rng_mask & accel.split_s) == 0) {
+                        uint16_t m1 = extract_9bits<N>(bg_may1.data(), r, c);
+                        uint16_t m0 = extract_9bits<N>(bg_may0.data(), r, c);
+                        uint16_t unk_8 = static_cast<uint16_t>((m1 & m0) & 0xFFu);
+                        uint8_t val = (valid_unif == static_cast<uint16_t>(1u << min_on)) ? 0 : 1;
+                        if (!force_unk_neighbors(r, c, unk_8, val, qhead)) return false;
+                        continue;
+                    }
+                } else if ((rng_mask & accel.split_s) == 0) {
+                    clear_prop_queue(qhead);
+                    return false;
+                }
+            } else {
+                uint16_t valid_unif = static_cast<uint16_t>(rng_mask & accel.unif_b0);
+                if (valid_unif != 0) {
+                    if (!unk_8_fast) continue;
+                    bool singleton_edge = (valid_unif == static_cast<uint16_t>(1u << min_on)) ||
+                                          (valid_unif == static_cast<uint16_t>(1u << max_on));
+                    if (!singleton_edge) continue;
+                    if ((rng_mask & accel.split_b) == 0) {
+                        uint16_t m1 = extract_9bits<N>(bg_may1.data(), r, c);
+                        uint16_t m0 = extract_9bits<N>(bg_may0.data(), r, c);
+                        uint16_t unk_8 = static_cast<uint16_t>((m1 & m0) & 0xFFu);
+                        uint8_t val = (valid_unif == static_cast<uint16_t>(1u << min_on)) ? 0 : 1;
+                        if (!force_unk_neighbors(r, c, unk_8, val, qhead)) return false;
+                        continue;
+                    }
+                } else if ((rng_mask & accel.split_b) == 0) {
+                    clear_prop_queue(qhead);
+                    return false;
+                }
+            }
 
             uint16_t m1 = extract_9bits<N>(bg_may1.data(), r, c);
             uint16_t m0 = extract_9bits<N>(bg_may0.data(), r, c);
             uint64_t ac = tri_ac[(static_cast<size_t>(m1) << 9) | static_cast<size_t>(m0)];
             if ((ac >> 62) & 1ULL) {
-                while (qhead < bg_prop_q.size()) {
-                    Traits::clear_bit(bg_prop_queued[bg_prop_q[qhead].first], bg_prop_q[qhead].second);
-                    ++qhead;
-                }
-                bg_prop_q.clear();
+                clear_prop_queue(qhead);
                 return false;
             }
             uint16_t fon = static_cast<uint16_t>((ac >> 44) & 0x1FFu);
@@ -1035,11 +1361,7 @@ public:
             uint16_t force1 = static_cast<uint16_t>(fon & unk);
             uint16_t force0 = static_cast<uint16_t>(foff & unk);
             if (force1 & force0) {
-                while (qhead < bg_prop_q.size()) {
-                    Traits::clear_bit(bg_prop_queued[bg_prop_q[qhead].first], bg_prop_q[qhead].second);
-                    ++qhead;
-                }
-                bg_prop_q.clear();
+                clear_prop_queue(qhead);
                 return false;
             }
             uint16_t forced = static_cast<uint16_t>(force1 | force0);
@@ -1048,11 +1370,7 @@ public:
                 forced &= static_cast<uint16_t>(forced - 1u);
                 uint8_t val = ((force1 >> k) & 1u) ? 1 : 0;
                 if (!assign_bg_with_symm(r + kNbrDr[k], c + kNbrDc[k], val)) {
-                    while (qhead < bg_prop_q.size()) {
-                        Traits::clear_bit(bg_prop_queued[bg_prop_q[qhead].first], bg_prop_q[qhead].second);
-                        ++qhead;
-                    }
-                    bg_prop_q.clear();
+                    clear_prop_queue(qhead);
                     return false;
                 }
             }
@@ -1064,14 +1382,16 @@ public:
     bool propagate_bg_b3s23() {
         auto clear_queue = [&](size_t qhead) {
             while (qhead < bg_prop_q.size()) {
-                Traits::clear_bit(bg_prop_queued[bg_prop_q[qhead].first], bg_prop_q[qhead].second);
-                ++qhead;
+                uint16_t p = bg_prop_q[qhead++];
+                Traits::clear_bit(bg_prop_queued[p >> 7], p & 127u);
             }
             bg_prop_q.clear();
         };
         size_t qhead = 0;
         while (qhead < bg_prop_q.size()) {
-            auto [r, c] = bg_prop_q[qhead++];
+            uint16_t packed = bg_prop_q[qhead++];
+            int r = packed >> 7;
+            int c = packed & 127;
             Traits::clear_bit(bg_prop_queued[r], c);
 
             uint16_t m1 = extract_9bits<N>(bg_may1.data(), r, c);
@@ -1159,7 +1479,7 @@ public:
 
     bool set_bg_and_propagate(int r, int c, uint8_t val) {
         if (!assign_bg_with_symm(r, c, val)) {
-            for (const auto& p : bg_prop_q) Traits::clear_bit(bg_prop_queued[p.first], p.second);
+            for (uint16_t p : bg_prop_q) Traits::clear_bit(bg_prop_queued[p >> 7], p & 127u);
             bg_prop_q.clear();
             return false;
         }
@@ -1466,19 +1786,250 @@ public:
         s3 = (c2a & c2b) | (c2c & uv2);
     }
 
+    [[gnu::noinline]] void eval_split_group_wide(int r,
+                                               const SplitGroup& g,
+                                               const Word* ml,
+                                               const Word* mg,
+                                               Word in_k,
+                                               Word need_maj,
+                                               Word& can_b1,
+                                               Word& can_b0,
+                                               Word& can_s1,
+                                               Word& can_s0) const {
+        const Word all_ones = Traits::ones();
+        Word nbr_m1[8], nbr_m0[8];
+        nbr_m1[0] = Traits::shr1(sc_cur_m1[r + 1]);
+        nbr_m1[1] = sc_cur_m1[r + 1];
+        nbr_m1[2] = Traits::shl1(sc_cur_m1[r + 1]);
+        nbr_m1[3] = Traits::shr1(sc_cur_m1[r]);
+        nbr_m1[4] = Traits::shl1(sc_cur_m1[r]);
+        nbr_m1[5] = Traits::shr1(sc_cur_m1[r - 1]);
+        nbr_m1[6] = sc_cur_m1[r - 1];
+        nbr_m1[7] = Traits::shl1(sc_cur_m1[r - 1]);
+
+        nbr_m0[0] = ~Traits::shr1(sc_cur_k1[r + 1]);
+        nbr_m0[1] = ~sc_cur_k1[r + 1];
+        nbr_m0[2] = ~Traits::shl1(sc_cur_k1[r + 1]);
+        nbr_m0[3] = ~Traits::shr1(sc_cur_k1[r]);
+        nbr_m0[4] = ~Traits::shl1(sc_cur_k1[r]);
+        nbr_m0[5] = ~Traits::shr1(sc_cur_k1[r - 1]);
+        nbr_m0[6] = ~sc_cur_k1[r - 1];
+        nbr_m0[7] = ~Traits::shl1(sc_cur_k1[r - 1]);
+
+        Word match[16];
+        Word any_m = Traits::zero();
+        for (uint8_t i = 0; i < g.count; ++i) {
+            uint8_t mask = g.masks[i];
+            Word p01 = ((mask & 1u) ? nbr_m1[0] : nbr_m0[0]) & ((mask & 2u) ? nbr_m1[1] : nbr_m0[1]);
+            Word p23 = ((mask & 4u) ? nbr_m1[2] : nbr_m0[2]) & ((mask & 8u) ? nbr_m1[3] : nbr_m0[3]);
+            Word p45 = ((mask & 16u) ? nbr_m1[4] : nbr_m0[4]) & ((mask & 32u) ? nbr_m1[5] : nbr_m0[5]);
+            Word p67 = ((mask & 64u) ? nbr_m1[6] : nbr_m0[6]) & ((mask & 128u) ? nbr_m1[7] : nbr_m0[7]);
+            match[i] = (p01 & p23) & (p45 & p67);
+            any_m |= match[i];
+        }
+
+        Word can_min = any_m;
+        Word can_maj = Traits::zero();
+        if (Traits::any(need_maj)) {
+            Word ge[17];
+            ge[1] = any_m;
+            if (g.count == 2) {
+                ge[2] = match[0] & match[1];
+            } else if (g.count == 3) {
+                Word a = match[0] | match[1], b = match[0] & match[1];
+                ge[2] = b | (a & match[2]);
+                ge[3] = b & match[2];
+            } else if (g.count == 4) {
+                Word aob = match[0] | match[1], ab = match[0] & match[1];
+                Word cod = match[2] | match[3], cd = match[2] & match[3];
+                ge[2] = ab | cd | (aob & cod);
+                ge[3] = (ab & cod) | (cd & aob);
+                ge[4] = ab & cd;
+            } else if (g.count >= 5) {
+                Word b0 = Traits::zero(), b1 = Traits::zero();
+                Word b2 = Traits::zero(), b3 = Traits::zero(), b4 = Traits::zero();
+                for (uint8_t i = 0; i < g.count; ++i) {
+                    Word x = match[i];
+                    Word c0 = b0 & x; b0 ^= x;
+                    Word c1 = b1 & c0; b1 ^= c0;
+                    Word c2 = b2 & c1; b2 ^= c1;
+                    Word c3 = b3 & c2; b3 ^= c2;
+                    b4 ^= c3;
+                }
+                Word n_b0 = ~b0, n_b1 = ~b1, n_b2 = ~b2, n_b3 = ~b3, n_b4 = ~b4;
+                Word eq_t[17];
+                for (uint8_t t = 2; t <= g.count; ++t) {
+                    eq_t[t] = ((t & 1u) ? b0 : n_b0) & ((t & 2u) ? b1 : n_b1) &
+                              ((t & 4u) ? b2 : n_b2) & ((t & 8u) ? b3 : n_b3) &
+                              ((t & 16u) ? b4 : n_b4);
+                }
+                ge[g.count] = eq_t[g.count];
+                for (int t = static_cast<int>(g.count) - 1; t >= 2; --t) {
+                    ge[t] = ge[t + 1] | eq_t[t];
+                }
+            }
+            Word mn_eq_k = ml[g.k] & ((g.k > 0) ? ~ml[g.k - 1] : all_ones);
+            Word mx_eq_k = mg[g.k] & ((g.k < 8) ? ~mg[g.k + 1] : all_ones);
+            Word forced_all_min = (mn_eq_k | mx_eq_k) & ge[1];
+            for (uint8_t pi = 0; pi < g.num_t_pairs; ++pi) {
+                const auto& tp = g.t_pairs[pi];
+                Word eq_mn = ml[tp.mn] & ((tp.mn > 0) ? ~ml[tp.mn - 1] : all_ones);
+                Word eq_mx = mg[tp.mx] & ((tp.mx < 8) ? ~mg[tp.mx + 1] : all_ones);
+                forced_all_min |= eq_mn & eq_mx & ge[tp.t];
+            }
+            can_maj = in_k & ~forced_all_min;
+        }
+
+        Word can_1_k = g.minority_is_1 ? can_min : can_maj;
+        Word can_0_k = g.minority_is_1 ? can_maj : can_min;
+        if (g.center == 0) {
+            can_b1 |= can_1_k;
+            can_b0 |= can_0_k;
+        } else {
+            can_s1 |= can_1_k;
+            can_s0 |= can_0_k;
+        }
+    }
+
+    void eval_split_one_group(int r,
+                                              const SplitGroup& g,
+                                              const Word* ml,
+                                              const Word* mg,
+                                              Word in_k,
+                                              Word need_any,
+                                              Word need_maj,
+                                              Word& can_b1,
+                                              Word& can_b0,
+                                              Word& can_s1,
+                                              Word& can_s0) const {
+        const Word all_ones = Traits::ones();
+        if (Traits::le2(need_any) && g.count <= 8) {
+            Word mn_eq_k = ml[g.k] & ((g.k > 0) ? ~ml[g.k - 1] : all_ones);
+            Word mx_eq_k = mg[g.k] & ((g.k < 8) ? ~mg[g.k + 1] : all_ones);
+            Word eq_k_1 = mn_eq_k | mx_eq_k;
+            Word rem = need_any;
+            while (Traits::any(rem)) {
+                int c = Traits::ctz(rem);
+                Word b = Traits::bit(c);
+                rem &= ~b;
+                uint16_t m1_bot = Traits::extract_3bits(sc_cur_m1[r + 1], c);
+                uint16_t m1_top = Traits::extract_3bits(sc_cur_m1[r - 1], c);
+                uint16_t m1_mid = Traits::extract_3bits(sc_cur_m1[r], c);
+                uint16_t m0_bot = Traits::extract_3bits(sc_cur_m0[r + 1], c);
+                uint16_t m0_top = Traits::extract_3bits(sc_cur_m0[r - 1], c);
+                uint16_t m0_mid = Traits::extract_3bits(sc_cur_m0[r], c);
+                uint8_t m1_8 = static_cast<uint8_t>(m1_bot | (m1_top << 3) | ((m1_mid & 1u) << 6) | ((m1_mid & 4u) << 5));
+                uint8_t m0_8 = static_cast<uint8_t>(m0_bot | (m0_top << 3) | ((m0_mid & 1u) << 6) | ((m0_mid & 4u) << 5));
+                int match_cnt = 0;
+                for (uint8_t i = 0; i < g.count; ++i) {
+                    uint8_t M = g.fast_masks[i];
+                    if (((M & ~m1_8) | ((M ^ 0xFFu) & ~m0_8)) == 0) {
+                        ++match_cnt;
+                        if (!Traits::any(need_maj & b)) break;
+                    }
+                }
+                bool can_min_b = (match_cnt >= 1);
+                bool can_maj_b = false;
+                if (Traits::any(need_maj & b)) {
+                    if (!can_min_b) {
+                        can_maj_b = true;
+                    } else if (!Traits::any(eq_k_1 & b)) {
+                        bool all_min = false;
+                        for (uint8_t pi = 0; pi < g.num_t_pairs; ++pi) {
+                            const auto& tp = g.t_pairs[pi];
+                            if (match_cnt >= tp.t) {
+                                Word eq_mn = ml[tp.mn] & ((tp.mn > 0) ? ~ml[tp.mn - 1] : all_ones);
+                                Word eq_mx = mg[tp.mx] & ((tp.mx < 8) ? ~mg[tp.mx + 1] : all_ones);
+                                if (Traits::any(eq_mn & eq_mx & b)) {
+                                    all_min = true;
+                                    break;
+                                }
+                            }
+                        }
+                        can_maj_b = !all_min;
+                    }
+                }
+                bool c1 = g.minority_is_1 ? can_min_b : can_maj_b;
+                bool c0 = g.minority_is_1 ? can_maj_b : can_min_b;
+                if (g.center == 0) {
+                    if (c1) can_b1 |= b;
+                    if (c0) can_b0 |= b;
+                } else {
+                    if (c1) can_s1 |= b;
+                    if (c0) can_s0 |= b;
+                }
+            }
+            return;
+        }
+        eval_split_group_wide(r, g, ml, mg, in_k, need_maj, can_b1, can_b0, can_s1, can_s0);
+    }
+
+    [[gnu::noinline]] void eval_split_groups_row(int r,
+                                               const Word* ml,
+                                               const Word* mg,
+                                               Word h,
+                                               Word& can_b1,
+                                               Word& can_b0,
+                                               Word& can_s1,
+                                               Word& can_s0) const {
+        for (const auto& g : shared.accel.groups) {
+            Word in_k = mg[g.k] & ml[g.k];
+            Word active_c = (g.center == 0) ? sc_cur_m0[r] : sc_cur_m1[r];
+            Word grp_h = h & in_k & active_c;
+            Word cur_can1 = (g.center == 0) ? can_b1 : can_s1;
+            Word cur_can0 = (g.center == 0) ? can_b0 : can_s0;
+            Word need_min = grp_h & ~(g.minority_is_1 ? cur_can1 : cur_can0);
+            Word need_maj = grp_h & ~(g.minority_is_1 ? cur_can0 : cur_can1);
+            Word need_any = need_min | need_maj;
+            if (!Traits::any(need_any)) continue;
+            eval_split_one_group(r, g, ml, mg, in_k, need_any, need_maj, can_b1, can_b0, can_s1, can_s0);
+        }
+    }
+
+    [[gnu::noinline]] void eval_tri_fallback_row(int r,
+                                               const Word* ml,
+                                               const Word* mg,
+                                               Word h,
+                                               const uint64_t* tri_ac,
+                                               Word& om1,
+                                               Word& om0) const {
+        const auto& accel = shared.accel;
+        Word need_fb_b = Traits::zero(), need_fb_s = Traits::zero();
+        for (int k = 0; k < 9; ++k) {
+            if ((accel.tri_fb_b >> k) & 1u) need_fb_b |= (mg[k] & ml[k]);
+            if ((accel.tri_fb_s >> k) & 1u) need_fb_s |= (mg[k] & ml[k]);
+        }
+        Word need_tri = ((sc_cur_m0[r] & need_fb_b) | (sc_cur_m1[r] & need_fb_s)) & h;
+        while (Traits::any(need_tri)) {
+            int c = Traits::ctz(need_tri);
+            Word b = Traits::bit(c);
+            need_tri &= ~b;
+            uint16_t m1 = extract_9bits<N>(sc_cur_m1.data(), r, c);
+            uint16_t m0 = extract_9bits<N>(sc_cur_m0.data(), r, c);
+            uint64_t ac = tri_ac[(static_cast<size_t>(m1) << 9) | static_cast<size_t>(m0)];
+            if (ac & 1ULL) om1 |= b; else om1 &= ~b;
+            if (ac & 2ULL) om0 |= b; else om0 &= ~b;
+        }
+    }
+
     // Evaluate wavefront for gen -> gen+1 strictly on active row band!
     // Returns false on immediate consistency/size prune.
     bool evaluate_wavefront(int gen,
                             int& out_rmin,
                             int& out_rmax,
                             int& out_chg_rmin,
-                            int& out_chg_rmax) {
+                            int& out_chg_rmax,
+                            int& out_tier1_r,
+                            int& out_tier1_c) {
         const auto& prev_chg = changed_hist[gen];
         int p_rmin = chg_rmin[gen];
         int p_rmax = chg_rmax[gen];
 
         int band_r0 = std::max(1, std::min(p_rmin - 1, dc_rmin));
         int band_r1 = std::min(H - 2, std::max(p_rmax + 1, dc_rmax));
+
+        out_tier1_r = -1;
+        out_tier1_c = -1;
 
         if (band_r1 < band_r0) {
             out_rmin = H;
@@ -1513,56 +2064,63 @@ public:
 
         const int er0 = std::max(0, rmin - 1);
         const int er1 = std::min(H - 1, rmax + 1);
+        Word* k_h1 = sc_k_h1.data();
+        Word* k_h0 = sc_k_h0.data();
+        Word* m_h1 = sc_m_h1.data();
+        Word* m_h0 = sc_m_h0.data();
         for (int r = er0; r <= er1; ++r) {
             Word pc = (r >= p_rmin && r <= p_rmax) ? prev_chg[r] : Traits::zero();
             Word m1 = bg_may1[r] ^ pc;
             Word m0 = bg_may0[r] ^ pc;
+            Word k1 = m1 & ~m0;
             sc_cur_m1[r] = m1;
             sc_cur_m0[r] = m0;
-            sc_cur_k1[r] = m1 & ~m0;
-            sc_next_chg[r] = Traits::zero();
-            sc_unresolved[r] = Traits::zero();
-            sc_unk_known_out[r] = Traits::zero();
+            sc_cur_k1[r] = k1;
+
+            Word ka = Traits::shl1(k1), kc = Traits::shr1(k1);
+            Word kab = ka ^ k1;
+            k_h0[r] = kab ^ kc;
+            k_h1[r] = (ka & k1) | (kc & kab);
+
+            Word ma = Traits::shl1(m1), mc = Traits::shr1(m1);
+            Word mab = ma ^ m1;
+            m_h0[r] = mab ^ mc;
+            m_h1[r] = (ma & m1) | (mc & mab);
         }
 
+        auto sum8_cached = [](const Word* h1, const Word* h0, const Word* pl, int rr,
+                              Word& s3, Word& s2, Word& s1, Word& s0) {
+            Word t0 = h0[rr - 1], t1 = h1[rr - 1];
+            Word b0 = h0[rr + 1], b1 = h1[rr + 1];
+            Word l = Traits::shl1(pl[rr]), r_ = Traits::shr1(pl[rr]);
+            Word m0 = l ^ r_, m1 = l & r_;
+            Word tb0 = t0 ^ b0;
+            s0 = tb0 ^ m0;
+            Word c1 = (t0 & b0) | (m0 & tb0);
+            Word u1 = t1 ^ b1, c2a = t1 & b1;
+            Word v1 = m1 ^ c1, c2b = m1 & c1;
+            s1 = u1 ^ v1;
+            Word c2c = u1 & v1;
+            Word uv2 = c2a ^ c2b;
+            s2 = uv2 ^ c2c;
+            s3 = (c2a & c2b) | (c2c & uv2);
+        };
+
+        int cnt = 0;
+        int chg_minr = H, chg_maxr = -1;
+        int cminr = H, cmaxr = -1;
+        Word or_cols = Traits::zero();
+
         const RuleKind rkind = shared.rule->kind;
-        const uint64_t* tri_ac = shared.tri->tri_ac.data();
-
         if (rkind == RuleKind::B3S23) {
-            // Cache 3-bit horizontal sums over [er0..er1] to cut row_sum3 work by 3x
-            Word k_h1[N], k_h0[N], m_h1[N], m_h0[N];
-            for (int r = er0; r <= er1; ++r) {
-                Word ka = Traits::shl1(sc_cur_k1[r]), kb = sc_cur_k1[r], kc = Traits::shr1(sc_cur_k1[r]);
-                Word kab = ka ^ kb;
-                k_h0[r] = kab ^ kc;
-                k_h1[r] = (ka & kb) | (kc & kab);
-
-                Word ma = Traits::shl1(sc_cur_m1[r]), mb = sc_cur_m1[r], mc = Traits::shr1(sc_cur_m1[r]);
-                Word mab = ma ^ mb;
-                m_h0[r] = mab ^ mc;
-                m_h1[r] = (ma & mb) | (mc & mab);
-            }
             for (int r = rmin; r <= rmax; ++r) {
                 Word h = sc_horizon[r];
-                if (!Traits::any(h)) continue;
-
-                auto sum8_cached = [](const Word* h1, const Word* h0, const Word* pl, int rr,
-                                      Word& s3, Word& s2, Word& s1, Word& s0) {
-                    Word t0 = h0[rr - 1], t1 = h1[rr - 1];
-                    Word b0 = h0[rr + 1], b1 = h1[rr + 1];
-                    Word l = Traits::shl1(pl[rr]), r_ = Traits::shr1(pl[rr]);
-                    Word m0 = l ^ r_, m1 = l & r_;
-                    Word tb0 = t0 ^ b0;
-                    s0 = tb0 ^ m0;
-                    Word c1 = (t0 & b0) | (m0 & tb0);
-                    Word u1 = t1 ^ b1, c2a = t1 & b1;
-                    Word v1 = m1 ^ c1, c2b = m1 & c1;
-                    s1 = u1 ^ v1;
-                    Word c2c = u1 & v1;
-                    Word uv2 = c2a ^ c2b;
-                    s2 = uv2 ^ c2c;
-                    s3 = (c2a & c2b) | (c2c & uv2);
-                };
+                if (!Traits::any(h)) {
+                    sc_next_chg[r] = Traits::zero();
+                    sc_unresolved[r] = Traits::zero();
+                    sc_unk_known_out[r] = Traits::zero();
+                    continue;
+                }
 
                 Word mn3, mn2, mn1, mn0;
                 Word mx3, mx2, mx1, mx0;
@@ -1599,51 +2157,124 @@ public:
 
                 sc_next_chg[r] = chg_r;
                 sc_unresolved[r] = h & ~both_known;
-                sc_unk_known_out[r] = out_known & ~bg_k;
+                Word uk = out_known & ~bg_k;
+                sc_unk_known_out[r] = uk;
+                if (out_tier1_r < 0 && Traits::any(uk)) {
+                    out_tier1_r = r;
+                    out_tier1_c = Traits::ctz(uk);
+                }
+                if (Traits::any(chg_r)) {
+                    cminr = std::min(cminr, r);
+                    cmaxr = r;
+                    Word cr = chg_r & ~dont_count[r];
+                    if (Traits::any(cr)) {
+                        cnt += Traits::popcnt(cr);
+                        chg_minr = std::min(chg_minr, r);
+                        chg_maxr = r;
+                        or_cols |= cr;
+                    }
+                }
             }
-        } else if (rkind == RuleKind::TotalisticBS) {
-            const uint32_t bmask = shared.rule->birth_mask;
-            const uint32_t smask = shared.rule->surv_mask;
+        } else {
+            const auto& accel = shared.accel;
+            const uint64_t* tri_ac = shared.tri->tri_ac.data();
+            const Word all_ones = Traits::ones();
+            const bool has_splits = accel.has_splits;
+            const bool has_tri_fb = accel.has_tri_fallback;
+
             for (int r = rmin; r <= rmax; ++r) {
                 Word h = sc_horizon[r];
-                if (!Traits::any(h)) continue;
+                if (!Traits::any(h)) {
+                    sc_next_chg[r] = Traits::zero();
+                    sc_unresolved[r] = Traits::zero();
+                    sc_unk_known_out[r] = Traits::zero();
+                    continue;
+                }
 
                 Word mn3, mn2, mn1, mn0;
                 Word mx3, mx2, mx1, mx0;
-                neighbor_popcount_8(sc_cur_k1.data(), r, mn3, mn2, mn1, mn0);
-                neighbor_popcount_8(sc_cur_m1.data(), r, mx3, mx2, mx1, mx0);
+                sum8_cached(k_h1, k_h0, sc_cur_k1.data(), r, mn3, mn2, mn1, mn0);
+                sum8_cached(m_h1, m_h0, sc_cur_m1.data(), r, mx3, mx2, mx1, mx0);
 
-                Word min_le[9], max_ge[9], mn_eq[9], mx_eq[9];
-                for (int k = 0; k < 9; ++k) {
-                    Word m_b0 = (k & 1) ? mn0 : ~mn0;
-                    Word m_b1 = (k & 2) ? mn1 : ~mn1;
-                    Word m_b2 = (k & 4) ? mn2 : ~mn2;
-                    Word m_b3 = (k & 8) ? mn3 : ~mn3;
-                    mn_eq[k] = m_b0 & m_b1 & m_b2 & m_b3;
+                Word n_mn3 = ~mn3, n_mn2 = ~mn2, n_mn1 = ~mn1, n_mn0 = ~mn0;
+                Word ml[9];
+                ml[0] = n_mn3 & n_mn2 & n_mn1 & n_mn0;
+                ml[1] = n_mn3 & n_mn2 & n_mn1;
+                ml[2] = n_mn3 & n_mn2 & (n_mn1 | n_mn0);
+                ml[3] = n_mn3 & n_mn2;
+                ml[4] = n_mn3 & (n_mn2 | (n_mn1 & n_mn0));
+                ml[5] = n_mn3 & (n_mn2 | n_mn1);
+                ml[6] = n_mn3 & (n_mn2 | n_mn1 | n_mn0);
+                ml[7] = n_mn3;
+                ml[8] = all_ones;
 
-                    Word x_b0 = (k & 1) ? mx0 : ~mx0;
-                    Word x_b1 = (k & 2) ? mx1 : ~mx1;
-                    Word x_b2 = (k & 4) ? mx2 : ~mx2;
-                    Word x_b3 = (k & 8) ? mx3 : ~mx3;
-                    mx_eq[k] = x_b0 & x_b1 & x_b2 & x_b3;
-                }
-                min_le[0] = mn_eq[0];
-                for (int k = 1; k < 9; ++k) min_le[k] = min_le[k - 1] | mn_eq[k];
-                max_ge[8] = mx_eq[8];
-                for (int k = 7; k >= 0; --k) max_ge[k] = max_ge[k + 1] | mx_eq[k];
+                Word mg[9];
+                mg[0] = all_ones;
+                mg[1] = mx3 | mx2 | mx1 | mx0;
+                mg[2] = mx3 | mx2 | mx1;
+                mg[3] = mx3 | mx2 | (mx1 & mx0);
+                mg[4] = mx3 | mx2;
+                mg[5] = mx3 | (mx2 & (mx1 | mx0));
+                mg[6] = mx3 | (mx2 & mx1);
+                mg[7] = mx3 | (mx2 & mx1 & mx0);
+                mg[8] = mx3;
 
-                Word can_b1 = Traits::zero(), can_b0 = Traits::zero();
-                Word can_s1 = Traits::zero(), can_s0 = Traits::zero();
-                for (int k = 0; k < 9; ++k) {
-                    Word in_rng = min_le[k] & max_ge[k];
-                    if ((bmask >> k) & 1u) can_b1 |= in_rng;
-                    else can_b0 |= in_rng;
-                    if ((smask >> k) & 1u) can_s1 |= in_rng;
-                    else can_s0 |= in_rng;
+                auto eval_iv = [&](const std::array<RuleInterval, 5>& iv, uint8_t n) -> Word {
+                    Word res = Traits::zero();
+                    for (uint8_t i = 0; i < n; ++i) {
+                        res |= mg[iv[i].lo] & ml[iv[i].hi];
+                    }
+                    return res;
+                };
+
+                Word can_b1 = eval_iv(accel.iv_b1, accel.n_b1);
+                Word can_b0 = eval_iv(accel.iv_b0, accel.n_b0);
+                Word can_s1 = eval_iv(accel.iv_s1, accel.n_s1);
+                Word can_s0 = eval_iv(accel.iv_s0, accel.n_s0);
+
+                if (has_splits) {
+                    const auto* gptr = accel.groups.data();
+                    const size_t ng = accel.groups.size();
+                    if (ng == 1) {
+                        const auto& g = gptr[0];
+                        Word in_k = mg[g.k] & ml[g.k];
+                        Word active_c = (g.center == 0) ? sc_cur_m0[r] : sc_cur_m1[r];
+                        Word grp_h = h & in_k & active_c;
+                        Word cur_can1 = (g.center == 0) ? can_b1 : can_s1;
+                        Word cur_can0 = (g.center == 0) ? can_b0 : can_s0;
+                        Word need_min = grp_h & ~(g.minority_is_1 ? cur_can1 : cur_can0);
+                        Word need_maj = grp_h & ~(g.minority_is_1 ? cur_can0 : cur_can1);
+                        Word need_any = need_min | need_maj;
+                        if (Traits::any(need_any)) {
+                            eval_split_one_group(r, g, ml, mg, in_k, need_any, need_maj, can_b1, can_b0, can_s1, can_s0);
+                        }
+                    } else {
+                        bool any_need = false;
+                        for (size_t gi = 0; gi < ng; ++gi) {
+                            const auto& g = gptr[gi];
+                            Word in_k = mg[g.k] & ml[g.k];
+                            Word active_c = (g.center == 0) ? sc_cur_m0[r] : sc_cur_m1[r];
+                            Word grp_h = h & in_k & active_c;
+                            Word cur_can1 = (g.center == 0) ? can_b1 : can_s1;
+                            Word cur_can0 = (g.center == 0) ? can_b0 : can_s0;
+                            Word need = grp_h & (~cur_can1 | ~cur_can0);
+                            if (Traits::any(need)) {
+                                any_need = true;
+                                break;
+                            }
+                        }
+                        if (any_need) {
+                            eval_split_groups_row(r, ml, mg, h, can_b1, can_b0, can_s1, can_s0);
+                        }
+                    }
                 }
 
                 Word om1 = ((sc_cur_m0[r] & can_b1) | (sc_cur_m1[r] & can_s1)) & h;
                 Word om0 = ((sc_cur_m0[r] & can_b0) | (sc_cur_m1[r] & can_s0)) & h;
+
+                if (has_tri_fb) {
+                    eval_tri_fallback_row(r, ml, mg, h, tri_ac, om1, om0);
+                }
 
                 Word confl = (~(om1 | om0)) & h;
                 if (Traits::any(confl)) {
@@ -1663,95 +2294,44 @@ public:
 
                 sc_next_chg[r] = chg_r;
                 sc_unresolved[r] = h & ~both_known;
-                sc_unk_known_out[r] = out_known & ~bg_k;
-            }
-        } else {
-            for (int r = rmin; r <= rmax; ++r) {
-                Word h = sc_horizon[r];
-                while (Traits::any(h)) {
-                    int c = Traits::ctz(h);
-                    h &= ~Traits::bit(c);
-                    uint16_t m1 = extract_9bits<N>(sc_cur_m1.data(), r, c);
-                    uint16_t m0 = extract_9bits<N>(sc_cur_m0.data(), r, c);
-                    uint64_t ac = tri_ac[(static_cast<size_t>(m1) << 9) | static_cast<size_t>(m0)];
-                    bool om1 = (ac & 1ULL) != 0;
-                    bool om0 = (ac & 2ULL) != 0;
-                    if (!om1 && !om0) {
-                        ++local_prunes_cons;
-                        return false;
-                    }
-                    bool bg_k = is_bg_known(r, c);
-                    if (om1 != om0) {
-                        uint8_t out_v = om1 ? 1 : 0;
-                        if (bg_k) {
-                            if (out_v != bg_val(r, c)) {
-                                if (Traits::test_bit(dont_change[r], c)) {
-                                    ++local_prunes_cons;
-                                    return false;
-                                }
-                                Traits::set_bit(sc_next_chg[r], c);
-                            }
-                        } else {
-                            Traits::set_bit(sc_unresolved[r], c);
-                            Traits::set_bit(sc_unk_known_out[r], c);
-                        }
-                    } else {
-                        Traits::set_bit(sc_unresolved[r], c);
-                        if (bg_k && Traits::test_bit(dont_change[r], c)) {
-                            uint8_t target = static_cast<uint8_t>(bg_val(r, c));
-                            if ((target == 1 && ((ac >> 2) & 1ULL)) ||
-                                (target == 0 && ((ac >> 3) & 1ULL))) {
-                                ++local_prunes_cons;
-                                return false;
-                            }
-                        }
+                Word uk = out_known & ~bg_k;
+                sc_unk_known_out[r] = uk;
+                if (out_tier1_r < 0 && Traits::any(uk)) {
+                    out_tier1_r = r;
+                    out_tier1_c = Traits::ctz(uk);
+                }
+                if (Traits::any(chg_r)) {
+                    cminr = std::min(cminr, r);
+                    cmaxr = r;
+                    Word cr = chg_r & ~dont_count[r];
+                    if (Traits::any(cr)) {
+                        cnt += Traits::popcnt(cr);
+                        chg_minr = std::min(chg_minr, r);
+                        chg_maxr = r;
+                        or_cols |= cr;
                     }
                 }
             }
         }
 
-        return check_changed_bounds(gen + 1, rmin, rmax, out_chg_rmin, out_chg_rmax);
-    }
-
-    bool check_changed_bounds(int next_gen, int rmin, int rmax, int& out_chg_rmin, int& out_chg_rmax) {
-        const auto& req = shared.setup.req_chg_count;
-        int cnt = 0;
-        int minr = H, maxr = -1;
-        int cminr = H, cmaxr = -1;
-        Word or_cols = Traits::zero();
-
-        for (int r = rmin; r <= rmax; ++r) {
-            Word chg_r = sc_next_chg[r];
-            if (Traits::any(chg_r)) {
-                cminr = std::min(cminr, r);
-                cmaxr = r;
-                Word cr = chg_r & ~dont_count[r];
-                if (Traits::any(cr)) {
-                    cnt += Traits::popcnt(cr);
-                    minr = std::min(minr, r);
-                    maxr = r;
-                    or_cols |= cr;
-                }
-            }
-        }
         out_chg_rmin = cminr;
         out_chg_rmax = cmaxr;
 
-        if (next_gen >= static_cast<int>(req.size())) {
+        if (gen + 1 >= static_cast<int>(shared.setup.req_chg_count.size())) {
             if (cnt > shared.setup.max_changed) {
                 ++local_prunes_changed;
                 return false;
             }
-            if (maxr >= minr) {
-                int h = maxr - minr + 1;
-                if (h > shared.setup.max_height) {
+            if (chg_maxr >= chg_minr) {
+                int bh = chg_maxr - chg_minr + 1;
+                if (bh > shared.setup.max_height) {
                     ++local_prunes_changed;
                     return false;
                 }
                 int minc = Traits::ctz(or_cols);
                 int maxc = (N - 1) - Traits::clz(or_cols);
-                int w = maxc - minc + 1;
-                if (w > shared.setup.max_width) {
+                int bw = maxc - minc + 1;
+                if (bw > shared.setup.max_width) {
                     ++local_prunes_changed;
                     return false;
                 }
@@ -1761,7 +2341,7 @@ public:
     }
 
     // 4-Tier Bitmask MRV Branching (zero sorting):
-    // 1) Unresolved cells with known output (just need bg[r][c])
+    // 1) Unresolved cells with known output (handled inline in evaluate_wavefront via out_tier1_r/c)
     // 2) Unresolved cells with 1 unknown neighbor (immediate resolution!)
     // 3) Unknown neighbors ranked by active/unresolved density (>=3, 2, 1, 0) via CSA + tzcnt.
     bool pick_branch_cell(int gen,
@@ -1771,33 +2351,49 @@ public:
                           int& out_c) {
         if (rmax < rmin) return false;
 
-        for (int r = rmin; r <= rmax; ++r) {
-            Word w = sc_unk_known_out[r] & bg_may1[r] & bg_may0[r];
-            if (Traits::any(w)) {
-                out_r = r;
-                out_c = Traits::ctz(w);
-                return true;
-            }
-        }
-
         const int cr0 = std::max(1, rmin - 1);
         const int cr1 = std::min(H - 2, rmax + 1);
         const int er0 = std::max(0, cr0 - 1);
         const int er1 = std::min(H - 1, cr1 + 1);
 
         bool any_unres = false;
+        Word* uk_h0 = sc_k_h0.data();
+        Word* uk_h1 = sc_k_h1.data();
         for (int r = er0; r <= er1; ++r) {
-            sc_bg_unk[r] = bg_may1[r] & bg_may0[r];
+            Word bu = bg_may1[r] & bg_may0[r];
+            sc_bg_unk[r] = bu;
+            Word ba = Traits::shl1(bu), bc = Traits::shr1(bu);
+            Word bab = ba ^ bu;
+            uk_h0[r] = bab ^ bc;
+            uk_h1[r] = (ba & bu) | (bc & bab);
             if (r >= rmin && r <= rmax && Traits::any(sc_unresolved[r])) any_unres = true;
         }
         if (!any_unres) return false;
+
+        auto sum8_local = [](const Word* h1, const Word* h0, const Word* pl, int rr,
+                             Word& s3, Word& s2, Word& s1, Word& s0) {
+            Word t0 = h0[rr - 1], t1 = h1[rr - 1];
+            Word b0 = h0[rr + 1], b1 = h1[rr + 1];
+            Word l = Traits::shl1(pl[rr]), r_ = Traits::shr1(pl[rr]);
+            Word m0 = l ^ r_, m1 = l & r_;
+            Word tb0 = t0 ^ b0;
+            s0 = tb0 ^ m0;
+            Word c1 = (t0 & b0) | (m0 & tb0);
+            Word u1 = t1 ^ b1, c2a = t1 & b1;
+            Word v1 = m1 ^ c1, c2b = m1 & c1;
+            s1 = u1 ^ v1;
+            Word c2c = u1 & v1;
+            Word uv2 = c2a ^ c2b;
+            s2 = uv2 ^ c2c;
+            s3 = (c2a & c2b) | (c2c & uv2);
+        };
 
         // Check for any unresolved cell with only 1 unknown neighbor in 3x3
         for (int r = rmin; r <= rmax; ++r) {
             Word un = sc_unresolved[r];
             if (!Traits::any(un)) continue;
             Word s3, s2, s1, s0;
-            neighbor_popcount_8(sc_bg_unk.data(), r, s3, s2, s1, s0);
+            sum8_local(uk_h1, uk_h0, sc_bg_unk.data(), r, s3, s2, s1, s0);
             // Total unknown in 3x3 <= 1: (8-nbr == 0) or (8-nbr == 1 && center known)
             Word le1 = un & ~s3 & ~s2 & ~s1 & (~s0 | ~sc_bg_unk[r]);
             if (Traits::any(le1)) {
@@ -1831,10 +2427,17 @@ public:
 
         const int p_rmin = chg_rmin[gen];
         const int p_rmax = chg_rmax[gen];
+        Word* sg_h0 = sc_m_h0.data();
+        Word* sg_h1 = sc_m_h1.data();
         for (int r = er0; r <= er1; ++r) {
             Word u = (r >= rmin && r <= rmax) ? sc_unresolved[r] : Traits::zero();
             Word c = (r >= p_rmin && r <= p_rmax) ? changed_hist[gen][r] : Traits::zero();
-            sc_sig[r] = u | c;
+            Word sg = u | c;
+            sc_sig[r] = sg;
+            Word sa = Traits::shl1(sg), sc_ = Traits::shr1(sg);
+            Word sab = sa ^ sg;
+            sg_h0[r] = sab ^ sc_;
+            sg_h1[r] = (sa & sg) | (sc_ & sab);
         }
 
         int best_r[4] = {-1, -1, -1, -1};
@@ -1843,7 +2446,7 @@ public:
             Word cu = sc_cand_unk[r];
             if (!Traits::any(cu)) continue;
             Word s3, s2, s1, s0;
-            neighbor_popcount_8(sc_sig.data(), r, s3, s2, s1, s0);
+            sum8_local(sg_h1, sg_h0, sc_sig.data(), r, s3, s2, s1, s0);
             Word ge3 = cu & (s3 | s2 | (s1 & s0));
             if (Traits::any(ge3)) {
                 out_r = r;
@@ -1957,10 +2560,16 @@ public:
             }
         }
 
+        if (!local_seen_reactions.insert(rhash).second) return;
+        if (shared.cfg->max_outcomes > 0 &&
+            shared.emitted_count.load(std::memory_order_relaxed) >= shared.cfg->max_outcomes) {
+            return;
+        }
         {
             std::lock_guard<std::mutex> lk(shared.out_mtx);
             if (!shared.seen_reactions.insert(rhash).second) return;
         }
+        ++local_outcomes;
 
         SharedDrifterOutcome out;
         out.reaction_hash = rhash;
@@ -2228,8 +2837,17 @@ public:
         return rec;
     }
 
-    inline bool should_stop() const {
+    inline bool should_stop() {
         if (shared.stop.load(std::memory_order_relaxed)) return true;
+        if (enable_restarts && local_nodes >= slice_end_nodes) {
+            if (local_outcomes >= last_local_outcomes + 10) {
+                last_local_outcomes = local_outcomes;
+                slice_end_nodes = local_nodes + 524288ULL;
+            } else {
+                slice_aborted = true;
+                return true;
+            }
+        }
         if (shared.cfg->max_time_sec > 0.0 && (local_nodes & 1023ULL) == 0ULL) {
             auto now = std::chrono::steady_clock::now();
             double elapsed = std::chrono::duration<double>(now - shared.start_time).count();
@@ -2242,16 +2860,83 @@ public:
     }
 
     inline void maybe_donate_work() {
+        if (choices.empty()) return;
+        if (enable_restarts) {
+            if (replay_idx < replay_prefix.size()) return;
+            const uint64_t dnodes = local_nodes - slice_start_nodes;
+            const int nth = shared.num_threads.load(std::memory_order_relaxed);
+            if (nth <= 1) {
+                if (dnodes < 128ULL || (dnodes & 127ULL) != 0ULL) return;
+                if (local_round_donations >= 16 || local_queue.size() >= 24) return;
+                size_t pushed = 0;
+                for (size_t i = replay_prefix.size();
+                     i < choices.size() && pushed < 4 && local_round_donations < 16 && local_queue.size() < 24;
+                     ++i) {
+                    if (!choices[i].tried_second && !choices[i].donated) {
+                        choices[i].donated = true;
+                        std::vector<uint8_t> path;
+                        path.reserve(i + 1);
+                        for (size_t j = 0; j < i; ++j) {
+                            path.push_back(choices[j].active_val);
+                        }
+                        path.push_back(static_cast<uint8_t>(1 - choices[i].first_val));
+                        local_queue.push_back(std::move(path));
+                        ++local_round_donations;
+                        ++pushed;
+                    }
+                }
+                return;
+            }
+
+            int idle = shared.idle_workers.load(std::memory_order_relaxed);
+            if (dnodes != 128ULL && idle <= 0) return;
+            if ((dnodes & 127ULL) != 0ULL) return;
+            size_t cap = static_cast<size_t>(nth) * 16;
+            if (shared.queue_size.load(std::memory_order_relaxed) >= cap) return;
+
+            std::lock_guard<std::mutex> lk(shared.pool_mtx);
+            if (shared.task_queue.size() >= cap || shared.round_donations >= 64) return;
+            bool donated_any = false;
+            size_t pushed = 0;
+            for (size_t i = replay_prefix.size();
+                 i < choices.size() && pushed < 4 && shared.task_queue.size() < cap && shared.round_donations < 64;
+                 ++i) {
+                if (!choices[i].tried_second && !choices[i].donated) {
+                    choices[i].donated = true;
+                    std::vector<uint8_t> path;
+                    path.reserve(i + 1);
+                    for (size_t j = 0; j < i; ++j) {
+                        path.push_back(choices[j].active_val);
+                    }
+                    path.push_back(static_cast<uint8_t>(1 - choices[i].first_val));
+                    shared.task_queue.push_back(std::move(path));
+                    ++shared.round_donations;
+                    ++pushed;
+                    donated_any = true;
+                }
+            }
+            if (donated_any) {
+                shared.queue_size.store(shared.task_queue.size(), std::memory_order_relaxed);
+                shared.pool_cv.notify_all();
+            }
+            return;
+        }
         if (shared.num_threads.load(std::memory_order_relaxed) <= 1) return;
-        if ((local_nodes & 511ULL) != 0ULL) return;
-        if (choices.size() < 2) return;
+        if ((local_nodes & 255ULL) != 0ULL) return;
+        if (choices.empty()) return;
+        int idle = shared.idle_workers.load(std::memory_order_relaxed);
+        if (idle <= 0) return;
+        if (shared.queue_size.load(std::memory_order_relaxed) >= static_cast<size_t>(idle)) return;
 
         std::lock_guard<std::mutex> lk(shared.pool_mtx);
-        size_t want = static_cast<size_t>(shared.num_threads.load(std::memory_order_relaxed)) * 4;
+        int cur_idle = shared.idle_workers.load(std::memory_order_relaxed);
+        if (cur_idle <= 0) return;
+        size_t want = static_cast<size_t>(cur_idle);
         if (shared.task_queue.size() >= want) return;
 
-        // Find shallowest unflipped, undonated choice
-        for (size_t i = 0; i + 1 < choices.size(); ++i) {
+        // Donate shallowest unflipped, undonated choice(s) only for waiting workers
+        bool donated_any = false;
+        for (size_t i = 0; i < choices.size() && shared.task_queue.size() < want; ++i) {
             if (!choices[i].tried_second && !choices[i].donated) {
                 choices[i].donated = true;
                 std::vector<uint8_t> path;
@@ -2261,9 +2946,12 @@ public:
                 }
                 path.push_back(static_cast<uint8_t>(1 - choices[i].first_val));
                 shared.task_queue.push_back(std::move(path));
-                shared.pool_cv.notify_one();
-                break;
+                donated_any = true;
             }
+        }
+        if (donated_any) {
+            shared.queue_size.store(shared.task_queue.size(), std::memory_order_relaxed);
+            shared.pool_cv.notify_all();
         }
     }
 
@@ -2285,10 +2973,12 @@ public:
 
     bool search_dfs_clean(int gen) {
         if ((local_nodes & 63ULL) == 0ULL && should_stop()) return true;
+        if (enable_restarts && shared.exhausted_done.load(std::memory_order_relaxed)) return true;
         ++local_nodes;
         maybe_donate_work();
 
-        const bool check_nogood = (gen >= 2) && (replay_idx >= replay_prefix.size()) && (choices.size() >= 3);
+        const bool use_ng = !enable_restarts || (local_nodes < 16384ULL) || (local_nogood_hits > 0);
+        const bool check_nogood = use_ng && (gen >= 2) && (replay_idx >= replay_prefix.size()) && (choices.size() >= 3);
         uint64_t sig1 = 0, sig2 = 0;
         size_t ng_idx = 0;
         if (check_nogood) {
@@ -2304,16 +2994,16 @@ public:
         bool found_any = false;
         int rmin = H, rmax = -1;
         int next_chg_rmin = H, next_chg_rmax = -1;
+        int br_r = -1, br_c = -1;
 
-        if (!evaluate_wavefront(gen, rmin, rmax, next_chg_rmin, next_chg_rmax)) {
+        if (!evaluate_wavefront(gen, rmin, rmax, next_chg_rmin, next_chg_rmax, br_r, br_c)) {
             if (check_nogood && !should_stop()) {
                 nogood[ng_idx] = NogoodSlot{sig1, sig2};
             }
             return false;
         }
 
-        int br_r = -1, br_c = -1;
-        if (pick_branch_cell(gen, rmin, rmax, br_r, br_c)) {
+        if (br_r >= 0 || pick_branch_cell(gen, rmin, rmax, br_r, br_c)) {
             const bool forced_by_prefix = (replay_idx < replay_prefix.size());
             uint8_t first_v = forced_by_prefix ? replay_prefix[replay_idx++] : pick_branch_val();
             size_t saved_trail = trail.size();
@@ -2336,6 +3026,10 @@ public:
                 ++local_prunes_cons;
             }
             undo_to(saved_trail);
+            if (slice_aborted) {
+                choices.pop_back();
+                return true;
+            }
 
             bool was_donated = choices.back().donated;
             if (!forced_by_prefix && !was_donated && !should_stop()) {
@@ -2347,6 +3041,10 @@ public:
                     ++local_prunes_cons;
                 }
                 undo_to(saved_trail);
+                if (slice_aborted) {
+                    choices.pop_back();
+                    return true;
+                }
             }
             choices.pop_back();
 
@@ -2417,9 +3115,14 @@ public:
             return true;
         }
 
-        if (next_gen >= shared.setup.max_gen) {
-            emit_outcome(next_gen, 0, next_gen, false, false);
-            return true;
+        if (next_gen >= eff_max_gen) {
+            const bool suppress_maxgen = shared.setup.skip_maxgen ||
+                                         (shared.setup.min_period >= 2 && shared.setup.skip_stable && shared.setup.skip_fizzle);
+            if (eff_max_gen >= shared.setup.max_gen && !suppress_maxgen) {
+                emit_outcome(next_gen, 0, next_gen, false, false);
+                return true;
+            }
+            return false;
         }
 
         return search_dfs_clean(next_gen);
@@ -2438,6 +3141,9 @@ template <int N>
 void run_drifter_with_dim(DrifterShared& shared, int H, int W, int shift_r, int shift_c) {
     const int nthreads = std::max(1, shared.cfg->threads);
     shared.num_threads.store(nthreads, std::memory_order_relaxed);
+    const bool use_restarts = !shared.cfg->complete_background &&
+                              (shared.cfg->max_time_sec > 0.0 || shared.cfg->max_outcomes > 0);
+    constexpr uint64_t kRestartSliceNodes = 1572864ULL;
 
     if (nthreads == 1) {
         DrifterWorker<N> worker(shared, H, W, shift_r, shift_c, shared.setup.seed);
@@ -2451,24 +3157,77 @@ void run_drifter_with_dim(DrifterShared& shared, int H, int W, int shift_r, int 
                 if ((req0 >= 0 && cnt0 != req0) || (req0 < 0 && cnt0 == -req0)) ok0 = false;
             }
             if (ok0) {
-                worker.search_from_prefix({});
+                if (!use_restarts) {
+                    worker.search_from_prefix({});
+                } else {
+                    const size_t base_trail = worker.trail.size();
+                    worker.enable_restarts = true;
+                    worker.eff_max_gen = shared.setup.max_gen;
+                    uint64_t cur_slice_nodes = kRestartSliceNodes;
+                    uint64_t round = 0;
+                    size_t round_start_outcomes = 0;
+                    bool any_round_abort = false;
+                    worker.local_round_donations = 0;
+                    worker.local_queue.push_back(std::vector<uint8_t>{});
+                    while (!shared.stop.load(std::memory_order_relaxed)) {
+                        if (worker.local_queue.empty()) {
+                            if (!any_round_abort) {
+                                shared.exhausted_done.store(true, std::memory_order_relaxed);
+                                break;
+                            }
+                            any_round_abort = false;
+                            if (worker.local_outcomes == round_start_outcomes && cur_slice_nodes < (1ULL << 24)) {
+                                cur_slice_nodes <<= 1;
+                            }
+                            round_start_outcomes = worker.local_outcomes;
+                            ++round;
+                            worker.local_round_donations = 0;
+                            uint64_t s = splitmix64(shared.setup.seed ^ (round * 0x9e3779b97f4a7c15ULL));
+                            worker.rng = s ? s : 1;
+                            worker.local_queue.push_back(std::vector<uint8_t>{});
+                        }
+                        std::vector<uint8_t> task = std::move(worker.local_queue.front());
+                        worker.local_queue.pop_front();
+
+                        worker.undo_to(base_trail);
+                        worker.choices.clear();
+                        worker.slice_aborted = false;
+                        worker.restart_attempt = round;
+                        const uint64_t init_slice = (round == 0 && task.empty()) ? 4194304ULL : cur_slice_nodes;
+                        worker.cur_slice_len = cur_slice_nodes;
+                        worker.slice_start_nodes = worker.local_nodes;
+                        worker.last_local_outcomes = worker.local_outcomes;
+                        worker.slice_end_nodes = worker.local_nodes + init_slice;
+                        worker.search_from_prefix(task);
+                        if (worker.slice_aborted) {
+                            any_round_abort = true;
+                            shared.any_slice_aborted.store(true, std::memory_order_relaxed);
+                        }
+                    }
+                }
             }
         }
         worker.flush_stats();
         return;
     }
 
-    // Multi-threaded work-stealing
+    // Multi-threaded work-stealing (FIFO + bounded slices for --complete 0; LIFO exact for --complete 1)
     {
         std::lock_guard<std::mutex> lk(shared.pool_mtx);
+        shared.restart_slice_nodes = kRestartSliceNodes;
+        shared.restart_round = 0;
+        shared.round_donations = 0;
         shared.task_queue.push_back(std::vector<uint8_t>{});
+        shared.queue_size.store(1, std::memory_order_relaxed);
     }
 
     std::vector<std::thread> threads;
     threads.reserve(static_cast<size_t>(nthreads));
     for (int tid = 0; tid < nthreads; ++tid) {
         threads.emplace_back([&, tid]() {
-            uint64_t tseed = splitmix64(shared.setup.seed + static_cast<uint64_t>(tid) * 0x9e3779b97f4a7c15ULL);
+            uint64_t tseed = (tid == 0)
+                                 ? shared.setup.seed
+                                 : splitmix64(shared.setup.seed + static_cast<uint64_t>(tid) * 0x9e3779b97f4a7c15ULL);
             DrifterWorker<N> worker(shared, H, W, shift_r, shift_c, tseed);
             if (!worker.initialize_board()) {
                 return;
@@ -2480,36 +3239,90 @@ void run_drifter_with_dim(DrifterShared& shared, int H, int W, int shift_r, int 
                 if ((req0 >= 0 && cnt0 != req0) || (req0 < 0 && cnt0 == -req0)) return;
             }
             const size_t base_trail = worker.trail.size();
+            if (use_restarts) {
+                worker.enable_restarts = true;
+                worker.eff_max_gen = shared.setup.max_gen;
+            }
 
             while (!shared.stop.load(std::memory_order_relaxed)) {
                 std::vector<uint8_t> task;
+                uint64_t slice_len = kRestartSliceNodes;
+                uint64_t cur_round = 0;
                 {
                     std::unique_lock<std::mutex> lk(shared.pool_mtx);
+                    shared.idle_workers.fetch_add(1, std::memory_order_relaxed);
                     while (shared.task_queue.empty() && !shared.all_done && !shared.stop.load(std::memory_order_relaxed)) {
                         if (shared.active_workers.load(std::memory_order_relaxed) == 0) {
+                            if (use_restarts && shared.any_slice_aborted.exchange(false, std::memory_order_relaxed)) {
+                                if (shared.emitted_count.load(std::memory_order_relaxed) == 0 &&
+                                    shared.restart_slice_nodes < (1ULL << 24)) {
+                                    shared.restart_slice_nodes <<= 1;
+                                }
+                                ++shared.restart_round;
+                                shared.round_donations = 0;
+                                shared.task_queue.push_back(std::vector<uint8_t>{});
+                                shared.queue_size.store(1, std::memory_order_relaxed);
+                                shared.pool_cv.notify_all();
+                                break;
+                            }
                             shared.all_done = true;
+                            if (use_restarts) shared.exhausted_done.store(true, std::memory_order_relaxed);
                             shared.pool_cv.notify_all();
                             break;
                         }
                         shared.pool_cv.wait(lk);
                     }
+                    shared.idle_workers.fetch_sub(1, std::memory_order_relaxed);
                     if (shared.all_done || shared.stop.load(std::memory_order_relaxed) || shared.task_queue.empty()) {
                         break;
                     }
-                    task = std::move(shared.task_queue.back());
-                    shared.task_queue.pop_back();
+                    if (use_restarts) {
+                        task = std::move(shared.task_queue.front());
+                        shared.task_queue.pop_front();
+                    } else {
+                        task = std::move(shared.task_queue.back());
+                        shared.task_queue.pop_back();
+                    }
+                    slice_len = shared.restart_slice_nodes;
+                    cur_round = shared.restart_round;
+                    shared.queue_size.store(shared.task_queue.size(), std::memory_order_relaxed);
                     shared.active_workers.fetch_add(1, std::memory_order_relaxed);
                 }
 
                 worker.undo_to(base_trail);
                 worker.choices.clear();
+                if (use_restarts) {
+                    worker.slice_aborted = false;
+                    worker.restart_attempt = cur_round;
+                    worker.cur_slice_len = slice_len;
+                    worker.slice_start_nodes = worker.local_nodes;
+                    worker.last_local_outcomes = worker.local_outcomes;
+                    worker.slice_end_nodes = worker.local_nodes + slice_len;
+                    uint64_t s = splitmix64(tseed ^ (cur_round * 0x9e3779b97f4a7c15ULL));
+                    worker.rng = s ? s : 1;
+                }
                 worker.search_from_prefix(task);
 
                 {
                     std::lock_guard<std::mutex> lk(shared.pool_mtx);
+                    if (use_restarts && worker.slice_aborted) {
+                        shared.any_slice_aborted.store(true, std::memory_order_relaxed);
+                    }
                     int rem = shared.active_workers.fetch_sub(1, std::memory_order_relaxed) - 1;
                     if (rem == 0 && shared.task_queue.empty()) {
-                        shared.all_done = true;
+                        if (use_restarts && shared.any_slice_aborted.exchange(false, std::memory_order_relaxed)) {
+                            if (shared.emitted_count.load(std::memory_order_relaxed) == 0 &&
+                                shared.restart_slice_nodes < (1ULL << 24)) {
+                                shared.restart_slice_nodes <<= 1;
+                            }
+                            ++shared.restart_round;
+                            shared.round_donations = 0;
+                            shared.task_queue.push_back(std::vector<uint8_t>{});
+                            shared.queue_size.store(1, std::memory_order_relaxed);
+                        } else {
+                            shared.all_done = true;
+                            if (use_restarts) shared.exhausted_done.store(true, std::memory_order_relaxed);
+                        }
                     }
                     shared.pool_cv.notify_all();
                 }
@@ -2610,6 +3423,7 @@ ReactResult run_drifter_engine(const ReactConfig& cfg,
     shared.rule = eff_rule;
     shared.compiled = eff_compiled;
     shared.tri = &tri;
+    shared.accel = build_rule_accel(*eff_rule);
     shared.setup = std::move(setup);
     shared.start_time = std::chrono::steady_clock::now();
 
@@ -2628,7 +3442,7 @@ ReactResult run_drifter_engine(const ReactConfig& cfg,
     res.prunes_consistency = shared.prunes_consistency.load();
     res.nogood_hits = shared.nogood_hits.load();
     res.elapsed_sec = std::chrono::duration<double>(end_time - shared.start_time).count();
-    res.exhausted = !shared.stop.load();
+    res.exhausted = !shared.stop.load() && (!shared.any_slice_aborted.load() || shared.exhausted_done.load());
     res.records = std::move(shared.records);
     return res;
 }

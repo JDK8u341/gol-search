@@ -1123,59 +1123,6 @@ void check_8x64_avx512(const uint64_t* __restrict cur,
                                       _mm512_test_epi64_mask(col_v, cborder));
 }
 
-__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))
-void b3s23_step_8x128_avx512(const uint64_t* __restrict src,
-                             uint64_t* __restrict dst,
-                             int y0,
-                             int y1) {
-    const __m512i zero = _mm512_setzero_si512();
-    const int ay0 = (y0 > 0) ? (y0 - 1) : 0;
-    const int ay1 = (y1 < 127) ? (y1 + 1) : 127;
-
-    __m512i hsp_l = zero, hcp_l = zero, hsp_r = zero, hcp_r = zero;
-    if (ay0 > 0) {
-        const __m512i L0 = _mm512_load_si512(src + (ay0 - 1) * 16);
-        const __m512i R0 = _mm512_load_si512(src + (ay0 - 1) * 16 + 8);
-        const __m512i lw = _mm512_slli_epi64(L0, 1);
-        const __m512i le = _mm512_or_si512(_mm512_srli_epi64(L0, 1), _mm512_slli_epi64(R0, 63));
-        const __m512i rw = _mm512_or_si512(_mm512_slli_epi64(R0, 1), _mm512_srli_epi64(L0, 63));
-        const __m512i re = _mm512_srli_epi64(R0, 1);
-        hsp_l = fa_sum_512(lw, L0, le);
-        hcp_l = fa_carry_512(lw, L0, le);
-        hsp_r = fa_sum_512(rw, R0, re);
-        hcp_r = fa_carry_512(rw, R0, re);
-    }
-
-    __m512i cc_l = _mm512_load_si512(src + ay0 * 16);
-    __m512i cc_r = _mm512_load_si512(src + ay0 * 16 + 8);
-    __m512i hsc_l = fa_sum_512(_mm512_slli_epi64(cc_l, 1), cc_l, _mm512_or_si512(_mm512_srli_epi64(cc_l, 1), _mm512_slli_epi64(cc_r, 63)));
-    __m512i hcc_l = fa_carry_512(_mm512_slli_epi64(cc_l, 1), cc_l, _mm512_or_si512(_mm512_srli_epi64(cc_l, 1), _mm512_slli_epi64(cc_r, 63)));
-    __m512i hsc_r = fa_sum_512(_mm512_or_si512(_mm512_slli_epi64(cc_r, 1), _mm512_srli_epi64(cc_l, 63)), cc_r, _mm512_srli_epi64(cc_r, 1));
-    __m512i hcc_r = fa_carry_512(_mm512_or_si512(_mm512_slli_epi64(cc_r, 1), _mm512_srli_epi64(cc_l, 63)), cc_r, _mm512_srli_epi64(cc_r, 1));
-
-    for (int y = ay0; y <= ay1; ++y) {
-        __m512i cn_l = zero, cn_r = zero;
-        __m512i hsn_l = zero, hcn_l = zero, hsn_r = zero, hcn_r = zero;
-        if (y < 127) {
-            cn_l = _mm512_load_si512(src + (y + 1) * 16);
-            cn_r = _mm512_load_si512(src + (y + 1) * 16 + 8);
-            const __m512i lw = _mm512_slli_epi64(cn_l, 1);
-            const __m512i le = _mm512_or_si512(_mm512_srli_epi64(cn_l, 1), _mm512_slli_epi64(cn_r, 63));
-            const __m512i rw = _mm512_or_si512(_mm512_slli_epi64(cn_r, 1), _mm512_srli_epi64(cn_l, 63));
-            const __m512i re = _mm512_srli_epi64(cn_r, 1);
-            hsn_l = fa_sum_512(lw, cn_l, le);
-            hcn_l = fa_carry_512(lw, cn_l, le);
-            hsn_r = fa_sum_512(rw, cn_r, re);
-            hcn_r = fa_carry_512(rw, cn_r, re);
-        }
-        _mm512_store_si512(dst + y * 16,     b3s23_eval_512(cc_l, hsp_l, hsc_l, hsn_l, hcp_l, hcc_l, hcn_l));
-        _mm512_store_si512(dst + y * 16 + 8, b3s23_eval_512(cc_r, hsp_r, hsc_r, hsn_r, hcp_r, hcc_r, hcn_r));
-        cc_l = cn_l; cc_r = cn_r;
-        hsp_l = hsc_l; hcp_l = hcc_l; hsc_l = hsn_l; hcc_l = hcn_l;
-        hsp_r = hsc_r; hcp_r = hcc_r; hsc_r = hsn_r; hcc_r = hcn_r;
-    }
-}
-
 template <bool SrcUnaligned, bool InitDiff, bool RefIsInC>
 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))
 inline void b3s23_step_8x64_diff_avx512(const uint64_t* __restrict src,
@@ -1646,99 +1593,6 @@ struct FastSparseGrid24 {
         }
     }
 
-    void load_128x128(const uint64_t cur_l[128],
-                      const uint64_t cur_r[128],
-                      const uint64_t* prev_l,
-                      const uint64_t* prev_r,
-                      int s_gen,
-                      uint64_t s_idx) {
-        reset();
-        in_use = true;
-        start_gen = s_gen;
-        soup_idx = s_idx;
-        has_prev_odd = (prev_l != nullptr && s_gen >= 2);
-        peel_enabled = true;
-        next_peel_gen = std::max(128, ((s_gen + 15) / 16) * 16);
-        next_check_gen = std::max(160, s_gen + 16);
-        unconditional_next = 4096;
-        while (unconditional_next <= s_gen) unconditional_next *= 2;
-
-        auto extract24 = [](uint64_t l, uint64_t r, int tx) -> uint32_t {
-            switch (tx) {
-                case 0: return static_cast<uint32_t>(l & 0xFFFFFFULL);
-                case 1: return static_cast<uint32_t>((l >> 24) & 0xFFFFFFULL);
-                case 2: return static_cast<uint32_t>(((l >> 48) | (r << 16)) & 0xFFFFFFULL);
-                case 3: return static_cast<uint32_t>((r >> 8) & 0xFFFFFFULL);
-                case 4: return static_cast<uint32_t>((r >> 32) & 0xFFFFFFULL);
-                default: return static_cast<uint32_t>((r >> 56) & 0xFFULL);
-            }
-        };
-
-        for (int32_t ty = 0; ty < 6; ++ty) {
-            const int y0 = ty * 24;
-            const int h_rows = (ty < 5) ? 24 : 8;
-            for (int32_t tx = 0; tx < 6; ++tx) {
-                uint32_t any = 0;
-                for (int y = 0; y < h_rows; ++y) {
-                    any |= extract24(cur_l[y0 + y], cur_r[y0 + y], tx);
-                    if (prev_l) any |= extract24(prev_l[y0 + y], prev_r[y0 + y], tx);
-                }
-                if (any == 0) continue;
-
-                const uint32_t tid = get_or_create_tile(tx, ty);
-                Tile24& t = tiles[tid];
-                uint16_t pop = 0;
-                uint32_t any_p = 0;
-                for (int y = 0; y < h_rows; ++y) {
-                    const uint32_t cv = extract24(cur_l[y0 + y], cur_r[y0 + y], tx);
-                    t.row[4 + y] = (cv << 4);
-                    pop += static_cast<uint16_t>(fast_popcnt64(cv));
-                    if (prev_l) {
-                        const uint32_t pv = extract24(prev_l[y0 + y], prev_r[y0 + y], tx);
-                        t.r1[4 + y] = (pv << 4);
-                        any_p |= pv;
-                    }
-                }
-                t.dirty_mask = 0xFFu;
-                t.r1_nz = (any_p != 0);
-                set_tile_pop(tid, pop);
-                mark_active(tid);
-            }
-        }
-
-        const size_t init_n = active_tiles.size();
-        for (size_t i = 0; i < init_n; ++i) {
-            const uint32_t tid = active_tiles[i];
-            uint32_t or_n = 0, or_s = 0, or_all = 0;
-            for (int y = 0; y < 24; ++y) {
-                const uint32_t v = tiles[tid].row[4 + y] | tiles[tid].r1[4 + y];
-                or_all |= v;
-                if (y < 4) or_n |= v;
-                if (y >= 20) or_s |= v;
-            }
-            uint8_t wm = 0;
-            if (or_n & 0x000000F0U) wm |= (1u << 0);
-            if (or_n != 0)          wm |= (1u << 1);
-            if (or_n & 0x0F000000U) wm |= (1u << 2);
-            if (or_all & 0x000000F0U) wm |= (1u << 3);
-            if (or_all & 0x0F000000U) wm |= (1u << 4);
-            if (or_s & 0x000000F0U) wm |= (1u << 5);
-            if (or_s != 0)          wm |= (1u << 6);
-            if (or_s & 0x0F000000U) wm |= (1u << 7);
-            tiles[tid].rim_wm = wm;
-            tiles[tid].dt8_wm = 0xFFu;
-
-            const int32_t tx = tiles[tid].tx;
-            const int32_t ty = tiles[tid].ty;
-            for (int d = 0; d < 8; ++d) {
-                if (wm & (1u << d)) {
-                    const uint32_t ni = get_or_create_tile(tx + kNbrDx[d], ty + kNbrDy[d]);
-                    mark_active(ni);
-                }
-            }
-        }
-    }
-
     bool bounding_box(int64_t& min_x, int64_t& min_y, int64_t& max_x, int64_t& max_y, bool use_r1 = false) const {
         bool any = false;
         int64_t x0 = std::numeric_limits<int64_t>::max();
@@ -1776,11 +1630,13 @@ struct FastSparseGrid24 {
     }
 
     inline bool is_pop_periodic() const {
-        if (pop_count >= 4) {
+        if (pop_count >= 6) {
             const int64_t p_last = pop_hist[(pop_count - 1) & 31];
             if (pop_hist[(pop_count - 2) & 31] == p_last &&
                 pop_hist[(pop_count - 3) & 31] == p_last &&
-                pop_hist[(pop_count - 4) & 31] == p_last) {
+                pop_hist[(pop_count - 4) & 31] == p_last &&
+                pop_hist[(pop_count - 5) & 31] == p_last &&
+                pop_hist[(pop_count - 6) & 31] == p_last) {
                 return true;
             }
         }
@@ -2111,7 +1967,6 @@ inline bool eval_tile24_4gen_inplace_2zmm_avx512(Tile24& __restrict t,
     const __m512i mw = _mm512_set1_epi32(0x000000F0U);
     const __m512i me = _mm512_set1_epi32(0x0F000000U);
     out_dt_wm = compute_tile24_wm_branchless(dt_top, dt_bot, mw, me);
-    t.dt8_wm = compute_tile24_dt8_wm_512(dt_top, dt_bot);
 
     const __m512i c_v3t = _mm512_and_si512(_mm512_maskz_mov_epi32(0xFFF0u, v3_top), mask24);
     const __m512i c_v3b = _mm512_and_si512(_mm512_maskz_mov_epi32(0x0FFFu, v3_bot), mask24);
@@ -2222,7 +2077,6 @@ inline void eval_tile24_4gen_inplace_2zmm_pair_avx512(Tile24& __restrict ta,
                  _mm512_mask_test_epi32_mask(0x0FFFu, dt_bot_a, dt_bot_a)) != 0;
     if (out_act_a) {
         out_dt_a = compute_tile24_wm_branchless(dt_top_a, dt_bot_a, mw, me);
-        ta.dt8_wm = compute_tile24_dt8_wm_512(dt_top_a, dt_bot_a);
         const __m512i c_v3t = _mm512_and_si512(_mm512_maskz_mov_epi32(0xFFF0u, v3_top_a), mask24);
         const __m512i c_v3b = _mm512_and_si512(_mm512_maskz_mov_epi32(0x0FFFu, v3_bot_a), mask24);
         _mm512_store_si512(ta.r1, c_v3t);
@@ -2243,7 +2097,6 @@ inline void eval_tile24_4gen_inplace_2zmm_pair_avx512(Tile24& __restrict ta,
                  _mm512_mask_test_epi32_mask(0x0FFFu, dt_bot_b, dt_bot_b)) != 0;
     if (out_act_b) {
         out_dt_b = compute_tile24_wm_branchless(dt_top_b, dt_bot_b, mw, me);
-        tb.dt8_wm = compute_tile24_dt8_wm_512(dt_top_b, dt_bot_b);
         const __m512i c_v3t = _mm512_and_si512(_mm512_maskz_mov_epi32(0xFFF0u, v3_top_b), mask24);
         const __m512i c_v3b = _mm512_and_si512(_mm512_maskz_mov_epi32(0x0FFFu, v3_bot_b), mask24);
         _mm512_store_si512(tb.r1, c_v3t);
@@ -2277,10 +2130,12 @@ inline __m256i fa_carry_256(__m256i a, __m256i b, __m256i c) {
 __attribute__((target("avx2"), always_inline))
 inline __m256i b3s23_eval_256(__m256i c, __m256i hsn, __m256i hsc, __m256i hss,
                               __m256i hcn, __m256i hcc, __m256i hcs) {
-    const __m256i b0  = fa_sum_256(hsn, hsc, hss);
-    const __m256i c1a = fa_carry_256(hsn, hsc, hss);
-    const __m256i s12 = fa_sum_256(hcn, hcc, hcs);
-    const __m256i c12 = fa_carry_256(hcn, hcc, hcs);
+    const __m256i x0  = _mm256_xor_si256(hsn, hsc);
+    const __m256i b0  = _mm256_xor_si256(x0, hss);
+    const __m256i c1a = _mm256_or_si256(_mm256_and_si256(hsn, hsc), _mm256_and_si256(x0, hss));
+    const __m256i x1  = _mm256_xor_si256(hcn, hcc);
+    const __m256i s12 = _mm256_xor_si256(x1, hcs);
+    const __m256i c12 = _mm256_or_si256(_mm256_and_si256(hcn, hcc), _mm256_and_si256(x1, hcs));
     const __m256i x   = _mm256_xor_si256(c1a, s12);
     const __m256i a   = _mm256_and_si256(c1a, s12);
     const __m256i eq1 = _mm256_andnot_si256(c12, x);
@@ -2340,27 +2195,44 @@ void check_4x64_avx2(const uint64_t* __restrict cur,
 }
 
 __attribute__((target("avx2"), always_inline))
-inline __m256i b3s23_step32_blk_avx2(__m256i cur, __m256i up, __m256i dn) {
-    const __m256i vs = fa_sum_256(up, cur, dn);
-    const __m256i vc = fa_carry_256(up, cur, dn);
-    return b3s23_eval_256(cur,
-        _mm256_slli_epi32(vs, 1), vs, _mm256_srli_epi32(vs, 1),
-        _mm256_slli_epi32(vc, 1), vc, _mm256_srli_epi32(vc, 1));
+inline __m256i b3s23_eval8_256(__m256i c, __m256i hsn, __m256i hsc, __m256i hss,
+                               __m256i hcn, __m256i hcc, __m256i hcs) {
+    const __m256i x0  = _mm256_xor_si256(hsn, hsc);
+    const __m256i b0  = _mm256_xor_si256(x0, hss);
+    const __m256i c1a = _mm256_or_si256(_mm256_and_si256(hsn, hsc), _mm256_and_si256(x0, hss));
+    const __m256i x1  = _mm256_xor_si256(hcn, hcc);
+    const __m256i s12 = _mm256_xor_si256(x1, hcs);
+    const __m256i c12 = _mm256_or_si256(_mm256_and_si256(hcn, hcc), _mm256_and_si256(x1, hcs));
+    const __m256i eq  = _mm256_andnot_si256(c12, _mm256_xor_si256(c1a, s12));
+    return _mm256_and_si256(eq, _mm256_or_si256(b0, c));
 }
 
 __attribute__((target("avx2"), always_inline))
-inline void b3s23_step32_avx2(__m256i& r0, __m256i& r1, __m256i& r2, __m256i& r3, __m256i zero) {
-    const __m256i z0  = _mm256_permute2x128_si256(zero, r0, 0x21);
-    const __m256i m01 = _mm256_permute2x128_si256(r0, r1, 0x21);
-    const __m256i m12 = _mm256_permute2x128_si256(r1, r2, 0x21);
-    const __m256i m23 = _mm256_permute2x128_si256(r2, r3, 0x21);
-    const __m256i m3z = _mm256_permute2x128_si256(r3, zero, 0x21);
+inline __m256i b3s23_step32_blk_avx2(__m256i cur, __m256i up, __m256i dn) {
+    const __m256i ud_s = _mm256_xor_si256(up, dn);
+    const __m256i ud_c = _mm256_and_si256(up, dn);
+    const __m256i vs   = _mm256_xor_si256(ud_s, cur);
+    const __m256i vc   = _mm256_or_si256(ud_c, _mm256_and_si256(ud_s, cur));
+    return b3s23_eval8_256(cur,
+        _mm256_slli_epi32(vs, 1), ud_s, _mm256_srli_epi32(vs, 1),
+        _mm256_slli_epi32(vc, 1), ud_c, _mm256_srli_epi32(vc, 1));
+}
 
-    const __m256i n0 = b3s23_step32_blk_avx2(r0, _mm256_alignr_epi8(r0, z0, 12), _mm256_alignr_epi8(m01, r0, 4));
-    const __m256i n1 = b3s23_step32_blk_avx2(r1, _mm256_alignr_epi8(r1, m01, 12), _mm256_alignr_epi8(m12, r1, 4));
-    const __m256i n2 = b3s23_step32_blk_avx2(r2, _mm256_alignr_epi8(r2, m12, 12), _mm256_alignr_epi8(m23, r2, 4));
-    const __m256i n3 = b3s23_step32_blk_avx2(r3, _mm256_alignr_epi8(r3, m23, 12), _mm256_alignr_epi8(m3z, r3, 4));
-    r0 = n0; r1 = n1; r2 = n2; r3 = n3;
+__attribute__((target("avx2"), always_inline))
+inline void b3s23_step32_to_mem_avx2(__m256i r0, __m256i r1, __m256i r2, __m256i r3, __m256i zero, uint32_t* dst) {
+    const __m256i m01 = _mm256_permute2x128_si256(r0, r1, 0x21);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(dst), b3s23_step32_blk_avx2(
+        r0, _mm256_alignr_epi8(r0, _mm256_permute2x128_si256(zero, r0, 0x21), 12),
+        _mm256_alignr_epi8(m01, r0, 4)));
+    const __m256i m12 = _mm256_permute2x128_si256(r1, r2, 0x21);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(dst + 8), b3s23_step32_blk_avx2(
+        r1, _mm256_alignr_epi8(r1, m01, 12), _mm256_alignr_epi8(m12, r1, 4)));
+    const __m256i m23 = _mm256_permute2x128_si256(r2, r3, 0x21);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(dst + 16), b3s23_step32_blk_avx2(
+        r2, _mm256_alignr_epi8(r2, m12, 12), _mm256_alignr_epi8(m23, r2, 4)));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(dst + 24), b3s23_step32_blk_avx2(
+        r3, _mm256_alignr_epi8(r3, m23, 12),
+        _mm256_alignr_epi8(_mm256_permute2x128_si256(r3, zero, 0x21), r3, 4)));
 }
 
 __attribute__((target("avx2")))
@@ -2437,48 +2309,52 @@ inline bool update_tile24_boundary_avx2(const FastSparseGrid24& g, Tile24& t) {
     if (dm & 0x18u) {
         const uint32_t clr_mid = ((dm & 0x08u) ? 0x0000000Fu : 0u) |
                                  ((dm & 0x10u) ? 0xF0000000u : 0u);
-        const __m256i keep = _mm256_set1_epi32(static_cast<int>(~clr_mid));
-        const __m256i m_w4 = _mm256_set1_epi32(0x0000000Fu);
-        const __m256i m_e4 = _mm256_set1_epi32(static_cast<int>(0xF0000000u));
         const bool has_w = (dm & 0x08u) && t.nbr[3] >= 0 && g.tiles[static_cast<uint32_t>(t.nbr[3])].pop != 0;
         const bool has_e = (dm & 0x10u) && t.nbr[4] >= 0 && g.tiles[static_cast<uint32_t>(t.nbr[4])].pop != 0;
         const uint32_t* wt_row = has_w ? g.tiles[static_cast<uint32_t>(t.nbr[3])].row : nullptr;
         const uint32_t* et_row = has_e ? g.tiles[static_cast<uint32_t>(t.nbr[4])].row : nullptr;
-        const __m256i all_ones = _mm256_set1_epi32(-1);
-        for (int ci = 0; ci < 4; ++ci) {
-            const int off = ci * 8;
-            const __m256i row_mask = (ci == 0) ? _mm256_setr_epi32(0, 0, 0, 0, -1, -1, -1, -1)
-                                   : (ci == 3) ? _mm256_setr_epi32(-1, -1, -1, -1, 0, 0, 0, 0)
-                                               : all_ones;
-            __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + off));
-            __m256i clr_v = _mm256_or_si256(keep, _mm256_andnot_si256(row_mask, all_ones));
-            v = _mm256_and_si256(v, clr_v);
-            if (wt_row) {
-                const __m256i w = _mm256_and_si256(
-                    _mm256_srli_epi32(_mm256_load_si256(reinterpret_cast<const __m256i*>(wt_row + off)), 24),
-                    _mm256_and_si256(m_w4, row_mask));
-                v = _mm256_or_si256(v, w);
+        {
+            const __m128i keep128 = _mm_set1_epi32(static_cast<int>(~clr_mid));
+            const __m128i m_w4 = _mm_set1_epi32(0x0000000Fu);
+            const __m128i m_e4 = _mm_set1_epi32(static_cast<int>(0xF0000000u));
+            for (int off : {4, 24}) {
+                __m128i v = _mm_and_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(t.row + off)), keep128);
+                if (wt_row) v = _mm_or_si128(v, _mm_and_si128(_mm_srli_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(wt_row + off)), 24), m_w4));
+                if (et_row) v = _mm_or_si128(v, _mm_and_si128(_mm_slli_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(et_row + off)), 24), m_e4));
+                _mm_store_si128(reinterpret_cast<__m128i*>(t.row + off), v);
             }
-            if (et_row) {
-                const __m256i e = _mm256_and_si256(
-                    _mm256_slli_epi32(_mm256_load_si256(reinterpret_cast<const __m256i*>(et_row + off)), 24),
-                    _mm256_and_si256(m_e4, row_mask));
-                v = _mm256_or_si256(v, e);
+        }
+        {
+            const __m256i keep = _mm256_set1_epi32(static_cast<int>(~clr_mid));
+            const __m256i m_w4 = _mm256_set1_epi32(0x0000000Fu);
+            const __m256i m_e4 = _mm256_set1_epi32(static_cast<int>(0xF0000000u));
+            for (int off : {8, 16}) {
+                __m256i v = _mm256_and_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + off)), keep);
+                if (wt_row) v = _mm256_or_si256(v, _mm256_and_si256(_mm256_srli_epi32(_mm256_load_si256(reinterpret_cast<const __m256i*>(wt_row + off)), 24), m_w4));
+                if (et_row) v = _mm256_or_si256(v, _mm256_and_si256(_mm256_slli_epi32(_mm256_load_si256(reinterpret_cast<const __m256i*>(et_row + off)), 24), m_e4));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(t.row + off), v);
             }
-            _mm256_store_si256(reinterpret_cast<__m256i*>(t.row + off), v);
         }
     }
 
     t.dirty_mask = 0;
     if (t.pop != 0 || t.r1_nz) return true;
-    const __m256i a0 = _mm256_or_si256(
-        _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row)),
-        _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 8)));
-    const __m256i a1 = _mm256_or_si256(
-        _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 16)),
-        _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 24)));
-    const __m256i a = _mm256_or_si256(a0, a1);
-    return !_mm256_testz_si256(a, a);
+    if (t.nbr_nz_mask == 0) return false;
+    const __m128i e0 = _mm_or_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(t.row)),
+                                    _mm_load_si128(reinterpret_cast<const __m128i*>(t.row + 4)));
+    const __m128i e1 = _mm_or_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(t.row + 24)),
+                                    _mm_load_si128(reinterpret_cast<const __m128i*>(t.row + 28)));
+    const __m256i e23 = _mm256_or_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 8)),
+                                        _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 16)));
+    const __m128i a = _mm_or_si128(_mm_or_si128(e0, e1),
+                                   _mm_or_si128(_mm256_castsi256_si128(e23), _mm256_extracti128_si256(e23, 1)));
+    if (_mm_testz_si128(a, a)) return false;
+    uint32_t hp = 0;
+    const uint64_t* r64 = reinterpret_cast<const uint64_t*>(t.row);
+    for (int i = 0; i < 16; ++i) {
+        if (r64[i]) { hp += static_cast<uint32_t>(__builtin_popcountll(r64[i])); if (hp >= 3) return true; }
+    }
+    return false;
 }
 
 static inline uint8_t compute_tile24_wm_rows(const uint32_t r[32]) {
@@ -2591,84 +2467,70 @@ inline uint8_t compute_tile24_dt8_wm_ymm(__m256i r0, __m256i r1, __m256i r2, __m
 
 __attribute__((target("avx2"), always_inline))
 inline bool eval_tile24_4gen_inplace_4ymm_avx2(Tile24& __restrict t,
-                                               uint32_t& any1, uint32_t& any2, uint32_t& any3, uint32_t& any4,
+                                               __m256i& acc_d1, __m256i& acc_d2, __m256i& acc_d3, __m256i& acc_d4,
                                                uint8_t& out_dt_wm, uint8_t& out_v4_wm, uint16_t& out_pop) {
     const __m256i zero = _mm256_setzero_si256();
-    const __m256i mask24 = _mm256_set1_epi32(0x0FFFFFF0U);
-    const __m256i m_top = _mm256_setr_epi32(0, 0, 0, 0, -1, -1, -1, -1);
-    const __m256i m_bot = _mm256_setr_epi32(-1, -1, -1, -1, 0, 0, 0, 0);
+    alignas(32) uint32_t v1_buf[32];
+    alignas(32) uint32_t v2_buf[32];
+    alignas(32) uint32_t v3_buf[32];
 
     __m256i r0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row));
     __m256i r1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 8));
     __m256i r2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 16));
     __m256i r3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 24));
 
-    alignas(32) uint32_t v_buf[32];
+    b3s23_step32_to_mem_avx2(r0, r1, r2, r3, zero, v1_buf);
+    r0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(v1_buf));
+    r1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(v1_buf + 8));
+    r2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(v1_buf + 16));
+    r3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(v1_buf + 24));
+    b3s23_step32_to_mem_avx2(r0, r1, r2, r3, zero, v2_buf);
+    r0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(v2_buf));
+    r1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(v2_buf + 8));
+    r2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(v2_buf + 16));
+    r3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(v2_buf + 24));
+    b3s23_step32_to_mem_avx2(r0, r1, r2, r3, zero, v3_buf);
+    r0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(v3_buf));
+    r1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(v3_buf + 8));
+    r2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(v3_buf + 16));
+    r3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(v3_buf + 24));
+    alignas(32) uint32_t v4_buf[32];
+    b3s23_step32_to_mem_avx2(r0, r1, r2, r3, zero, v4_buf);
+    r0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(v4_buf));
+    r1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(v4_buf + 8));
+    r2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(v4_buf + 16));
+    r3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(v4_buf + 24));
 
-    // g+1
-    b3s23_step32_avx2(r0, r1, r2, r3, zero);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(v_buf), r0);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(v_buf + 8), r1);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(v_buf + 16), r2);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(v_buf + 24), r3);
-    __m256i dt0 = _mm256_xor_si256(r0, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.r1)));
-    __m256i dt1 = _mm256_xor_si256(r1, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.r1 + 8)));
-    __m256i dt2 = _mm256_xor_si256(r2, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.r1 + 16)));
-    __m256i dt3 = _mm256_xor_si256(r3, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.r1 + 24)));
-    any1 |= fold_nz_tile24_avx2(dt0, dt1, dt2, dt3, m_top, m_bot, mask24);
-
-    // g+2 (kept in u0..u3 registers!)
-    b3s23_step32_avx2(r0, r1, r2, r3, zero);
-    const __m256i u0 = r0;
-    const __m256i u1 = r1;
-    const __m256i u2 = r2;
-    const __m256i u3 = r3;
-    {
-        const __m256i d2_0 = _mm256_xor_si256(r0, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row)));
-        const __m256i d2_1 = _mm256_xor_si256(r1, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 8)));
-        const __m256i d2_2 = _mm256_xor_si256(r2, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 16)));
-        const __m256i d2_3 = _mm256_xor_si256(r3, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 24)));
-        any2 |= fold_nz_tile24_avx2(d2_0, d2_1, d2_2, d2_3, m_top, m_bot, mask24);
-        dt0 = _mm256_or_si256(dt0, d2_0);
-        dt1 = _mm256_or_si256(dt1, d2_1);
-        dt2 = _mm256_or_si256(dt2, d2_2);
-        dt3 = _mm256_or_si256(dt3, d2_3);
-    }
-
-    // g+3 (reuse v_buf to save v3 after computing d3)
-    b3s23_step32_avx2(r0, r1, r2, r3, zero);
-    {
-        const __m256i d3_0 = _mm256_xor_si256(r0, _mm256_load_si256(reinterpret_cast<const __m256i*>(v_buf)));
-        const __m256i d3_1 = _mm256_xor_si256(r1, _mm256_load_si256(reinterpret_cast<const __m256i*>(v_buf + 8)));
-        const __m256i d3_2 = _mm256_xor_si256(r2, _mm256_load_si256(reinterpret_cast<const __m256i*>(v_buf + 16)));
-        const __m256i d3_3 = _mm256_xor_si256(r3, _mm256_load_si256(reinterpret_cast<const __m256i*>(v_buf + 24)));
-        any3 |= fold_nz_tile24_avx2(d3_0, d3_1, d3_2, d3_3, m_top, m_bot, mask24);
-        _mm256_store_si256(reinterpret_cast<__m256i*>(v_buf), r0);
-        _mm256_store_si256(reinterpret_cast<__m256i*>(v_buf + 8), r1);
-        _mm256_store_si256(reinterpret_cast<__m256i*>(v_buf + 16), r2);
-        _mm256_store_si256(reinterpret_cast<__m256i*>(v_buf + 24), r3);
-        dt0 = _mm256_or_si256(dt0, _mm256_xor_si256(r0, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.r1))));
-        dt1 = _mm256_or_si256(dt1, _mm256_xor_si256(r1, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.r1 + 8))));
-        dt2 = _mm256_or_si256(dt2, _mm256_xor_si256(r2, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.r1 + 16))));
-        dt3 = _mm256_or_si256(dt3, _mm256_xor_si256(r3, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.r1 + 24))));
-    }
-
-    // g+4
-    b3s23_step32_avx2(r0, r1, r2, r3, zero);
-    any4 |= fold_nz_tile24_avx2(_mm256_xor_si256(r0, u0), _mm256_xor_si256(r1, u1),
-                                _mm256_xor_si256(r2, u2), _mm256_xor_si256(r3, u3),
-                                m_top, m_bot, mask24);
-
+    const __m256i mask24 = _mm256_set1_epi32(0x0FFFFFF0U);
+    const __m256i m_top = _mm256_setr_epi32(0, 0, 0, 0, -1, -1, -1, -1);
+    const __m256i m_bot = _mm256_setr_epi32(-1, -1, -1, -1, 0, 0, 0, 0);
     const __m256i m0 = _mm256_and_si256(mask24, m_top);
     const __m256i m3 = _mm256_and_si256(mask24, m_bot);
-    const __m256i o0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row));
-    const __m256i o1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 8));
-    const __m256i o2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 16));
-    const __m256i o3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 24));
-    dt0 = _mm256_and_si256(_mm256_or_si256(dt0, _mm256_xor_si256(r0, o0)), m0);
-    dt1 = _mm256_and_si256(_mm256_or_si256(dt1, _mm256_xor_si256(r1, o1)), mask24);
-    dt2 = _mm256_and_si256(_mm256_or_si256(dt2, _mm256_xor_si256(r2, o2)), mask24);
-    dt3 = _mm256_and_si256(_mm256_or_si256(dt3, _mm256_xor_si256(r3, o3)), m3);
+
+    __m256i dt_arr[4];
+    for (int ci = 0; ci < 4; ++ci) {
+        const int off = ci * 8;
+        const __m256i m = (ci == 0) ? m0 : (ci == 3) ? m3 : mask24;
+        const __m256i v4 = (ci == 0) ? r0 : (ci == 1) ? r1 : (ci == 2) ? r2 : r3;
+        const __m256i o  = _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + off));
+        const __m256i p  = _mm256_load_si256(reinterpret_cast<const __m256i*>(t.r1 + off));
+        const __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(v1_buf + off));
+        const __m256i v2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(v2_buf + off));
+        const __m256i v3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(v3_buf + off));
+        const __m256i d1 = _mm256_and_si256(_mm256_xor_si256(v1, p), m);
+        const __m256i d2 = _mm256_and_si256(_mm256_xor_si256(v2, o), m);
+        const __m256i d3 = _mm256_and_si256(_mm256_xor_si256(v3, v1), m);
+        const __m256i d4 = _mm256_and_si256(_mm256_xor_si256(v4, v2), m);
+        acc_d1 = _mm256_or_si256(acc_d1, d1);
+        acc_d2 = _mm256_or_si256(acc_d2, d2);
+        acc_d3 = _mm256_or_si256(acc_d3, d3);
+        acc_d4 = _mm256_or_si256(acc_d4, d4);
+        dt_arr[ci] = _mm256_or_si256(_mm256_or_si256(d1, d2), _mm256_or_si256(d3, d4));
+    }
+    const __m256i dt0 = dt_arr[0];
+    const __m256i dt1 = dt_arr[1];
+    const __m256i dt2 = dt_arr[2];
+    const __m256i dt3 = dt_arr[3];
 
     const __m256i dt_any = _mm256_or_si256(_mm256_or_si256(dt0, dt1), _mm256_or_si256(dt2, dt3));
     if (_mm256_testz_si256(dt_any, dt_any)) {
@@ -2676,12 +2538,11 @@ inline bool eval_tile24_4gen_inplace_4ymm_avx2(Tile24& __restrict t,
     }
 
     out_dt_wm = compute_tile24_wm_ymm(dt0, dt1, dt2, dt3);
-    t.dt8_wm = compute_tile24_dt8_wm_ymm(dt0, dt1, dt2, dt3);
 
-    const __m256i c3_0 = _mm256_and_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(v_buf)), m0);
-    const __m256i c3_1 = _mm256_and_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(v_buf + 8)), mask24);
-    const __m256i c3_2 = _mm256_and_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(v_buf + 16)), mask24);
-    const __m256i c3_3 = _mm256_and_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(v_buf + 24)), m3);
+    const __m256i c3_0 = _mm256_and_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(v3_buf)), m0);
+    const __m256i c3_1 = _mm256_and_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(v3_buf + 8)), mask24);
+    const __m256i c3_2 = _mm256_and_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(v3_buf + 16)), mask24);
+    const __m256i c3_3 = _mm256_and_si256(_mm256_load_si256(reinterpret_cast<const __m256i*>(v3_buf + 24)), m3);
     _mm256_store_si256(reinterpret_cast<__m256i*>(t.r1), c3_0);
     _mm256_store_si256(reinterpret_cast<__m256i*>(t.r1 + 8), c3_1);
     _mm256_store_si256(reinterpret_cast<__m256i*>(t.r1 + 16), c3_2);
@@ -2691,10 +2552,10 @@ inline bool eval_tile24_4gen_inplace_4ymm_avx2(Tile24& __restrict t,
     const __m256i c4_1 = _mm256_and_si256(r1, mask24);
     const __m256i c4_2 = _mm256_and_si256(r2, mask24);
     const __m256i c4_3 = _mm256_and_si256(r3, m3);
-    _mm256_store_si256(reinterpret_cast<__m256i*>(t.row),      _mm256_or_si256(_mm256_andnot_si256(m0, o0), c4_0));
-    _mm256_store_si256(reinterpret_cast<__m256i*>(t.row + 8),  _mm256_or_si256(_mm256_andnot_si256(mask24, o1), c4_1));
-    _mm256_store_si256(reinterpret_cast<__m256i*>(t.row + 16), _mm256_or_si256(_mm256_andnot_si256(mask24, o2), c4_2));
-    _mm256_store_si256(reinterpret_cast<__m256i*>(t.row + 24), _mm256_or_si256(_mm256_andnot_si256(m3, o3), c4_3));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(t.row),      _mm256_or_si256(_mm256_andnot_si256(m0, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row))), c4_0));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(t.row + 8),  _mm256_or_si256(_mm256_andnot_si256(mask24, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 8))), c4_1));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(t.row + 16), _mm256_or_si256(_mm256_andnot_si256(mask24, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 16))), c4_2));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(t.row + 24), _mm256_or_si256(_mm256_andnot_si256(m3, _mm256_load_si256(reinterpret_cast<const __m256i*>(t.row + 24))), c4_3));
 
     const uint16_t pop_s = popcnt_tile24_avx2(c4_0, c4_1, c4_2, c4_3, zero);
     out_pop = pop_s;
@@ -2734,13 +2595,6 @@ struct WorkerContext {
     std::array<FastSparseGrid48, kStageBPoolSize> stage_b_pool;
 
     FastSparseGrid24 stage_b_grid24;
-    struct StageA2Item {
-        uint64_t cur[64];
-        uint64_t prev[64];
-        int gen = 0;
-        uint64_t soup_idx = 0;
-    };
-    std::vector<StageA2Item> stage_a2_queue;
     struct TileBox24 {
         uint32_t tid;
         int64_t x0, y0, x1, y1;
@@ -2804,6 +2658,7 @@ struct WorkerContext {
     std::vector<Tile48BatchOut> pool_outs;
 
     std::vector<uint32_t> eval24_tids;
+    std::vector<uint32_t> sleep24_tids;
 
     std::vector<std::string> id_to_code;
     std::unordered_map<std::string, uint32_t> code_to_id;
@@ -3577,15 +3432,19 @@ struct WorkerContext {
             return;
         }
 
-        // Zero-allocation sparse 24x24 tile flood-fill
+        // Zero-hash O(1) sparse 24x24 tile flood-fill via g.tiles[orig].nbr[d]
         rem_tiles24_buf.clear();
-        for (const Tile24& t : g.tiles) {
+        rem_buckets_buf.assign(g.tiles.size(), -1);
+        rem_keys_buf.clear();
+        for (uint32_t gi = 0; gi < static_cast<uint32_t>(g.tiles.size()); ++gi) {
+            const Tile24& t = g.tiles[gi];
             if (t.pop == 0 && !use_r1) continue;
             uint32_t any = 0;
             if (use_r1) {
                 for (int y = 0; y < 24; ++y) any |= t.r1[4 + y];
                 if (any == 0) continue;
             }
+            const int32_t ri = static_cast<int32_t>(rem_tiles24_buf.size());
             rem_tiles24_buf.emplace_back();
             RemTile24& rt = rem_tiles24_buf.back();
             rt.tx = t.tx;
@@ -3599,32 +3458,9 @@ struct WorkerContext {
             }
             rt.empty = false;
             rt.is_active = t.active ? 1 : 0;
+            rem_buckets_buf[gi] = ri;
+            rem_keys_buf.push_back(gi);
         }
-
-        size_t bcap = 64;
-        while (bcap < rem_tiles24_buf.size() * 2 + 16) bcap <<= 1;
-        rem_buckets_buf.assign(bcap, -1);
-        rem_keys_buf.assign(bcap, 0);
-        const size_t bmask = bcap - 1;
-
-        for (uint32_t i = 0; i < static_cast<uint32_t>(rem_tiles24_buf.size()); ++i) {
-            const uint64_t k = FastSparseGrid24::pack_key(rem_tiles24_buf[i].tx, rem_tiles24_buf[i].ty);
-            size_t pos = static_cast<size_t>(splitmix64(k)) & bmask;
-            while (rem_buckets_buf[pos] >= 0) pos = (pos + 1) & bmask;
-            rem_buckets_buf[pos] = static_cast<int32_t>(i);
-            rem_keys_buf[pos] = k;
-        }
-
-        auto find_rem = [&](int32_t tx, int32_t ty) -> int32_t {
-            const uint64_t k = FastSparseGrid24::pack_key(tx, ty);
-            size_t pos = static_cast<size_t>(splitmix64(k)) & bmask;
-            while (true) {
-                const int32_t idx = rem_buckets_buf[pos];
-                if (idx < 0) return -1;
-                if (rem_keys_buf[pos] == k) return idx;
-                pos = (pos + 1) & bmask;
-            }
-        };
 
         const size_t n_rt = rem_tiles24_buf.size();
         front_tiles24_buf.resize(n_rt);
@@ -3652,16 +3488,101 @@ struct WorkerContext {
                     break;
                 }
 
+                // Fast single-tile Moore flood-fill (most components stay inside seed_tid)
+                uint32_t l_fr[24]{}, l_cm[24]{};
+                l_fr[seed_y] = seed_bit;
+                l_cm[seed_y] = seed_bit;
+                int lf_y0 = seed_y, lf_y1 = seed_y;
+                int lc_y0 = seed_y, lc_y1 = seed_y;
+                uint32_t lc_or_x = seed_bit;
+                bool spill_nbr = false;
+                const Tile24& g_st = g.tiles[rem_keys_buf[seed_tid]];
+                const bool has_w = (g_st.nbr[3] >= 0 && rem_buckets_buf[g_st.nbr[3]] >= 0);
+                const bool has_e = (g_st.nbr[4] >= 0 && rem_buckets_buf[g_st.nbr[4]] >= 0);
+                const bool has_n = (g_st.nbr[1] >= 0 && rem_buckets_buf[g_st.nbr[1]] >= 0) ||
+                                   (g_st.nbr[0] >= 0 && rem_buckets_buf[g_st.nbr[0]] >= 0) ||
+                                   (g_st.nbr[2] >= 0 && rem_buckets_buf[g_st.nbr[2]] >= 0);
+                const bool has_s = (g_st.nbr[6] >= 0 && rem_buckets_buf[g_st.nbr[6]] >= 0) ||
+                                   (g_st.nbr[5] >= 0 && rem_buckets_buf[g_st.nbr[5]] >= 0) ||
+                                   (g_st.nbr[7] >= 0 && rem_buckets_buf[g_st.nbr[7]] >= 0);
+                while (lf_y0 <= lf_y1) {
+                    uint32_t hd[28]{};
+                    uint32_t hd_or = 0;
+                    for (int y = lf_y0; y <= lf_y1; ++y) {
+                        const uint32_t r = l_fr[y];
+                        if (r == 0) continue;
+                        const uint32_t r2 = r << 2;
+                        const uint32_t h = r2 | (r2 << 1) | (r2 >> 1) | (r2 << 2) | (r2 >> 2);
+                        hd_or |= h;
+                        hd[y + 0] |= h; hd[y + 1] |= h; hd[y + 2] |= h; hd[y + 3] |= h; hd[y + 4] |= h;
+                        l_fr[y] = 0;
+                    }
+                    if ((has_w && (hd_or & 3U) != 0) ||
+                        (has_e && (hd_or >> 26) != 0) ||
+                        (has_n && (hd[0] | hd[1]) != 0) ||
+                        (has_s && (hd[26] | hd[27]) != 0)) {
+                        spill_nbr = true;
+                        break;
+                    }
+                    int n_y0 = 24, n_y1 = -1;
+                    const int sc0 = std::max(0, lf_y0 - 2);
+                    const int sc1 = std::min(23, lf_y1 + 2);
+                    for (int y = sc0; y <= sc1; ++y) {
+                        const uint32_t m24 = (hd[y + 2] >> 2) & 0xFFFFFFU;
+                        const uint32_t nf = m24 & st.rows[y];
+                        if (nf != 0) {
+                            st.rows[y] ^= nf;
+                            l_fr[y] = nf;
+                            l_cm[y] |= nf;
+                            lc_or_x |= nf;
+                            n_y0 = std::min(n_y0, y); n_y1 = std::max(n_y1, y);
+                            lc_y0 = std::min(lc_y0, y); lc_y1 = std::max(lc_y1, y);
+                        }
+                    }
+                    lf_y0 = n_y0; lf_y1 = n_y1;
+                }
+                if (!spill_nbr) {
+                    const int lx0 = ctz32(lc_or_x);
+                    const int lx1 = 31 - clz32(lc_or_x);
+                    const int cw = lx1 - lx0 + 1;
+                    const int ch = lc_y1 - lc_y0 + 1;
+                    const int64_t bx = static_cast<int64_t>(st.tx) * 24;
+                    const int64_t by = static_cast<int64_t>(st.ty) * 24;
+                    FastComp fc;
+                    fc.min_x = bx + lx0; fc.min_y = by + lc_y0;
+                    fc.max_x = bx + lx1; fc.max_y = by + lc_y1;
+                    fc.in_active_tile = (st.is_active != 0);
+                    if (cw <= 8 && ch <= 8) {
+                        uint64_t bb = 0;
+                        for (int y = lc_y0; y <= lc_y1; ++y) {
+                            bb |= static_cast<uint64_t>((l_cm[y] >> lx0) & 0xFFU) << ((y - lc_y0) * 8);
+                        }
+                        fc.is_8x8 = true; fc.bb = bb;
+                    } else {
+                        if (comp_pats_used >= comp_pats.size()) comp_pats.emplace_back();
+                        Pattern2D& p = comp_pats[comp_pats_used];
+                        p.width = cw; p.height = ch; p.cells.clear(); p.lh_states.clear();
+                        for (int y = lc_y0; y <= lc_y1; ++y) {
+                            uint32_t rv = l_cm[y];
+                            while (rv != 0) {
+                                const int x = ctz32(rv); rv &= (rv - 1);
+                                p.cells.push_back({x - lx0, y - lc_y0});
+                            }
+                        }
+                        fc.is_8x8 = false; fc.pat_idx = comp_pats_used++;
+                    }
+                    fast_comps.push_back(fc);
+                    continue;
+                }
+
                 front_list_buf.clear();
                 comp_list_buf.clear();
 
-                std::memset(front_tiles24_buf[seed_tid].rows, 0, sizeof(front_tiles24_buf[seed_tid].rows));
-                front_tiles24_buf[seed_tid].rows[seed_y] = seed_bit;
+                std::memcpy(front_tiles24_buf[seed_tid].rows, l_cm, sizeof(l_cm));
                 in_front_buf[seed_tid] = 1;
                 front_list_buf.push_back(seed_tid);
 
-                std::memset(comp_tiles24_buf[seed_tid].rows, 0, sizeof(comp_tiles24_buf[seed_tid].rows));
-                comp_tiles24_buf[seed_tid].rows[seed_y] = seed_bit;
+                std::memcpy(comp_tiles24_buf[seed_tid].rows, l_cm, sizeof(l_cm));
                 in_comp_buf[seed_tid] = 1;
                 comp_list_buf.push_back(seed_tid);
 
@@ -3674,25 +3595,48 @@ struct WorkerContext {
 
                         // 24 bits + 2 padding each side = 28 bits; 24 rows + 4 = 28 rows
                         uint32_t dil[28]{};
+                        uint32_t dil_or = 0;
                         for (int y = 0; y < 24; ++y) {
                             const uint32_t row = ft.rows[y];
                             if (row == 0) continue;
                             const uint32_t r = row << 2;
                             const uint32_t hd = r | (r << 1) | (r >> 1) | (r << 2) | (r >> 2);
+                            dil_or |= hd;
                             dil[y + 0] |= hd;
                             dil[y + 1] |= hd;
                             dil[y + 2] |= hd;
                             dil[y + 3] |= hd;
                             dil[y + 4] |= hd;
                         }
+                        const bool hit_w = (dil_or & 3U) != 0;
+                        const bool hit_e = (dil_or >> 26) != 0;
+                        const bool hit_n = (dil[0] | dil[1]) != 0;
+                        const bool hit_s = (dil[26] | dil[27]) != 0;
+                        const Tile24& g_ft = g.tiles[rem_keys_buf[ftid]];
+                        (void)ftx; (void)fty;
+                        static constexpr int8_t kDxyToNbr[3][3] = {
+                            {0, 1, 2},
+                            {3, -1, 4},
+                            {5, 6, 7}
+                        };
 
                         for (int dy = -1; dy <= 1; ++dy) {
+                            if (dy == -1 && !hit_n) continue;
+                            if (dy == 1 && !hit_s) continue;
                             const int ry0 = (dy == -1) ? 0 : (dy == 0 ? 2 : 26);
                             const int ry_cnt = (dy == 0) ? 24 : 2;
                             const int dst_y0 = (dy == -1) ? 22 : 0;
 
                             for (int dx = -1; dx <= 1; ++dx) {
-                                const int32_t ntid_s = find_rem(ftx + dx, fty + dy);
+                                if (dx == -1 && !hit_w) continue;
+                                if (dx == 1 && !hit_e) continue;
+                                int32_t ntid_s = -1;
+                                if (dx == 0 && dy == 0) {
+                                    ntid_s = static_cast<int32_t>(ftid);
+                                } else {
+                                    const int32_t gni = g_ft.nbr[kDxyToNbr[dy + 1][dx + 1]];
+                                    if (gni >= 0) ntid_s = rem_buckets_buf[static_cast<uint32_t>(gni)];
+                                }
                                 if (ntid_s < 0) continue;
                                 const uint32_t ntid = static_cast<uint32_t>(ntid_s);
                                 RemTile24& rt = rem_tiles24_buf[ntid];
@@ -4643,7 +4587,7 @@ struct WorkerContext {
         for (size_t idx = 0; idx < g.active_tiles.size(); ) {
             const uint32_t tid = g.active_tiles[idx];
             Tile24& t = g.tiles[tid];
-            if (t.pop != 5 || t.nbr_nz_mask != 0) { ++idx; continue; }
+            if (t.pop != 5) { ++idx; continue; }
 
             int y0 = 24, y1 = -1;
             uint32_t or_x = 0;
@@ -4706,22 +4650,23 @@ struct WorkerContext {
             const int64_t gx1 = gx0 + 2;
             const int64_t gy1 = gy0 + 2;
 
-            int64_t ox0 = std::numeric_limits<int64_t>::max();
-            int64_t oy0 = std::numeric_limits<int64_t>::max();
-            int64_t ox1 = std::numeric_limits<int64_t>::min();
-            int64_t oy1 = std::numeric_limits<int64_t>::min();
+            if (t.nbr_nz_mask != 0) {
+                const uint32_t m5 = (x0 >= 1) ? (0x1FU << (x0 + 3)) : (0x0FU << 4);
+                bool r1_stray = false;
+                for (int y = 0; y < 24; ++y) {
+                    const uint32_t r = t.r1[4 + y] & 0x0FFFFFF0U;
+                    if (r != 0 && (y < y0 - 1 || y > y1 + 1 || (r & ~m5) != 0)) { r1_stray = true; break; }
+                }
+                if (r1_stray) { ++idx; continue; }
+            }
+            bool box_sep = true;
             for (const TileBox24& tb : peel_boxes_scratch) {
                 if (tb.tid == tid) continue;
-                ox0 = std::min(ox0, tb.x0);
-                oy0 = std::min(oy0, tb.y0);
-                ox1 = std::max(ox1, tb.x1);
-                oy1 = std::max(oy1, tb.y1);
+                const bool sep_x = (dx > 0) ? (gx0 >= tb.x1 + 8) : (gx1 <= tb.x0 - 8);
+                const bool sep_y = (dy > 0) ? (gy0 >= tb.y1 + 8) : (gy1 <= tb.y0 - 8);
+                if (!sep_x && !sep_y) { box_sep = false; break; }
             }
-            if (ox1 >= ox0) {
-                const bool sep_x = (dx > 0) ? (gx0 >= ox1 + 8) : (gx1 <= ox0 - 8);
-                const bool sep_y = (dy > 0) ? (gy0 >= oy1 + 8) : (gy1 <= oy0 - 8);
-                if (!sep_x && !sep_y) { ++idx; continue; }
-            }
+            if (!box_sep) { ++idx; continue; }
 
             bool ok_pg = true;
             for (const PeeledGlider& pg : g.peeled_gliders) {
@@ -4781,18 +4726,43 @@ struct WorkerContext {
         const size_t n_peeled = g.peeled_gliders.size();
 
         if (!already_extracted) {
-            if (n_peeled > 0 && g.live_pop > 0) {
-                extract_fast_comps_24(g);
-                bool peel_coll = false;
-                if (!check_fast_comps_stabilized(256, &g.peeled_gliders, g.total_gen(), &peel_coll)) {
-                    if (peel_coll && !cfg.allow_glider_peeling) {
-                        const int tg_cur = g.total_gen();
-                        for (const PeeledGlider& pg : g.peeled_gliders) {
-                            reinject_glider_24(g, pg, tg_cur);
+            bool skip_to_fast64 = false;
+            bool peeled_bbox_clear = false;
+            int64_t f_min_x = 0, f_min_y = 0, f_max_x = 0, f_max_y = 0;
+            if (n_peeled > 0 && g.live_pop > 0 && g.active_tiles.empty() && !g.last_stab_odd) {
+                if (g.bounding_box(f_min_x, f_min_y, f_max_x, f_max_y, false)) {
+                    bool clear = true;
+                    const int tg_cur = g.total_gen();
+                    for (const PeeledGlider& pg : g.peeled_gliders) {
+                        if (!glider_ray_clear(pg, tg_cur, f_min_x, f_min_y, f_max_x, f_max_y)) { clear = false; break; }
+                    }
+                    if (clear) {
+                        peeled_bbox_clear = true;
+                        if ((f_max_x - f_min_x + 1) <= 64 && (f_max_y - f_min_y + 1) <= 64) {
+                            skip_to_fast64 = true;
                         }
-                        g.peeled_gliders.clear();
-                        g.peel_enabled = false;
-                        return;
+                    }
+                }
+            }
+            if (n_peeled > 0 && g.live_pop > 0 && !skip_to_fast64) {
+                if (peeled_bbox_clear && rule.kind == RuleKind::B3S23) {
+                    uint64_t nb24 = 0, nbl24 = 0;
+                    extract_fast_comps_24(g, false, &nb24, &nbl24);
+                    for (uint64_t k = 0; k < nb24; ++k) record_code_id(block_code_id, soup_idx, is_sample);
+                    for (uint64_t k = 0; k < nbl24; ++k) record_code_id(blinker_code_id, soup_idx, is_sample);
+                } else {
+                    extract_fast_comps_24(g);
+                    bool peel_coll = false;
+                    if (!check_fast_comps_stabilized(256, &g.peeled_gliders, g.total_gen(), &peel_coll)) {
+                        if (peel_coll && !cfg.allow_glider_peeling) {
+                            const int tg_cur = g.total_gen();
+                            for (const PeeledGlider& pg : g.peeled_gliders) {
+                                reinject_glider_24(g, pg, tg_cur);
+                            }
+                            g.peeled_gliders.clear();
+                            g.peel_enabled = false;
+                            return;
+                        }
                     }
                 }
                 for (const FastComp& fc : fast_comps) {
@@ -5102,21 +5072,58 @@ struct WorkerContext {
 
     __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vpopcntdq,avx2")))
     void step4_grid24_avx512(FastSparseGrid24& g) {
-        const size_t total_tiles = g.active_tiles.size();
         g.next_active_tiles.clear();
-        if (eval24_tids.size() < total_tiles) eval24_tids.resize(total_tiles);
-
-        size_t eval_n = 0;
-        for (size_t idx = 0; idx < total_tiles; ++idx) {
+        eval24_tids.clear();
+        sleep24_tids.clear();
+        for (size_t idx = 0; idx < g.active_tiles.size(); ++idx) {
+            if (idx + 3 < g.active_tiles.size()) {
+                const Tile24& pt = g.tiles[g.active_tiles[idx + 3]];
+                __builtin_prefetch(&pt.tx, 0, 3);
+                __builtin_prefetch(pt.row, 0, 3);
+            }
             const uint32_t tid = g.active_tiles[idx];
-            Tile24& t = g.tiles[tid];
-            t.queued = false;
-            if (update_tile24_boundary_avx512(g, t)) {
-                eval24_tids[eval_n++] = tid;
-            } else if (!t.queued) {
-                t.active = false;
+            {
+                const Tile24& t = g.tiles[tid];
+                if (t.dirty_mask == 0) {
+                    if (t.pop != 0 || t.r1_nz) eval24_tids.push_back(tid);
+                    else sleep24_tids.push_back(tid);
+                    continue;
+                }
+                const uint8_t rw = t.rim_wm & kDirtyToRim[t.dirty_mask];
+                if (rw != 0) {
+                    const int32_t tx = t.tx;
+                    const int32_t ty = t.ty;
+                    uint32_t m = rw;
+                    while (m != 0) {
+                        const int d = ctz32(m);
+                        m &= (m - 1);
+                        const int32_t ni = g.tiles[tid].nbr[d];
+                        if (ni >= 0) {
+                            if (!g.tiles[static_cast<uint32_t>(ni)].queued) {
+                                g.mark_active(static_cast<uint32_t>(ni));
+                            }
+                        } else {
+                            const uint32_t nidx = g.get_or_create_tile(tx + kNbrDx[d], ty + kNbrDy[d]);
+                            g.mark_active(nidx);
+                        }
+                    }
+                }
+            }
+            if (update_tile24_boundary_avx512(g, g.tiles[tid])) {
+                eval24_tids.push_back(tid);
+            } else {
+                sleep24_tids.push_back(tid);
             }
         }
+        for (uint32_t eid : eval24_tids) {
+            g.tiles[eid].queued = false;
+        }
+        for (uint32_t sid : sleep24_tids) {
+            Tile24& st = g.tiles[sid];
+            st.queued = false;
+            st.active = false;
+        }
+        const size_t eval_n = eval24_tids.size();
 
         __m512i acc_d1 = _mm512_setzero_si512();
         __m512i acc_d2 = _mm512_setzero_si512();
@@ -5175,23 +5182,63 @@ struct WorkerContext {
 
     __attribute__((target("avx2,popcnt")))
     void step4_grid24_avx2(FastSparseGrid24& g) {
-        const size_t total_tiles = g.active_tiles.size();
         g.next_active_tiles.clear();
-        if (eval24_tids.size() < total_tiles) eval24_tids.resize(total_tiles);
-
-        size_t eval_n = 0;
-        for (size_t idx = 0; idx < total_tiles; ++idx) {
+        eval24_tids.clear();
+        sleep24_tids.clear();
+        for (size_t idx = 0; idx < g.active_tiles.size(); ++idx) {
+            if (idx + 3 < g.active_tiles.size()) {
+                const Tile24& pt = g.tiles[g.active_tiles[idx + 3]];
+                __builtin_prefetch(&pt.tx, 0, 3);
+                __builtin_prefetch(pt.row, 0, 3);
+            }
             const uint32_t tid = g.active_tiles[idx];
-            Tile24& t = g.tiles[tid];
-            t.queued = false;
-            if (update_tile24_boundary_avx2(g, t)) {
-                eval24_tids[eval_n++] = tid;
-            } else if (!t.queued) {
-                t.active = false;
+            {
+                const Tile24& t = g.tiles[tid];
+                if (t.dirty_mask == 0) {
+                    if (t.pop != 0 || t.r1_nz) eval24_tids.push_back(tid);
+                    else sleep24_tids.push_back(tid);
+                    continue;
+                }
+                const uint8_t rw = t.rim_wm & kDirtyToRim[t.dirty_mask];
+                if (rw != 0) {
+                    const int32_t tx = t.tx;
+                    const int32_t ty = t.ty;
+                    uint32_t m = rw;
+                    while (m != 0) {
+                        const int d = ctz32(m);
+                        m &= (m - 1);
+                        const int32_t ni = g.tiles[tid].nbr[d];
+                        if (ni >= 0) {
+                            if (!g.tiles[static_cast<uint32_t>(ni)].queued) {
+                                g.mark_active(static_cast<uint32_t>(ni));
+                            }
+                        } else {
+                            const uint32_t nidx = g.get_or_create_tile(tx + kNbrDx[d], ty + kNbrDy[d]);
+                            g.mark_active(nidx);
+                        }
+                    }
+                }
+            }
+            if (update_tile24_boundary_avx2(g, g.tiles[tid])) {
+                eval24_tids.push_back(tid);
+            } else {
+                sleep24_tids.push_back(tid);
             }
         }
+        for (uint32_t eid : eval24_tids) {
+            g.tiles[eid].queued = false;
+        }
+        for (uint32_t sid : sleep24_tids) {
+            Tile24& st = g.tiles[sid];
+            st.queued = false;
+            st.active = false;
+        }
+        const size_t eval_n = eval24_tids.size();
 
-        uint32_t any1 = 0, any2 = 0, any3 = 0, any4 = 0;
+        __m256i acc_d1 = _mm256_setzero_si256();
+        __m256i acc_d2 = _mm256_setzero_si256();
+        __m256i acc_d3 = _mm256_setzero_si256();
+        __m256i acc_d4 = _mm256_setzero_si256();
         for (size_t ei = 0; ei < eval_n; ++ei) {
             const uint32_t tid = eval24_tids[ei];
             if (ei + 1 < eval_n) {
@@ -5202,17 +5249,17 @@ struct WorkerContext {
             Tile24& t = g.tiles[tid];
             uint8_t dtwm = 0, v4wm = 0;
             uint16_t new_pop = 0;
-            if (eval_tile24_4gen_inplace_4ymm_avx2(t, any1, any2, any3, any4, dtwm, v4wm, new_pop)) {
+            if (eval_tile24_4gen_inplace_4ymm_avx2(t, acc_d1, acc_d2, acc_d3, acc_d4, dtwm, v4wm, new_pop)) {
                 commit_tile24_result(g, tid, dtwm, v4wm, new_pop);
             } else if (!g.tiles[tid].queued) {
                 g.tiles[tid].active = false;
             }
         }
         if (eval_n > 0) {
-            const bool b1 = (any1 != 0);
-            const bool b2 = (any2 != 0);
-            const bool b3 = (any3 != 0);
-            const bool b4 = (any4 != 0);
+            const bool b1 = !_mm256_testz_si256(acc_d1, acc_d1);
+            const bool b2 = !_mm256_testz_si256(acc_d2, acc_d2);
+            const bool b3 = !_mm256_testz_si256(acc_d3, acc_d3);
+            const bool b4 = !_mm256_testz_si256(acc_d4, acc_d4);
             if (g.last_b4 && !b1)      g.last_stab_odd = true;
             else if (b1 && !b2)        g.last_stab_odd = false;
             else if (b2 && !b3)        g.last_stab_odd = true;
@@ -5252,30 +5299,6 @@ struct WorkerContext {
                 }
                 finish_stage_b_grid24(g, false);
                 return;
-            }
-
-            // Sound transitive 4-cell rim pre-wake before 4-gen batch
-            for (size_t i = 0; i < g.active_tiles.size(); ++i) {
-                const uint32_t tid = g.active_tiles[i];
-                const Tile24& t = g.tiles[tid];
-                const uint8_t rw = t.rim_wm & (t.dt8_wm | kDirtyToRim[t.dirty_mask]);
-                if (rw == 0) continue;
-                const int32_t tx = g.tiles[tid].tx;
-                const int32_t ty = g.tiles[tid].ty;
-                uint32_t m = rw;
-                while (m != 0) {
-                    const int d = ctz32(m);
-                    m &= (m - 1);
-                    const int32_t ni = g.tiles[tid].nbr[d];
-                    if (ni >= 0) {
-                        if (!g.tiles[static_cast<uint32_t>(ni)].queued) {
-                            g.mark_active(static_cast<uint32_t>(ni));
-                        }
-                    } else {
-                        const uint32_t nidx = g.get_or_create_tile(tx + kNbrDx[d], ty + kNbrDy[d]);
-                        g.mark_active(nidx);
-                    }
-                }
             }
 
             if (!g.active_tiles.empty()) {
@@ -5381,7 +5404,7 @@ struct WorkerContext {
 
             if (g.peel_enabled && tg >= g.next_peel_gen) {
                 try_peel_gliders_24(g);
-                g.next_peel_gen = tg + 16;
+                g.next_peel_gen = tg + 32;
                 bool any_nonempty_act = false;
                 for (uint32_t tid : g.active_tiles) {
                     if (g.tiles[tid].pop != 0) { any_nonempty_act = true; break; }
@@ -5431,7 +5454,7 @@ struct WorkerContext {
                     g.next_check_gen = tg + 24;
                     continue;
                 }
-                const int cd = (tg < 512) ? 24 : (tg < 2048 ? 48 : 96);
+                const int cd = (tg < 512) ? 32 : (tg < 2048 ? 64 : 128);
                 g.next_check_gen = tg + cd;
             }
         }
@@ -5444,235 +5467,6 @@ struct WorkerContext {
         run_stage_b_grid24();
 #endif
     }
-
-#if defined(__GNUC__) || defined(__clang__)
-    void flush_stage_a2_queue() {
-        if (stage_a2_queue.empty()) return;
-
-        alignas(64) uint64_t buf0[128 * 16]{};
-        alignas(64) uint64_t buf1[128 * 16]{};
-        alignas(64) uint64_t buf2[128 * 16]{};
-        alignas(64) uint64_t buf3[128 * 16]{};
-        uint64_t* cur = buf0;
-        uint64_t* p1  = buf1;
-        uint64_t* p2  = buf2;
-        uint64_t* p3  = buf3;
-
-        uint64_t lane_soup[8]{};
-        int lane_gen[8]{};
-        int lane_steps[8]{};
-        uint8_t active_mask = 0;
-        size_t qpos = 0;
-        const size_t qn = stage_a2_queue.size();
-
-        auto load_lane128 = [&](int l, const StageA2Item& it) {
-            lane_soup[l] = it.soup_idx;
-            lane_gen[l] = it.gen;
-            lane_steps[l] = 0;
-            for (int y = 0; y < 32; ++y) {
-                cur[y * 16 + l] = 0; cur[y * 16 + 8 + l] = 0;
-                p1[y * 16 + l]  = 0; p1[y * 16 + 8 + l]  = 0;
-                p2[y * 16 + l]  = 0; p2[y * 16 + 8 + l]  = 0;
-                p3[y * 16 + l]  = 0; p3[y * 16 + 8 + l]  = 0;
-            }
-            for (int y = 0; y < 64; ++y) {
-                const uint64_t cw = it.cur[y];
-                const uint64_t pw = it.prev[y];
-                cur[(32 + y) * 16 + l]     = cw << 32;
-                cur[(32 + y) * 16 + 8 + l] = cw >> 32;
-                p1[(32 + y) * 16 + l]      = pw << 32;
-                p1[(32 + y) * 16 + 8 + l]  = pw >> 32;
-                p2[(32 + y) * 16 + l]      = 0; p2[(32 + y) * 16 + 8 + l] = 0;
-                p3[(32 + y) * 16 + l]      = 0; p3[(32 + y) * 16 + 8 + l] = 0;
-            }
-            for (int y = 96; y < 128; ++y) {
-                cur[y * 16 + l] = 0; cur[y * 16 + 8 + l] = 0;
-                p1[y * 16 + l]  = 0; p1[y * 16 + 8 + l]  = 0;
-                p2[y * 16 + l]  = 0; p2[y * 16 + 8 + l]  = 0;
-                p3[y * 16 + l]  = 0; p3[y * 16 + 8 + l]  = 0;
-            }
-        };
-        auto clear_lane128 = [&](int l) {
-            for (int y = 0; y < 128; ++y) {
-                cur[y * 16 + l] = 0; cur[y * 16 + 8 + l] = 0;
-                p1[y * 16 + l]  = 0; p1[y * 16 + 8 + l]  = 0;
-                p2[y * 16 + l]  = 0; p2[y * 16 + 8 + l]  = 0;
-                p3[y * 16 + l]  = 0; p3[y * 16 + 8 + l]  = 0;
-            }
-        };
-
-        int band_y0 = 32;
-        int band_y1 = 95;
-        for (int l = 0; l < 8; ++l) {
-            if (qpos < qn) {
-                load_lane128(l, stage_a2_queue[qpos++]);
-                active_mask |= static_cast<uint8_t>(1u << l);
-            }
-        }
-
-        const int eff_a2_max = std::min(cfg.max_gen, (cfg.stage_a_max_gen >= 256) ? 512 : cfg.stage_a_max_gen);
-        constexpr uint64_t kLeftBorderMask  = 0x0000000000000003ULL;
-        constexpr uint64_t kRightBorderMask = 0xC000000000000000ULL;
-
-        while (active_mask != 0) {
-            b3s23_step_8x128_avx512(cur, p3, band_y0, band_y1);
-            const int ay0 = (band_y0 > 0) ? (band_y0 - 1) : 0;
-            const int ay1 = (band_y1 < 127) ? (band_y1 + 1) : 127;
-            if (ay0 > 0) std::memset(p3 + (ay0 - 1) * 16, 0, 16 * sizeof(uint64_t));
-            if (ay0 > 1) std::memset(p3 + (ay0 - 2) * 16, 0, 16 * sizeof(uint64_t));
-            if (ay1 < 127) std::memset(p3 + (ay1 + 1) * 16, 0, 16 * sizeof(uint64_t));
-            if (ay1 < 126) std::memset(p3 + (ay1 + 2) * 16, 0, 16 * sizeof(uint64_t));
-            b3s23_step_8x128_avx512(p3, p2, ay0, ay1);
-
-            uint64_t* old_cur = cur;
-            uint64_t* old_p1  = p1;
-            cur = p2;
-            p1  = p3;
-            p2  = old_cur;
-            p3  = old_p1;
-
-            const int sy0 = (ay0 > 0) ? (ay0 - 1) : 0;
-            const int sy1 = (ay1 < 127) ? (ay1 + 1) : 127;
-            int next_y0 = 128;
-            int next_y1 = -1;
-
-            uint64_t diff[8]{};
-            uint64_t col_l_or[8]{}, col_r_or[8]{};
-            uint64_t row_border_or[8]{};
-
-            for (int y = sy0; y <= sy1; ++y) {
-                const uint64_t* cl = cur + y * 16;
-                const uint64_t* cr = cur + y * 16 + 8;
-                const uint64_t* pl_1 = p1 + y * 16;
-                const uint64_t* pr_1 = p1 + y * 16 + 8;
-                const uint64_t* pl_2 = p2 + y * 16;
-                const uint64_t* pr_2 = p2 + y * 16 + 8;
-                const bool is_border_row = (y <= 1 || y >= 126);
-                uint64_t row_any = 0;
-                for (int l = 0; l < 8; ++l) {
-                    diff[l] |= (cl[l] ^ pl_2[l]) | (cr[l] ^ pr_2[l]);
-                    const uint64_t bl = cl[l] | pl_1[l];
-                    const uint64_t br = cr[l] | pr_1[l];
-                    col_l_or[l] |= bl;
-                    col_r_or[l] |= br;
-                    row_any |= bl | br | pl_2[l] | pr_2[l];
-                    if (is_border_row) row_border_or[l] |= (bl | br);
-                }
-                if (row_any != 0) {
-                    if (y < next_y0) next_y0 = y;
-                    next_y1 = y;
-                }
-            }
-            if (next_y1 >= next_y0) {
-                band_y0 = next_y0;
-                band_y1 = next_y1;
-            } else {
-                band_y0 = 60;
-                band_y1 = 67;
-            }
-
-            for (int l = 0; l < 8; ++l) {
-                if ((active_mask & (1u << l)) == 0) continue;
-                lane_gen[l] += 2;
-                ++lane_steps[l];
-
-                const bool border = (row_border_or[l] != 0) ||
-                                    ((col_l_or[l] & kLeftBorderMask) != 0) ||
-                                    ((col_r_or[l] & kRightBorderMask) != 0);
-                const bool p2_eq = (lane_steps[l] >= 1 && diff[l] == 0);
-                const bool timeout = (lane_gen[l] >= eff_a2_max);
-
-                if (border || p2_eq || timeout) {
-                    uint64_t cl_out[128], cr_out[128];
-                    for (int y = 0; y < 128; ++y) {
-                        cl_out[y] = cur[y * 16 + l];
-                        cr_out[y] = cur[y * 16 + 8 + l];
-                    }
-
-                    if (p2_eq && !border) {
-                        ++stage_a_stabilized;
-                        if (lane_steps[l] >= 1) {
-                            uint64_t diff_odd = 0;
-                            for (int y = sy0; y <= sy1; ++y) {
-                                diff_odd |= (p1[y * 16 + l] ^ p3[y * 16 + l]) |
-                                            (p1[y * 16 + 8 + l] ^ p3[y * 16 + 8 + l]);
-                            }
-                            if (diff_odd == 0) {
-                                for (int y = 0; y < 128; ++y) {
-                                    cl_out[y] = p1[y * 16 + l];
-                                    cr_out[y] = p1[y * 16 + 8 + l];
-                                }
-                            }
-                        }
-
-                        int y0 = 128, y1 = -1;
-                        uint64_t or_l = 0, or_r = 0;
-                        for (int y = 0; y < 128; ++y) {
-                            if ((cl_out[y] | cr_out[y]) != 0) {
-                                if (y0 == 128) y0 = y;
-                                y1 = y;
-                                or_l |= cl_out[y];
-                                or_r |= cr_out[y];
-                            }
-                        }
-                        if (y1 < y0) {
-                            uint64_t empty64[64]{};
-                            extract_ash_64x64(empty64, lane_soup[l], true);
-                        } else {
-                            const int min_x = (or_l != 0) ? ctz64(or_l) : (64 + ctz64(or_r));
-                            const int max_x = (or_r != 0) ? (64 + 63 - clz64(or_r)) : (63 - clz64(or_l));
-                            if ((max_x - min_x + 1) <= 64 && (y1 - y0 + 1) <= 64) {
-                                uint64_t rows64[64]{};
-                                for (int y = y0; y <= y1; ++y) {
-                                    uint64_t v = 0;
-                                    if (min_x < 64) v |= (cl_out[y] >> min_x);
-                                    if (min_x > 0 && min_x < 64) v |= (cr_out[y] << (64 - min_x));
-                                    else if (min_x >= 64) v |= (cr_out[y] >> (min_x - 64));
-                                    rows64[y - y0] = v;
-                                }
-                                extract_ash_64x64(rows64, lane_soup[l], true);
-                            } else {
-                                uint64_t pl_out[128], pr_out[128];
-                                for (int y = 0; y < 128; ++y) {
-                                    pl_out[y] = p1[y * 16 + l];
-                                    pr_out[y] = p1[y * 16 + 8 + l];
-                                }
-                                stage_b_grid24.load_128x128(cl_out, cr_out, pl_out, pr_out, lane_gen[l], lane_soup[l]);
-                                for (uint32_t tid : stage_b_grid24.active_tiles) {
-                                    stage_b_grid24.tiles[tid].active = false;
-                                }
-                                stage_b_grid24.active_tiles.clear();
-                                finish_stage_b_grid24(stage_b_grid24, false);
-                            }
-                        }
-                    } else if (lane_gen[l] >= cfg.max_gen) {
-                        stage_b_grid24.load_128x128(cl_out, cr_out, nullptr, nullptr, lane_gen[l], lane_soup[l]);
-                        finish_stage_b_grid24(stage_b_grid24, false);
-                    } else {
-                        ++stage_b_promoted;
-                        uint64_t pl_out[128], pr_out[128];
-                        for (int y = 0; y < 128; ++y) {
-                            pl_out[y] = p1[y * 16 + l];
-                            pr_out[y] = p1[y * 16 + 8 + l];
-                        }
-                        stage_b_grid24.load_128x128(cl_out, cr_out, pl_out, pr_out, lane_gen[l], lane_soup[l]);
-                        run_stage_b_grid24();
-                    }
-
-                    if (qpos < qn) {
-                        load_lane128(l, stage_a2_queue[qpos++]);
-                        if (32 < band_y0) band_y0 = 32;
-                        if (95 > band_y1) band_y1 = 95;
-                    } else {
-                        clear_lane128(l);
-                        active_mask &= static_cast<uint8_t>(~(1u << l));
-                    }
-                }
-            }
-        }
-        stage_a2_queue.clear();
-    }
-#endif
 
     inline void make_seed(uint64_t soup_idx, SoupSeed& seed_out) const {
         if (cfg.use_hashsoup) {
@@ -5929,9 +5723,6 @@ struct WorkerContext {
         }
 
         if (use_tile24) {
-#if defined(__GNUC__) || defined(__clang__)
-            flush_stage_a2_queue();
-#endif
             drain_stage_b_pool24(true);
         } else {
             drain_stage_b_pool<NLanes>(true);

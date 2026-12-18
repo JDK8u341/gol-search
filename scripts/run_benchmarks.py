@@ -235,9 +235,9 @@ def _parse_drift_stats(text: str) -> Dict[str, Any]:
         })
         if prt is not None:
             out["printed_results"] = prt
-    m_res = re.search(r"(\d+)\s+results?", text)
-    if m_res:
-        out["reported_results"] = int(m_res.group(1))
+    m_cap = re.search(r"(\d+)\s+more results weren't printed", text)
+    if m_cap:
+        out["capped_results"] = int(m_cap.group(1))
     m_steps = re.search(r"(\d+)\s+steps", text)
     if m_steps:
         out["steps"] = int(m_steps.group(1))
@@ -410,10 +410,13 @@ def bench_b3_ship_c3(
             "--max-time", "120",
             "--json", str(golx_json),
         ], timeout=150)
-        if rc_g == 0 and golx_json.exists() and golx_json.read_text().strip() not in ("", "[]"):
-            ver = verify_output("ship", golx_json)
-        elif rc_g == 0 and golx_json.exists():
-            ver = {"passed": True, "stdout": "0 ships (exhausted cleanly)"}
+        if rc_g == 0 and golx_json.exists():
+            raw_b3a = golx_json.read_text().strip()
+            try:
+                is_empty_b3a = (not raw_b3a) or (json.loads(raw_b3a) == [])
+            except Exception:
+                is_empty_b3a = False
+            ver = {"passed": True, "stdout": "0 ships (exhausted cleanly)"} if is_empty_b3a else verify_output("ship", golx_json)
         else:
             ver = {"passed": False, "stderr": err_g}
 
@@ -463,7 +466,11 @@ def bench_b3_ship_c3(
     ], timeout=lim_s + 30)
     if rc_g == 0 and golx_json.exists():
         raw_b3b = golx_json.read_text().strip()
-        if raw_b3b in ("", "[]"):
+        try:
+            is_empty_b3b = (not raw_b3b) or (json.loads(raw_b3b) == [])
+        except Exception:
+            is_empty_b3b = False
+        if is_empty_b3b:
             ver = {"passed": True, "stdout": "0 ships (exhausted cleanly)"}
         else:
             ver = verify_output("ship", golx_json)
@@ -788,6 +795,7 @@ def bench_b7_react_int(
             *extra_filter,
             "--json", str(g_out),
         ], timeout=int(max_t) + 30)
+        ver_c0 = verify_output("react", g_out) if (rc_g == 0 and g_out.exists() and g_out.read_text().strip()) else {"passed": False}
 
         rc_df, out_df, err_df, dt_df = run_cmd([
             str(drift_bin),
@@ -811,10 +819,69 @@ def bench_b7_react_int(
                 "returncode": rc_g,
                 "wall_sec": round(dt_g, 4),
                 "stats": _parse_golx_react_stats(out_g, g_out),
+                "verified": ver_c0["passed"],
+                "verify_summary": ver_c0.get("stdout", "").splitlines()[-1] if ver_c0.get("stdout") else "",
                 "summary": out_g.strip().splitlines()[:3],
             },
             "drift": {"returncode": rc_df, "wall_sec": round(dt_df, 4), "stats": _parse_drift_stats(out_df + "\n" + err_df)},
         })
+
+    # K=20 time-to-first-20 outcomes at T=1 (golx --max-outcomes 20 vs drift --max-results 20)
+    k20_json = artifacts_dir / "B7_a5_k20_t1.jsonl"
+    rc_k20, out_k20, err_k20, dt_k20 = run_cmd([
+        str(golx_bin), "react",
+        "--rule", "B3/S23-a5",
+        "--mode", "drifter",
+        "--input", str(lh_in),
+        "--max-changed", "6",
+        "--max-size", "4x4",
+        "--max-gen", "60",
+        "--complete", "0",
+        "--max-outcomes", "20",
+        "--max-time", "15",
+        "--threads", "1",
+        *extra_filter,
+        "--json", str(k20_json),
+    ], timeout=30)
+    ver_k20 = verify_output("react", k20_json) if (rc_k20 == 0 and k20_json.exists() and k20_json.read_text().strip()) else {"passed": False}
+
+    drift_k20 = run_streaming_until_k_matches(
+        [
+            str(drift_bin),
+            "--rule", "B3/S23-a5",
+            "--pattern", str(lh_in),
+            "--max-changed", "6",
+            "--size", "4x4",
+            "--skip", "stable,fizzle",
+            "--min-period", "4",
+            "--no-pics", "--no-rle", "--no-finish", "--no-save",
+            "--max-results", "20",
+            "--threads", "1",
+            "--max-time", "15",
+        ],
+        pattern=re.compile(r"^\*\*\*\*\* #"),
+        target_matches=20,
+        timeout=20.0,
+    )
+    drift_k20_sec = drift_k20["k_match_sec"] or drift_k20["elapsed_sec"]
+    runs.append({
+        "workload": "a5_spark_k20_t1",
+        "threads": 1,
+        "target_outcomes": 20,
+        "golx_complete0": {
+            "returncode": rc_k20,
+            "wall_sec": round(dt_k20, 4),
+            "stats": _parse_golx_react_stats(out_k20, k20_json),
+            "verified": ver_k20["passed"],
+            "verify_summary": ver_k20.get("stdout", "").splitlines()[-1] if ver_k20.get("stdout") else "",
+        },
+        "drift": {
+            "k20_sec": round(drift_k20_sec, 4),
+            "matches_found": drift_k20["matches_found"],
+            "timed_out": drift_k20["timed_out"],
+        },
+        "speedup_k20": round(drift_k20_sec / dt_k20, 3) if dt_k20 > 0 else None,
+    })
 
     comp_json = artifacts_dir / "B7_a5_c1_verify.jsonl"
     rc_c, _, _, _ = run_cmd([
@@ -839,6 +906,7 @@ def bench_b7_react_int(
         "id": "B7",
         "category": "react",
         "rule": "B3/S23-a5",
+        "note": "golx.outcomes_found is rhash-deduplicated unique outcomes whereas drift.oscillators_found counts raw pre-seenRotor oscillator leaves and drift.printed_results is its capped/unique-rotor stream",
         "runs": runs,
         "complete1_verification": ver_b7,
     }
@@ -980,10 +1048,15 @@ def run_colab(args: argparse.Namespace) -> int:
             return 1
 
         try:
-            print("[colab] Uploading clean source tarball...")
-            rc, out, err, _ = run_cmd([colab_bin, "upload", "-s", session, str(src_tar), "/content/golx_src.tar.gz"], timeout=300)
-            if rc != 0:
-                raise RuntimeError(f"colab upload failed:\n{out}\n{err}")
+            print("[colab] Uploading clean source tarball...", flush=True)
+            for attempt in range(1, 5):
+                rc, out, err, _ = run_cmd([colab_bin, "upload", "-s", session, str(src_tar), "/content/golx_src.tar.gz"], timeout=300)
+                if rc == 0:
+                    break
+                if attempt == 4:
+                    raise RuntimeError(f"colab upload failed:\n{out}\n{err}")
+                print(f"[colab] Upload attempt {attempt} failed (retrying in 5s): {err.strip()}", flush=True)
+                time.sleep(5)
 
             extra_flags = []
             if args.quick:
@@ -1000,53 +1073,108 @@ def run_colab(args: argparse.Namespace) -> int:
                 extra_flags.extend(["--threads-max", str(args.threads_max)])
 
             remote_py = tmp_path / "colab_driver.py"
-            remote_py.write_text(f"""import subprocess, sys, tarfile, shutil
+            remote_py.write_text(f"""import subprocess, sys, tarfile, shutil, traceback
 from pathlib import Path
 
 work = Path('/content/gol_search')
-if work.exists():
-    shutil.rmtree(work)
-work.mkdir(parents=True)
-with tarfile.open('/content/golx_src.tar.gz', 'r:gz') as tf:
-    tf.extractall(work)
+done_path = Path('/content/colab_gate1.done')
+rc_final = 1
 
-def sh(cmd):
-    print('>>>', cmd, flush=True)
-    r = subprocess.run(cmd, cwd=str(work), shell=True)
-    if r.returncode != 0:
-        raise SystemExit(r.returncode)
+try:
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+    with tarfile.open('/content/golx_src.tar.gz', 'r:gz') as tf:
+        tf.extractall(work)
 
-sh('sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build cmake g++ gcc make python3 >/dev/null 2>&1 || true')
-sh('bash scripts/build.sh')
-sh('bash scripts/setup_baselines.sh')
-sh('ctest --test-dir build --output-on-failure')
-sh('python3 tests/verify_results.py --self-test')
-sh('python3 -u scripts/run_benchmarks.py --mode local --out-dir /content/gol_search/results/colab {" ".join(extra_flags)}')
+    def sh(cmd):
+        print('>>>', cmd, flush=True)
+        r = subprocess.run(cmd, cwd=str(work), shell=True)
+        if r.returncode != 0:
+            raise SystemExit(r.returncode)
 
-with tarfile.open('/content/colab_results.tar.gz', 'w:gz') as tf:
-    tf.add('/content/gol_search/results/colab', arcname='.')
-print('[colab_driver] DONE', flush=True)
+    sh('sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build cmake g++ gcc make python3 >/dev/null 2>&1 || true')
+    sh('bash scripts/build.sh')
+    sh('bash scripts/setup_baselines.sh')
+    sh('ctest --test-dir build --output-on-failure')
+    sh('python3 tests/verify_results.py --self-test')
+    sh('python3 -u scripts/run_benchmarks.py --mode local --out-dir /content/gol_search/results/colab {" ".join(extra_flags)}')
+
+    with tarfile.open('/content/colab_results.tar.gz', 'w:gz') as tf:
+        tf.add('/content/gol_search/results/colab', arcname='.')
+    rc_final = 0
+    print('[colab_driver] DONE', flush=True)
+except SystemExit as e:
+    rc_final = int(e.code) if isinstance(e.code, int) else 1
+    print(f'[colab_driver] FAILED exit={{rc_final}}', flush=True)
+except Exception:
+    traceback.print_exc()
+    rc_final = 1
+finally:
+    done_path.write_text(str(rc_final), encoding='utf-8')
 """, encoding="utf-8")
 
-            print("[colab] Executing build + baselines + CTest + verify + benchmarks on Colab VM...")
-            rc, out, err, _ = run_cmd([colab_bin, "exec", "-s", session, "--timeout", "0", "-f", str(remote_py)], timeout=7200)
-            print(out)
-            if err:
-                print(err, file=sys.stderr)
+            rc, out, err, _ = run_cmd([colab_bin, "upload", "-s", session, str(remote_py), "/content/colab_driver.py"], timeout=120)
             if rc != 0:
-                raise RuntimeError(f"colab exec failed with exit code {rc}")
+                raise RuntimeError(f"colab upload driver failed:\n{out}\n{err}")
+
+            launch_py = tmp_path / "colab_launch.py"
+            launch_py.write_text("""import subprocess, os
+for p in ('/content/colab_gate1.done', '/content/colab_gate1.log', '/content/colab_results.tar.gz'):
+    if os.path.exists(p):
+        os.remove(p)
+log_f = open('/content/colab_gate1.log', 'w', buffering=1)
+proc = subprocess.Popen(
+    ['python3', '-u', '/content/colab_driver.py'],
+    stdin=subprocess.DEVNULL,
+    stdout=log_f,
+    stderr=subprocess.STDOUT,
+    start_new_session=True,
+)
+print(f'DETACHED_PID={proc.pid}', flush=True)
+""", encoding="utf-8")
+
+            print("[colab] Launching detached build + baselines + CTest + verify + benchmarks on Colab VM...", flush=True)
+            rc, out, err, _ = run_cmd([colab_bin, "exec", "-s", session, "--timeout", "60", "-f", str(launch_py)], timeout=120)
+            print(out.strip(), flush=True)
+            if rc != 0:
+                raise RuntimeError(f"colab launch failed (exit {rc}):\n{out}\n{err}")
+
+            t_wait0 = time.monotonic()
+            max_wait_sec = 3600.0
+            while True:
+                time.sleep(30)
+                rc_ls, out_ls, _, _ = run_cmd([colab_bin, "ls", "-s", session, "/content"], timeout=60)
+                elapsed_min = (time.monotonic() - t_wait0) / 60.0
+                if rc_ls == 0 and "colab_gate1.done" in out_ls.splitlines():
+                    print(f"[colab] Detected colab_gate1.done after {elapsed_min:.1f}m.", flush=True)
+                    break
+                print(f"[colab] Still running ({elapsed_min:.1f}m elapsed)...", flush=True)
+                if (time.monotonic() - t_wait0) > max_wait_sec:
+                    raise TimeoutError(f"Colab benchmark exceeded {max_wait_sec}s")
+
+            local_done = tmp_path / "colab_gate1.done"
+            local_log = out_dir / "remote_gate1.log"
+            run_cmd([colab_bin, "download", "-s", session, "/content/colab_gate1.done", str(local_done)], timeout=120)
+            run_cmd([colab_bin, "download", "-s", session, "/content/colab_gate1.log", str(local_log)], timeout=180)
+            done_rc = int(local_done.read_text(encoding="utf-8").strip()) if local_done.exists() else 1
+            if local_log.exists():
+                log_txt = local_log.read_text(encoding="utf-8", errors="replace")
+                print("\n".join(log_txt.splitlines()[-40:]), flush=True)
+            if done_rc != 0:
+                raise RuntimeError(f"Remote colab_driver failed with exit code {done_rc} (see {local_log})")
 
             local_res_tar = tmp_path / "colab_results.tar.gz"
-            print("[colab] Downloading results tarball...")
+            print("[colab] Downloading results tarball...", flush=True)
             rc, out, err, _ = run_cmd([colab_bin, "download", "-s", session, "/content/colab_results.tar.gz", str(local_res_tar)], timeout=300)
             if rc != 0:
                 raise RuntimeError(f"colab download failed:\n{out}\n{err}")
 
             with tarfile.open(local_res_tar, "r:gz") as tf:
                 tf.extractall(out_dir)
-            print(f"[colab] Extracted Colab benchmark results into {out_dir}")
+            print(f"[colab] Extracted Colab benchmark results into {out_dir}", flush=True)
         finally:
-            print(f"[colab] Stopping session '{session}'...")
+            print(f"[colab] Stopping session '{session}'...", flush=True)
             run_cmd([colab_bin, "stop", "-s", session], timeout=120)
 
     return 0
