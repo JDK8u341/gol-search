@@ -1,3 +1,5 @@
+// Modified for Gol Desktop: opt-in progress counters.
+#include "golx/progress.hpp"
 #include "golx/engines/react_engine.hpp"
 
 #include <algorithm>
@@ -2615,6 +2617,7 @@ public:
             return;
         }
         shared.records.push_back(std::move(rec));
+        desktop::found(shared.records.back());
         size_t cur_n = shared.records.size();
         shared.emitted_count.store(cur_n, std::memory_order_relaxed);
         if (shared.cfg->max_outcomes > 0 && cur_n >= shared.cfg->max_outcomes) {
@@ -2976,6 +2979,7 @@ public:
         if ((local_nodes & 63ULL) == 0ULL && should_stop()) return true;
         if (enable_restarts && shared.exhausted_done.load(std::memory_order_relaxed)) return true;
         ++local_nodes;
+        if ((local_nodes & 255ULL) == 0) desktop::visit(256);
         maybe_donate_work();
 
         const bool use_ng = !enable_restarts || (local_nodes < 16384ULL) || (local_nogood_hits > 0);
@@ -3138,6 +3142,7 @@ public:
     }
 
     void flush_stats() {
+        desktop::visit(local_nodes & 255ULL);
         shared.nodes_explored.fetch_add(local_nodes, std::memory_order_relaxed);
         shared.prunes_changed.fetch_add(local_prunes_changed, std::memory_order_relaxed);
         shared.prunes_consistency.fetch_add(local_prunes_cons, std::memory_order_relaxed);
@@ -3430,11 +3435,13 @@ ReactResult run_drifter_engine(const ReactConfig& cfg,
     DrifterShared shared;
     shared.cfg = &cfg;
     shared.rule = eff_rule;
+    desktop::send_rule(*eff_rule);
     shared.compiled = eff_compiled;
     shared.tri = &tri;
     shared.accel = build_rule_accel(*eff_rule);
     shared.setup = std::move(setup);
     shared.start_time = std::chrono::steady_clock::now();
+    desktop::report("search", true);
 
     if (use_128) {
         run_drifter_with_dim<128>(shared, H, W, shift_r, shift_c);
@@ -3447,6 +3454,7 @@ ReactResult run_drifter_engine(const ReactConfig& cfg,
     res.rule = eff_rule->canonical_name;
     res.mode = ReactMode::Drifter;
     res.nodes_explored = shared.nodes_explored.load();
+    desktop::report("search", true);
     res.prunes_changed = shared.prunes_changed.load();
     res.prunes_consistency = shared.prunes_consistency.load();
     res.nogood_hits = shared.nogood_hits.load();
@@ -3625,6 +3633,7 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
     }
 
     auto t_start = std::chrono::steady_clock::now();
+    desktop::report("search", true);
     ReactResult res;
     res.rule = rule.canonical_name;
     res.mode = ReactMode::Catalyst;
@@ -3940,6 +3949,7 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
         rec.completed = true;
         rec.verified = true;
         records.push_back(std::move(rec));
+        desktop::found(records.back());
         if (cfg.max_outcomes > 0 && records.size() >= cfg.max_outcomes) {
             stop.store(true, std::memory_order_relaxed);
         }
@@ -3949,6 +3959,7 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
     auto eval_one_cand = [&](const Candidate1& cand) {
         if (stop.load(std::memory_order_relaxed)) return;
         nodes.fetch_add(1, std::memory_order_relaxed);
+        desktop::visit(1);
 
         std::array<uint64_t, 64> cur = active_traj[static_cast<size_t>(cand.t_hit)];
         for (int y = 0; y < 64; ++y) cur[y] |= cand.cat_rows[y];
@@ -4100,6 +4111,7 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
                 }
                 if (clash || !touches_mod) continue;
                 nodes.fetch_add(1, std::memory_order_relaxed);
+                desktop::visit(1);
 
                 std::array<uint64_t, 64> both_rows{};
                 std::array<uint64_t, 64> both_halo{};
@@ -4150,6 +4162,7 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
 
     auto t_end = std::chrono::steady_clock::now();
     res.nodes_explored = nodes.load();
+    desktop::report("search", true);
     res.prunes_changed = prunes_box.load();
     res.elapsed_sec = std::chrono::duration<double>(t_end - t_start).count();
     res.exhausted = !stop.load();

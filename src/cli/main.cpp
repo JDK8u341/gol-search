@@ -1,3 +1,5 @@
+// Modified for Gol Desktop: opt-in progress counters.
+#include "golx/progress.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -561,6 +563,7 @@ int cmd_soup(int argc, char** argv) {
     }
 
     const RuleSpec rule = parse_rule(rule_str);
+    desktop::send_rule(rule);
     const CompiledRule compiled(rule);
     const SoupResult res = run_soup_search(cfg, rule, compiled);
 
@@ -658,7 +661,9 @@ int cmd_ship(int argc, char** argv) {
     }
 
     const RuleSpec rule = parse_rule(rule_str);
+    desktop::send_rule(rule);
     const CompiledRule compiled(rule);
+    if (desktop::enabled) desktop::serialize<SearchRecord> = serialize_ship_record_json;
     const ShipResult res = run_ship_search(cfg, rule, compiled);
 
     std::cout << "[golx ship] rule=" << res.rule
@@ -813,7 +818,9 @@ int cmd_react(int argc, char** argv) {
     }
 
     const RuleSpec rule = parse_rule(rule_str);
+    desktop::send_rule(rule);
     const CompiledRule compiled(rule);
+    if (desktop::enabled) desktop::serialize<SearchRecord> = [&cfg](const SearchRecord& r) { return serialize_react_record_json(r, cfg); };
     ReactResult res = run_react_search(cfg, rule, compiled);
 
     if (cfg.drop_incomplete) {
@@ -989,6 +996,7 @@ int cmd_verify(int argc, char** argv) {
     }
 
     const RuleSpec rule = parse_rule(effective_rule);
+    desktop::send_rule(rule);
     if (rule.lut[0] != 0) {
         std::cerr << "[golx verify] FAIL: B0 rules flip empty space and are unsupported in bounded verification\n";
         return 1;
@@ -1017,6 +1025,7 @@ int cmd_verify(int argc, char** argv) {
     if (expected_period > 0) {
         for (int t = 1; t <= expected_period; ++t) {
             grid.step(1);
+            desktop::advance("verify", 1, expected_period);
             if (grid.population() == 0) {
                 std::cerr << "[golx verify] FAIL: Pattern died at generation " << t
                           << " before period=" << expected_period << "\n";
@@ -1055,7 +1064,10 @@ int cmd_verify(int argc, char** argv) {
 
     // Auto-detect period / stabilization up to max_gen
     const int max_p = std::min(max_gen, 4096);
+    desktop::verifying = desktop::enabled;
     const auto pinfo = grid.detect_period_or_ship(compiled, max_p, max_gen);
+    desktop::verifying = false;
+    desktop::report("verify", true);
     if (!pinfo.periodic || pinfo.pathological) {
         std::cerr << "[golx verify] FAIL: Pattern did not stabilize or show periodicity within max_gen="
                   << max_gen << " under rule " << rule.canonical_name << "\n";
@@ -1108,8 +1120,12 @@ int cmd_rule_info(int argc, char** argv) {
 
     const CpuFeatures cpu = detect_cpu_features();
     const RuleSpec rule = parse_rule(rule_str);
+    desktop::send_rule(rule);
+    desktop::advance("rule", 1, 3);
     const CompiledRule compiled(rule, cpu);
+    desktop::advance("rule", 1, 3);
     const TriRuleTables& tri = compiled.tri_tables();
+    desktop::advance("rule", 1, 3);
 
     std::cout << "canonical_name:   " << rule.canonical_name << "\n";
     std::cout << "rule_kind:        " << rule_kind_name(rule.kind) << "\n";
@@ -1204,6 +1220,7 @@ int cmd_bench(int argc, char** argv) {
 
     const auto tc0 = std::chrono::steady_clock::now();
     const RuleSpec rule = parse_rule(rule_str);
+    desktop::send_rule(rule);
     const CompiledRule compiled(rule, cpu);
     const auto tc1 = std::chrono::steady_clock::now();
     const double compile_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count();
@@ -1236,6 +1253,7 @@ int cmd_bench(int argc, char** argv) {
                     }
                     grid.step(compiled, cpu, gens);
                     local_chk ^= grid.lanes[32 * 8];
+                    desktop::advance("batches", 1, batches_total);
                 }
                 checksums[static_cast<size_t>(t)] = local_chk;
             });
@@ -1255,7 +1273,18 @@ int cmd_bench(int argc, char** argv) {
     {
         SparseTileGrid sgrid(&compiled);
         sgrid.load_pattern(rpent, 0, 0);
-        sgrid.step(sparse_gens);
+        if (desktop::enabled) {
+            desktop::done.store(0);
+            desktop::report("sparse", true);
+            for (int left = sparse_gens; left > 0;) {
+                const int n = std::min(left, 32);
+                sgrid.step(n);
+                left -= n;
+                desktop::advance("sparse", n, sparse_gens);
+            }
+        } else {
+            sgrid.step(sparse_gens);
+        }
         sparse_pop = sgrid.population();
     }
     const auto ts1 = std::chrono::steady_clock::now();

@@ -1,3 +1,5 @@
+// Modified for Gol Desktop: opt-in progress counters.
+#include "golx/progress.hpp"
 #include "golx/engines/ship_engine.hpp"
 
 #include <algorithm>
@@ -1958,6 +1960,7 @@ bool try_close_and_verify_ship(SearchSharedContext& ctx,
         rec.completed = true;
         rec.verified = true;
         ctx.records.push_back(std::move(rec));
+        desktop::found(ctx.records.back());
         if (ctx.max_solutions > 0 && ctx.records.size() >= ctx.max_solutions) {
             ctx.stop_flag.store(true, std::memory_order_relaxed);
         }
@@ -2358,6 +2361,7 @@ bool expand_partial_node(SearchSharedContext& ctx,
     }
 
     const uint64_t seq = ctx.nodes_explored.fetch_add(1, std::memory_order_relaxed);
+    desktop::visit(1);
 
     ws.children.clear();
     ws.emitted.clear();
@@ -2474,7 +2478,9 @@ StageOutcome run_width_stage(SearchSharedContext& ctx,
     const int adaptive_depth_cap =
         std::max(22 + 4 * std::max(0, cur_width - 4), max_init_depth + 22);
     const uint64_t adaptive_node_cap = 32768ULL;
-    const bool wide_mode = (ctx.max_solutions > 0) && (cur_width >= 12);
+    // Unlimited desktop searches must not discard branches before reaching the requested count.
+    const bool wide_mode = (ctx.max_solutions > 0) && (cur_width >= 12) &&
+                           (!desktop::enabled || ctx.max_time_sec > 0.0);
     const size_t max_children = wide_mode ? 4u : 0u;
     const bool has_stage_deadline = allow_adaptive_cutoff && (stage_time_cap_sec > 0.0);
     const auto stage_deadline =
@@ -2970,6 +2976,7 @@ ShipResult run_ship_search(const ShipConfig& cfg,
     ctx.max_solutions = cfg.max_solutions;
     ctx.native_conflict_budget = std::max<uint64_t>(1, cfg.native_conflict_budget);
     ctx.start_time = std::chrono::steady_clock::now();
+    desktop::report("search", true);
     ctx.max_time_sec = cfg.max_time_sec;
     ctx.zkeys.init(cfg.seed, ctx.lat.history_rows, ctx.lat.period);
 
@@ -3010,6 +3017,7 @@ ShipResult run_ship_search(const ShipConfig& cfg,
     res.rule = rule.canonical_name;
     res.velocity = reported_vel;
     res.nodes_explored = ctx.nodes_explored.load(std::memory_order_relaxed);
+    desktop::report("search", true);
     res.native_solved = ctx.native_solved.load(std::memory_order_relaxed);
     res.cdcl_escalations = ctx.cdcl_escalations.load(std::memory_order_relaxed);
     res.nogood_hits = ctx.nogood_hits.load(std::memory_order_relaxed);
