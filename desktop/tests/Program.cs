@@ -26,7 +26,6 @@ Check(Studio.AllowedSymmetries("c/4d").SequenceEqual(["c1", "diag"]), "diagonal 
 Check(Studio.AllowedSymmetries("(2,1)c/6").SequenceEqual(["c1"]), "oblique choices");
 Check(Studio.AllowedSymmetries("(-1, 1)c/4").Contains("diag"), "signed velocity");
 
-Directory.SetCurrentDirectory(AppContext.BaseDirectory);
 var glider = Patterns.ReadRle(File.ReadAllText("glider.rle"));
 var cells = glider;
 for (int i = 0; i < 4; i++) cells = Patterns.Next(cells, Patterns.Life);
