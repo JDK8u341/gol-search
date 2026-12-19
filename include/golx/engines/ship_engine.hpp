@@ -43,6 +43,8 @@ struct ShipResult {
     uint64_t nogood_hits = 0;
     double elapsed_sec = 0.0;
     bool exhausted = false;
+    int best_partial_depth = 0;
+    std::string best_partial_rle;
     std::vector<SearchRecord> records;
 };
 

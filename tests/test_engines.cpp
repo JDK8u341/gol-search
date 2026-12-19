@@ -340,6 +340,98 @@ void test_ship_engine() {
             CHECK(verify_ship_record(res.records[0], cr_life));
         }
     }
+
+    // 6. Regression: oblique (-1,-2)c/6 & (2,1)c/6 complete knightship (Sir Robin) seeding
+    {
+        const std::string sir_robin_rle =
+            "x = 31, y = 78, rule = B3/S23\n"
+            "3b3o$3bo2bo$3bob2ob2o$2b2o7b2o$bo5bo4bo$bo5bob2o3bo$o5bo3bobobo$o4b2o"
+            "3bobobo$bo3bo3bo$bobobobo2bobo$8bobob2o$6b2o5bo2b2o$13b5o$10bo2bo4bo$"
+            "10bobob2o$9b2ob2o3b2o$12bo2b2o$12b2obobo$13bo2b2obo$10b2obo5bo$11b4ob"
+            "3o$15bo2bobo$18bobo$19b2o$11b3o5bo2bo$22bo$16b2o4bo$11bo4bo3bo$11b3o2b"
+            "obo$14bo2b3o$11bo2bo2bo2bo$19b2o2bo$12b3o3bob3obo$12b2o6bobobo$17bo$17b"
+            "o3bo$23bob2o$20b4o$19bo3bo3bo$20b3ob4o$22bob4o$18b5ob5o$18bo2bo5bo$18b"
+            "ob2o5b2o$18bo3bo4bob2o$22bo3bo$19b3o2$20b3o$19bo3bo$20bob2o$22b3o$17b"
+            "3o4b2o$17b2o2bob2o$19b2o3bo$21bo$18b8o$17bo5bo2bo$21bo2bobo$18bob2o2b"
+            "3o$24b3o$28b2o$22b2o4bo$23bo2bobo$20b2o3b2ob2o$21b2o3bobo$21b3o2bobo$"
+            "22bob2o2bo$22bobobo$26bo3bo$23b2o3bo$23b4o$26b3o$26b3o$27b2o$24b3o$24b"
+            "o$25b2o!\n";
+        const Pattern2D sir_robin = parse_rle(sir_robin_rle);
+
+        // Exact velocity (-1,-2)c/6 starting below Sir Robin's 28-col sheared span
+        {
+            ShipConfig cfg;
+            cfg.velocity = parse_velocity("(-1,-2)c/6");
+            cfg.sym = ShipSymmetry::C1;
+            cfg.width = 26;
+            cfg.max_width = 61;
+            cfg.lookahead = 3;
+            cfg.threads = 2;
+            cfg.max_solutions = 1;
+            cfg.max_time_sec = 5.0;
+            cfg.initial_partials.push_back(sir_robin);
+
+            ShipResult res = run_ship_search(cfg, life, cr_life);
+            CHECK(!res.records.empty());
+            if (!res.records.empty()) {
+                CHECK(res.records[0].period == 6);
+                CHECK(verify_ship_record(res.records[0], cr_life));
+            }
+        }
+
+        // Canonical rotated velocity (2,1)c/6 (auto-detects valid D8 orientation)
+        {
+            ShipConfig cfg;
+            cfg.velocity = parse_velocity("(2,1)c/6");
+            cfg.sym = ShipSymmetry::C1;
+            cfg.width = 28;
+            cfg.max_width = 32;
+            cfg.lookahead = 3;
+            cfg.threads = 1;
+            cfg.max_solutions = 1;
+            cfg.max_time_sec = 5.0;
+            cfg.initial_partials.push_back(sir_robin);
+
+            ShipResult res = run_ship_search(cfg, life, cr_life);
+            CHECK(!res.records.empty());
+            if (!res.records.empty()) {
+                CHECK(res.records[0].period == 6);
+                CHECK(verify_ship_record(res.records[0], cr_life));
+            }
+        }
+    }
+
+    // 7. Regression: oblique (-1,-2)c/6 unfinished partial (almost.rle) resumes & advances
+    {
+        const std::string almost_rle =
+            "x = 38, y = 68, rule = B3/S23\n"
+            "3b3o$3bo2bo$3bob2ob2o$2b2o7b2o$bo5bo4bo$bo5bob2o3bo$o5bo3bobobo$o4b2o"
+            "3bobobo$bo3bo3bo$bobobobo2bobo$8bobob2o$6b2o5bo2b2o$13b5o$10bo2bo4bo$"
+            "10bobob2o$9b2ob2o3b2o$12bo2b2o$12b2obobo$13bo2b2obo$10b2obo5bo$11b4ob"
+            "3o$15bo2bobo$18bobo$19b2o$11b3o5bo2bo$22bo$16b2o4bo$11bo4bo3bo$11b3o2b"
+            "obo$14bo2b3o$11bo2bo2bo2bo$19b2o2bo$12b3o3bob3obo$12b2o6bobobo$17bo$17b"
+            "o3bo$23bob2o$20b4o$19bo3bo3bo$20b3ob4o$22bob4o$18b5ob5o$18bo2bo5bo$18b"
+            "ob2o5b2o$18bo3bo4bob2o$22bo3bo$19b3o2$20b3o$20bo$21b3o$24bo$22b3o$21b"
+            "o3b2o$21b3obo$25bob2o$20bo5bo2bo$20bo2b2o2b2obo$20b3o5bo2bo$21bo9bo3b"
+            "3o$21b3o3bo2bo2b2ob2o$21b2ob2obo2bo2b2o$23b3obobo3b2o$29bobobo$25b7ob"
+            "o$25bobo6bo$31b4o2bo$33bo2b2o!\n";
+        ShipConfig cfg;
+        cfg.velocity = parse_velocity("(-1,-2)c/6");
+        cfg.sym = ShipSymmetry::C1;
+        cfg.width = 2;
+        cfg.max_width = 30;
+        cfg.lookahead = 3;
+        cfg.threads = 2;
+        cfg.max_solutions = 1;
+        cfg.max_time_sec = 4.0;
+        cfg.initial_partials.push_back(parse_rle(almost_rle));
+
+        ShipResult res = run_ship_search(cfg, life, cr_life);
+        CHECK(res.nodes_explored > 0);
+        CHECK(!res.exhausted || !res.records.empty());
+        CHECK(res.best_partial_depth >= 65);
+        CHECK(!res.best_partial_rle.empty());
+    }
 }
 
 void test_react_engine() {

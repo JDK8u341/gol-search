@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <set>
@@ -568,8 +569,11 @@ struct Partial {
 };
 
 struct PartialGreater {
+    bool wide_deepest_first = false;
     bool operator()(const Partial& a, const Partial& b) const {
-        if (a.depth != b.depth) return a.depth > b.depth;
+        if (a.depth != b.depth) {
+            return wide_deepest_first ? (a.depth < b.depth) : (a.depth > b.depth);
+        }
         if (a.live_cells != b.live_cells) return a.live_cells > b.live_cells;
         return a.tie > b.tie;
     }
@@ -604,10 +608,13 @@ struct SearchSharedContext {
     std::atomic<uint64_t> native_solved{0};
     std::atomic<uint64_t> cdcl_escalations{0};
     std::atomic<uint64_t> nogood_hits{0};
+    std::atomic<int> best_partial_depth{0};
 
     std::mutex result_mtx;
     std::vector<SearchRecord> records;
     std::set<std::string> seen_apgcodes;
+    Partial best_partial;
+    int best_partial_width = 0;
 
     explicit SearchSharedContext(const CompiledRule& sc)
         : cdcl_encoder(sc) {}
@@ -895,11 +902,12 @@ public:
     template <typename EmitFn>
     bool solve_and_enumerate(uint64_t conflict_budget,
                              std::vector<std::vector<uint64_t>>& emitted_targets,
-                             EmitFn&& emit_fn) {
+                             EmitFn&& emit_fn,
+                             size_t max_children = 0) {
         if (!propagate()) {
             return true;  // UNSAT at root
         }
-        return dfs_target(conflict_budget, emitted_targets, emit_fn);
+        return dfs_target(conflict_budget, emitted_targets, emit_fn, max_children);
     }
 
 private:
@@ -1535,8 +1543,10 @@ private:
     template <typename EmitFn>
     bool dfs_target(uint64_t conflict_budget,
                     std::vector<std::vector<uint64_t>>& emitted_targets,
-                    EmitFn&& emit_fn) {
+                    EmitFn&& emit_fn,
+                    size_t max_children = 0) {
         if (ctx_->stop_flag.load(std::memory_order_relaxed)) return true;
+        if (max_children > 0 && emitted_targets.size() >= max_children) return true;
 
         const uint64_t total_cap = conflict_budget * 8ULL;
         int br = 0, bt = 0, bb = 0;
@@ -1574,7 +1584,7 @@ private:
         for (int val = 0; val <= 1; ++val) {
             push_level();
             if (assign_bit(br, bt, bb, val) && propagate()) {
-                if (!dfs_target(conflict_budget, emitted_targets, emit_fn)) {
+                if (!dfs_target(conflict_budget, emitted_targets, emit_fn, max_children)) {
                     pop_level();
                     return false;
                 }
@@ -1582,6 +1592,7 @@ private:
             pop_level();
             if (conflicts_ >= total_cap) return false;
             if (ctx_->stop_flag.load(std::memory_order_relaxed)) return true;
+            if (max_children > 0 && emitted_targets.size() >= max_children) return true;
         }
         return true;
     }
@@ -1595,7 +1606,10 @@ template <typename EmitFn>
 void solve_with_minicdcl(SearchSharedContext& ctx,
                          const TriStateLookahead& tri,
                          const std::vector<std::vector<uint64_t>>& already_emitted,
-                         EmitFn&& emit_fn) {
+                         EmitFn&& emit_fn,
+                         size_t max_children = 0,
+                         bool has_stage_deadline = false,
+                         std::chrono::steady_clock::time_point stage_deadline = {}) {
     const int W = tri.width();
     const int P = tri.period();
     const int depth = tri.depth();
@@ -1778,11 +1792,19 @@ void solve_with_minicdcl(SearchSharedContext& ctx,
     std::vector<int> block_clause;
     block_clause.reserve(dyn_targets.size());
     std::vector<uint64_t> tgt(static_cast<size_t>(J) * P, 0ULL);
+    size_t emitted_total = already_emitted.size();
 
     while (!ctx.stop_flag.load(std::memory_order_relaxed)) {
+        if (max_children > 0 && emitted_total >= max_children) break;
         if (ctx.time_exceeded()) {
             ctx.stop_flag.store(true, std::memory_order_relaxed);
             break;
+        }
+        if (has_stage_deadline && std::chrono::steady_clock::now() >= stage_deadline) {
+            break;
+        }
+        if (max_children > 0 && emitted_total >= 1) {
+            solver.set_conflict_limit(20000);
         }
         if (!solver.solve()) break;
 
@@ -1801,6 +1823,7 @@ void solve_with_minicdcl(SearchSharedContext& ctx,
             }
         }
         emit_fn(tgt);
+        ++emitted_total;
 
         if (dyn_targets.empty()) break;
         block_clause.clear();
@@ -1943,8 +1966,21 @@ bool try_close_and_verify_ship(SearchSharedContext& ctx,
 }
 
 // =============================================================================
-// Initial Partials Seeder
+// Initial Partials Seeder (Exact P-Phase Forward Simulation + Lattice Inverse)
 // =============================================================================
+
+std::vector<std::pair<int, int>> extract_world_cells_sorted(const SparseTileGrid& g) {
+    int64_t mx = 0, my = 0;
+    Pattern2D pat = g.to_pattern(&mx, &my);
+    std::vector<std::pair<int, int>> cells;
+    cells.reserve(pat.cells.size());
+    for (const auto& [x, y] : pat.cells) {
+        cells.emplace_back(static_cast<int>(mx) + x, static_cast<int>(my) + y);
+    }
+    std::sort(cells.begin(), cells.end());
+    cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+    return cells;
+}
 
 std::vector<Partial> seed_from_initial_partials(SearchSharedContext& ctx,
                                                 int cur_width,
@@ -1953,130 +1989,312 @@ std::vector<Partial> seed_from_initial_partials(SearchSharedContext& ctx,
                                                 uint64_t& tie_counter) {
     std::vector<Partial> out;
     const int P = ctx.lat.period;
+    const int dx = ctx.lat.dx;
+    const int dy = ctx.lat.dy;
     const uint64_t wmask = (cur_width >= 64) ? ~0ULL : ((1ULL << cur_width) - 1ULL);
 
-    for (const Pattern2D& raw_pat : seed_pats) {
-        if (raw_pat.cells.empty()) continue;
-        Pattern2D pat = (fwd_d8_op == 0) ? raw_pat : transform_pattern_by_d8(raw_pat, fwd_d8_op);
+    // Precompute candidate D8 orientations preserving search_rule:
+    // always prefer fwd_d8_op (exact orientation matching user's -v flag) first.
+    std::vector<int> cand_ops;
+    cand_ops.push_back(fwd_d8_op);
+    for (int op = 0; op < 8; ++op) {
+        if (op == fwd_d8_op) continue;
+        if (transform_rule_by_d8(*ctx.orig_rule, op).lut == ctx.search_rule->lut) {
+            cand_ops.push_back(op);
+        }
+    }
 
-        std::vector<std::pair<int, int>> rc_cells;
-        rc_cells.reserve(pat.cells.size());
+    struct SeedCandidate {
+        bool valid = false;
+        bool is_complete = false;
+        int depth = 0;
+        Partial partial;
+    };
+
+    auto build_seed_for_op = [&](const Pattern2D& raw_pat, int op) -> SeedCandidate {
+        SeedCandidate res;
+        Pattern2D pat = (op == 0) ? raw_pat : transform_pattern_by_d8(raw_pat, op);
+        if (pat.cells.empty()) return res;
+
+        // Forward-simulate exact phases 0 .. P on the search rule
+        SparseTileGrid sim(ctx.search_compiled);
+        sim.load_pattern(pat, 0, 0);
+        std::vector<std::vector<std::pair<int, int>>> phases(static_cast<size_t>(P) + 1);
+        phases[0] = extract_world_cells_sorted(sim);
+        if (phases[0].empty()) return res;
+        for (int t = 1; t <= P; ++t) {
+            sim.step(1);
+            phases[static_cast<size_t>(t)] = extract_world_cells_sorted(sim);
+            if (phases[static_cast<size_t>(t)].empty()) return res;
+        }
+
+        // Map ALL P phases [0..P-1] into exact lattice (r, c) coordinates
+        // ensuring r >= 0 across ALL phases (critical when t>0 advances ahead of t=0!).
+        int y0 = 0;
+        int sx0 = 0;
+        int sy0 = 0;
+        int x0_sym = 0;
         int max_r = 0;
+        int min_c_all = std::numeric_limits<int>::max();
+        int max_c_all = std::numeric_limits<int>::min();
+
+        std::vector<std::vector<std::pair<int, int>>> rc_by_phase(static_cast<size_t>(P));
 
         if (ctx.lat.mode == MotionMode::Diagonal) {
-            // Exact inverse of cell_to_world(r, c, 0):
-            //   x + y = -r, x - y = 2*c + (r & 1) => c = ((x - y) - (r & 1)) / 2
-            int max_sum = std::numeric_limits<int>::min();
-            for (const auto& [x, y] : pat.cells) {
-                max_sum = std::max(max_sum, x + y);
+            int max_s = std::numeric_limits<int>::min();
+            for (int t = 0; t < P; ++t) {
+                const int syt = ctx.lat.sy_at(t);
+                for (const auto& [x, y] : phases[static_cast<size_t>(t)]) {
+                    max_s = std::max(max_s, (x + y) - syt);
+                }
             }
-            int sx_diag = 0;
-            int sy_diag = 0;
             if (ctx.sym == ShipSymmetry::Diag) {
-                // Keep x - y invariant (diagonal reflection axis x == y)
-                sx_diag = floor_div(max_sum + 1, 2);
-                sy_diag = sx_diag;
+                int min_d = std::numeric_limits<int>::max();
+                int max_d = std::numeric_limits<int>::min();
+                for (const auto& [x, y] : phases[0]) {
+                    min_d = std::min(min_d, x - y);
+                    max_d = std::max(max_d, x - y);
+                }
+                if (((min_d + max_d) & 1) != 0) return res;
+                const int d_axis = (min_d + max_d) / 2;
+                sx0 = floor_div(max_s + d_axis + 1, 2);
+                sy0 = sx0 - d_axis;
             } else {
-                sx_diag = floor_div(max_sum, 2);
-                sy_diag = max_sum - sx_diag;
+                sx0 = floor_div(max_s, 2);
+                sy0 = max_s - sx0;
             }
 
-            int min_c = std::numeric_limits<int>::max();
-            int max_c = std::numeric_limits<int>::min();
-            for (const auto& [x, y] : pat.cells) {
-                const int xw = x - sx_diag;
-                const int yw = y - sy_diag;
-                const int r = -(xw + yw);
-                const int p = r & 1;
-                const int c_raw = ((xw - yw) - p) / 2;
-                min_c = std::min(min_c, c_raw);
-                max_c = std::max(max_c, c_raw);
-                max_r = std::max(max_r, r);
-                rc_cells.emplace_back(r, c_raw);
-            }
-            if (ctx.sym == ShipSymmetry::C1) {
-                const int pat_w = max_c - min_c + 1;
-                const int shift_c = (pat_w <= cur_width) ? (-min_c + (cur_width - pat_w) / 2) : -min_c;
-                for (auto& [r, c] : rc_cells) {
-                    c += shift_c;
+            for (int t = 0; t < P; ++t) {
+                const int syt = ctx.lat.sy_at(t);
+                auto& rc = rc_by_phase[static_cast<size_t>(t)];
+                rc.reserve(phases[static_cast<size_t>(t)].size());
+                for (const auto& [x, y] : phases[static_cast<size_t>(t)]) {
+                    const int xw = x - sx0;
+                    const int yw = y - sy0;
+                    const int r = syt - (xw + yw);
+                    const int rw = -(xw + yw);
+                    const int par = rw & 1;
+                    const int c_raw = ((xw - yw) - par) / 2;
+                    if (ctx.sym == ShipSymmetry::Diag && c_raw < 0) continue;
+                    min_c_all = std::min(min_c_all, c_raw);
+                    max_c_all = std::max(max_c_all, c_raw);
+                    max_r = std::max(max_r, r);
+                    rc.emplace_back(r, c_raw);
                 }
             }
         } else {
-            int max_y = std::numeric_limits<int>::min();
-            for (const auto& [x, y] : pat.cells) {
-                max_y = std::max(max_y, y);
+            y0 = std::numeric_limits<int>::min();
+            for (int t = 0; t < P; ++t) {
+                const int syt = ctx.lat.sy_at(t);
+                for (const auto& [x, y] : phases[static_cast<size_t>(t)]) {
+                    y0 = std::max(y0, y - syt);
+                }
             }
-            int min_c = std::numeric_limits<int>::max();
-            int max_c = std::numeric_limits<int>::min();
-            for (const auto& [x, y] : pat.cells) {
-                const int r = max_y - y;
-                const int c_raw = (ctx.lat.mode == MotionMode::Oblique)
-                                      ? (x + floor_div(r * ctx.lat.dx, ctx.lat.dy))
-                                      : x;
-                min_c = std::min(min_c, c_raw);
-                max_c = std::max(max_c, c_raw);
-                max_r = std::max(max_r, r);
-                rc_cells.emplace_back(r, c_raw);
+
+            if (ctx.sym != ShipSymmetry::C1) {
+                // Orthogonal bilateral symmetry: determine symmetry axis from phase 0
+                int min_x0 = std::numeric_limits<int>::max();
+                int max_x0 = std::numeric_limits<int>::min();
+                for (const auto& [x, y] : phases[0]) {
+                    min_x0 = std::min(min_x0, x);
+                    max_x0 = std::max(max_x0, x);
+                }
+                const int sum_x = min_x0 + max_x0;
+                if (ctx.sym == ShipSymmetry::Even) {
+                    if ((sum_x & 1) == 0) return res;
+                    x0_sym = (sum_x + 1) / 2;
+                } else if (ctx.sym == ShipSymmetry::Odd) {
+                    if ((sum_x & 1) != 0) return res;
+                    x0_sym = sum_x / 2;
+                } else if (ctx.sym == ShipSymmetry::Gutter) {
+                    if ((sum_x & 1) != 0) return res;
+                    x0_sym = sum_x / 2 + 1;
+                }
             }
-            int shift_c = 0;
-            if (ctx.sym == ShipSymmetry::C1) {
-                const int pat_w = max_c - min_c + 1;
-                shift_c = (pat_w <= cur_width) ? (-min_c + (cur_width - pat_w) / 2) : -min_c;
-            }
-            for (auto& [r, c] : rc_cells) {
-                c += shift_c;
+
+            for (int t = 0; t < P; ++t) {
+                const int syt = ctx.lat.sy_at(t);
+                const int sxt = ctx.lat.sx_at(t);
+                auto& rc = rc_by_phase[static_cast<size_t>(t)];
+                rc.reserve(phases[static_cast<size_t>(t)].size());
+                for (const auto& [x, y] : phases[static_cast<size_t>(t)]) {
+                    const int r = y0 + syt - y;
+                    int c_raw = 0;
+                    if (ctx.lat.mode == MotionMode::Oblique) {
+                        c_raw = x - sxt + floor_div(r * dx, dy);
+                    } else {
+                        c_raw = (ctx.sym == ShipSymmetry::C1) ? x : (x - x0_sym);
+                    }
+                    if (ctx.sym != ShipSymmetry::C1) {
+                        if (ctx.sym == ShipSymmetry::Gutter && c_raw == -1) return res;
+                        if (c_raw < 0) continue;
+                    }
+                    min_c_all = std::min(min_c_all, c_raw);
+                    max_c_all = std::max(max_c_all, c_raw);
+                    max_r = std::max(max_r, r);
+                    rc.emplace_back(r, c_raw);
+                }
             }
         }
 
-        const int depth = max_r + 1;
-        std::vector<uint64_t> phase0_rows(static_cast<size_t>(depth), 0ULL);
-        bool fits = true;
-        for (const auto& [r, c] : rc_cells) {
-            if (r < 0 || r >= depth || c < 0 || c >= cur_width) {
-                fits = false;
-                break;
-            }
-            phase0_rows[r] |= (1ULL << c);
-        }
-        if (!fits) continue;
+        if (min_c_all > max_c_all) return res;
 
-        // If P == 1, directly emit!
-        if (P == 1) {
+        int shift_c = 0;
+        if (ctx.sym == ShipSymmetry::C1) {
+            const int pat_w = max_c_all - min_c_all + 1;
+            if (pat_w > cur_width) return res;
+            shift_c = -min_c_all + (cur_width - pat_w) / 2;
+        } else {
+            if (max_c_all >= cur_width) return res;
+        }
+
+        const int total_rows = max_r + 1;
+        std::vector<uint64_t> all_rows(static_cast<size_t>(total_rows) * P, 0ULL);
+        for (int t = 0; t < P; ++t) {
+            for (const auto& [r, c_raw] : rc_by_phase[static_cast<size_t>(t)]) {
+                const int c = c_raw + shift_c;
+                if (r < 0 || r >= total_rows || c < 0 || c >= cur_width) return res;
+                all_rows[static_cast<size_t>(r) * P + t] |= (1ULL << c);
+            }
+        }
+
+        // Compare phases[P] vs phases[0] shifted by (dx, dy)
+        std::vector<std::pair<int, int>> shifted_p0;
+        shifted_p0.reserve(phases[0].size());
+        for (const auto& [x, y] : phases[0]) {
+            shifted_p0.emplace_back(x + dx, y + dy);
+        }
+        // phases[0] is sorted so shifted_p0 is also sorted
+        std::vector<std::pair<int, int>> diffs;
+        {
+            const auto& pP = phases[static_cast<size_t>(P)];
+            size_t i = 0, j = 0;
+            while (i < pP.size() && j < shifted_p0.size()) {
+                if (pP[i] < shifted_p0[j]) {
+                    diffs.push_back(pP[i++]);
+                } else if (shifted_p0[j] < pP[i]) {
+                    diffs.push_back(shifted_p0[j++]);
+                } else {
+                    ++i;
+                    ++j;
+                }
+            }
+            while (i < pP.size()) diffs.push_back(pP[i++]);
+            while (j < shifted_p0.size()) diffs.push_back(shifted_p0[j++]);
+        }
+
+        auto make_partial = [&](int d) -> Partial {
             Partial part;
-            part.depth = depth;
-            part.rows = std::move(phase0_rows);
+            part.depth = d;
+            part.rows.assign(all_rows.begin(), all_rows.begin() + static_cast<size_t>(d) * P);
             int pop = 0;
             for (uint64_t w : part.rows) pop += std::popcount(w & wmask);
             part.live_cells = pop;
-            part.tie = ++tie_counter;
-            out.push_back(std::move(part));
-            continue;
-        }
+            return part;
+        };
 
-        // Solve phases 1..P-1 on rows [0..depth-1] with phase 0 fixed
-        // Run TriStateLookahead with depth=0, J=depth, L=ctx.lookahead, pre-fixing phase 0
-        TriStateLookahead tri;
-        tri.init_window(ctx, cur_width, 0, depth, ctx.lookahead, nullptr, false);
-        bool ok = true;
-        for (int r = 0; r < depth && ok; ++r) {
-            for (int c = 0; c < cur_width && ok; ++c) {
-                const int v = static_cast<int>((phase0_rows[r] >> c) & 1ULL);
-                if (!tri.assign_bit(r, 0, c + 1, v)) ok = false;
+        // Case A: Exact complete ship (zero phase-P mismatches)
+        if (diffs.empty()) {
+            TriStateLookahead chk;
+            chk.init_closure_check(ctx, cur_width, total_rows, all_rows.data());
+            if (chk.propagate()) {
+                Partial part = make_partial(total_rows);
+                if (part.live_cells > 0) {
+                    res.valid = true;
+                    res.is_complete = true;
+                    res.depth = total_rows;
+                    res.partial = std::move(part);
+                    return res;
+                }
             }
         }
-        if (!ok || !tri.propagate()) continue;
 
-        std::vector<std::vector<uint64_t>> emitted;
-        solve_with_minicdcl(ctx, tri, emitted, [&](const std::vector<uint64_t>& tgt) {
-            Partial part;
-            part.depth = depth;
-            part.rows = tgt;
-            int pop = 0;
-            for (uint64_t w : part.rows) pop += std::popcount(w & wmask);
-            part.live_cells = pop;
-            part.tie = ++tie_counter;
-            out.push_back(std::move(part));
-        });
+        // Case B: Unfinished partial — compute earliest phase-P mismatch row & causal tail bound
+        int min_r_err = total_rows;
+        for (const auto& [x, y] : diffs) {
+            const int x0_cell = x - dx;
+            const int y0_cell = y - dy;
+            int r_err = 0;
+            if (ctx.lat.mode == MotionMode::Diagonal) {
+                r_err = (sx0 + sy0) + ctx.lat.sy_at(0) - (x0_cell + y0_cell);
+            } else {
+                r_err = y0 + ctx.lat.sy_at(0) - y0_cell;
+            }
+            min_r_err = std::min(min_r_err, r_err);
+        }
+
+        // Rows in [0 .. causal_safe_depth - 1] across ALL P phases are causally unaffected
+        // by unknown cells beyond the trailing edge of phase 0.
+        int causal_safe_depth = total_rows;
+        if (ctx.lat.mode == MotionMode::Diagonal) {
+            int min_s_p0 = std::numeric_limits<int>::max();
+            for (const auto& [x, y] : phases[0]) {
+                min_s_p0 = std::min(min_s_p0, x + y);
+            }
+            for (int t = 0; t < P; ++t) {
+                const int r_corrupt = (sx0 + sy0) + ctx.lat.sy_at(t) - (min_s_p0 - 1 + 2 * t);
+                causal_safe_depth = std::min(causal_safe_depth, r_corrupt);
+            }
+        } else {
+            int min_y_p0 = std::numeric_limits<int>::max();
+            for (const auto& [x, y] : phases[0]) {
+                min_y_p0 = std::min(min_y_p0, y);
+            }
+            for (int t = 0; t < P; ++t) {
+                const int r_corrupt = y0 + ctx.lat.sy_at(t) - (min_y_p0 - 1 + t);
+                causal_safe_depth = std::min(causal_safe_depth, r_corrupt);
+            }
+        }
+
+        int d_start = std::min(total_rows, min_r_err);
+        if (causal_safe_depth >= 1) {
+            d_start = std::min(d_start, causal_safe_depth);
+        }
+        if (d_start < 1) return res;
+
+        // Pick the deepest prefix d <= d_start that propagates cleanly in TriStateLookahead
+        const int d_min = std::max(1, d_start - std::max(P, ctx.lat.max_fwd_dr + 2));
+        for (int d = d_start; d >= d_min; --d) {
+            TriStateLookahead tri;
+            tri.init_window(ctx, cur_width, d, ctx.jumpahead, ctx.lookahead, all_rows.data(), false);
+            if (!tri.propagate()) continue;
+            Partial part = make_partial(d);
+            if (part.live_cells == 0) continue;
+            res.valid = true;
+            res.is_complete = false;
+            res.depth = d;
+            res.partial = std::move(part);
+            return res;
+        }
+        return res;
+    };
+
+    for (const Pattern2D& raw_pat : seed_pats) {
+        if (raw_pat.cells.empty()) continue;
+
+        // 1. Try user's exact orientation first
+        SeedCandidate best = build_seed_for_op(raw_pat, cand_ops[0]);
+
+        // 2. If exact orientation didn't match (e.g. rotated RLE vs -v sign),
+        //    auto-detect the rule-preserving orientation with deepest valid prefix.
+        if (!best.valid || (!best.is_complete && best.depth < 3)) {
+            for (size_t idx = 1; idx < cand_ops.size(); ++idx) {
+                SeedCandidate c = build_seed_for_op(raw_pat, cand_ops[idx]);
+                if (!c.valid) continue;
+                const bool better =
+                    !best.valid ||
+                    (c.is_complete && !best.is_complete) ||
+                    (c.is_complete == best.is_complete && c.depth > best.depth);
+                if (better) {
+                    best = std::move(c);
+                }
+            }
+        }
+
+        if (best.valid) {
+            best.partial.tie = ++tie_counter;
+            out.push_back(std::move(best.partial));
+        }
     }
     return out;
 }
@@ -2096,7 +2314,10 @@ bool expand_partial_node(SearchSharedContext& ctx,
                          int cur_width,
                          const Partial& p,
                          WorkerScratch& ws,
-                         std::atomic<uint64_t>& tie_seq) {
+                         std::atomic<uint64_t>& tie_seq,
+                         size_t max_children = 0,
+                         bool has_stage_deadline = false,
+                         std::chrono::steady_clock::time_point stage_deadline = {}) {
     if (ctx.stop_flag.load(std::memory_order_relaxed)) return false;
     if (ctx.time_exceeded()) {
         ctx.stop_flag.store(true, std::memory_order_relaxed);
@@ -2108,8 +2329,16 @@ bool expand_partial_node(SearchSharedContext& ctx,
     const int L = ctx.lookahead;
     const uint64_t wmask = (cur_width >= 64) ? ~0ULL : ((1ULL << cur_width) - 1ULL);
 
-    // 1. Empty trailing check: if p can close to all-0 trailing rows, verify & record!
+    // 1. Track deepest partial & empty trailing check
     if (p.depth > 0) {
+        if (p.depth > ctx.best_partial_depth.load(std::memory_order_relaxed)) {
+            std::lock_guard<std::mutex> lk(ctx.result_mtx);
+            if (p.depth > ctx.best_partial.depth) {
+                ctx.best_partial = p;
+                ctx.best_partial_width = cur_width;
+                ctx.best_partial_depth.store(p.depth, std::memory_order_relaxed);
+            }
+        }
         try_close_and_verify_ship(ctx, p, cur_width, ws.close_chk);
         if (ctx.stop_flag.load(std::memory_order_relaxed)) return false;
     }
@@ -2157,7 +2386,7 @@ bool expand_partial_node(SearchSharedContext& ctx,
 
     if (!use_cdcl_direct) {
         const bool finished = ws.tri.solve_and_enumerate(
-            ctx.native_conflict_budget, ws.emitted, emit_child);
+            ctx.native_conflict_budget, ws.emitted, emit_child, max_children);
         if (finished) {
             ctx.native_solved.fetch_add(1, std::memory_order_relaxed);
             const auto t1 = std::chrono::steady_clock::now();
@@ -2167,7 +2396,8 @@ bool expand_partial_node(SearchSharedContext& ctx,
         } else {
             ctx.cdcl_escalations.fetch_add(1, std::memory_order_relaxed);
             const auto tc0 = std::chrono::steady_clock::now();
-            solve_with_minicdcl(ctx, ws.tri, ws.emitted, emit_child);
+            solve_with_minicdcl(ctx, ws.tri, ws.emitted, emit_child,
+                                max_children, has_stage_deadline, stage_deadline);
             const auto tc1 = std::chrono::steady_clock::now();
             const uint64_t us = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(tc1 - tc0).count());
@@ -2176,7 +2406,8 @@ bool expand_partial_node(SearchSharedContext& ctx,
     } else {
         if (ws.tri.propagate()) {
             ctx.cdcl_escalations.fetch_add(1, std::memory_order_relaxed);
-            solve_with_minicdcl(ctx, ws.tri, ws.emitted, emit_child);
+            solve_with_minicdcl(ctx, ws.tri, ws.emitted, emit_child,
+                                max_children, has_stage_deadline, stage_deadline);
             const auto tc1 = std::chrono::steady_clock::now();
             const uint64_t us = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(tc1 - t0).count());
@@ -2233,29 +2464,44 @@ StageOutcome run_width_stage(SearchSharedContext& ctx,
         return outcome;
     }
 
+    int max_init_depth = 0;
+    for (const auto& n : init_nodes) {
+        max_init_depth = std::max(max_init_depth, n.depth);
+    }
+
     const auto stage_start = std::chrono::steady_clock::now();
     const uint64_t stage_start_nodes = ctx.nodes_explored.load(std::memory_order_relaxed);
-    const int adaptive_depth_cap = 22 + 4 * std::max(0, cur_width - 4);
+    const int adaptive_depth_cap =
+        std::max(22 + 4 * std::max(0, cur_width - 4), max_init_depth + 22);
     const uint64_t adaptive_node_cap = 32768ULL;
+    const bool wide_mode = (ctx.max_solutions > 0) && (cur_width >= 12);
+    const size_t max_children = wide_mode ? 4u : 0u;
+    const bool has_stage_deadline = allow_adaptive_cutoff && (stage_time_cap_sec > 0.0);
+    const auto stage_deadline =
+        has_stage_deadline
+            ? (stage_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                 std::chrono::duration<double>(stage_time_cap_sec)))
+            : std::chrono::steady_clock::time_point{};
 
     auto stage_budget_exceeded = [&](int depth) -> bool {
         if (!allow_adaptive_cutoff) return false;
         const uint64_t dn = ctx.nodes_explored.load(std::memory_order_relaxed) - stage_start_nodes;
         if (depth >= adaptive_depth_cap && dn >= adaptive_node_cap) return true;
         if (dn >= 262144ULL) return true;
-        if (stage_time_cap_sec > 0.0 && (dn & 127ULL) == 0ULL) {
-            const double dt = std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - stage_start).count();
-            if (dt >= stage_time_cap_sec) return true;
+        if (has_stage_deadline && std::chrono::steady_clock::now() >= stage_deadline) {
+            return true;
         }
         return false;
     };
 
+    const PartialGreater pq_cmp{wide_mode};
+
     // Deterministic single-thread path (zero thread/locking overhead)
     if (num_threads <= 1) {
-        std::priority_queue<Partial, std::vector<Partial>, PartialGreater> pq;
+        std::priority_queue<Partial, std::vector<Partial>, PartialGreater> pq(pq_cmp);
         for (auto& n : init_nodes) pq.push(std::move(n));
         WorkerScratch ws;
+        bool st_wide_capped = false;
 
         while (!pq.empty()) {
             if (ctx.stop_flag.load(std::memory_order_relaxed) || ctx.time_exceeded()) {
@@ -2269,20 +2515,25 @@ StageOutcome run_width_stage(SearchSharedContext& ctx,
                 return outcome;
             }
 
-            if (expand_partial_node(ctx, cur_width, p, ws, tie_seq)) {
+            if (expand_partial_node(ctx, cur_width, p, ws, tie_seq,
+                                    max_children, has_stage_deadline, stage_deadline)) {
+                if (max_children > 0 && ws.children.size() >= max_children) {
+                    st_wide_capped = true;
+                }
                 for (auto& ch : ws.children) {
                     pq.push(std::move(ch));
                 }
             }
         }
-        outcome.exhausted = true;
+        outcome.exhausted = !st_wide_capped;
         return outcome;
     }
 
     // Multi-threaded work-stealing path
     // Pre-expand shallow frontier until we have >= 4 * num_threads nodes or exhausted
+    bool boot_wide_capped = false;
     {
-        std::priority_queue<Partial, std::vector<Partial>, PartialGreater> boot_pq;
+        std::priority_queue<Partial, std::vector<Partial>, PartialGreater> boot_pq(pq_cmp);
         for (auto& n : init_nodes) boot_pq.push(std::move(n));
         init_nodes.clear();
         WorkerScratch ws;
@@ -2292,7 +2543,11 @@ StageOutcome run_width_stage(SearchSharedContext& ctx,
             }
             Partial p = boot_pq.top();
             boot_pq.pop();
-            if (expand_partial_node(ctx, cur_width, p, ws, tie_seq)) {
+            if (expand_partial_node(ctx, cur_width, p, ws, tie_seq,
+                                    max_children, has_stage_deadline, stage_deadline)) {
+                if (max_children > 0 && ws.children.size() >= max_children) {
+                    boot_wide_capped = true;
+                }
                 for (auto& ch : ws.children) {
                     boot_pq.push(std::move(ch));
                 }
@@ -2307,7 +2562,7 @@ StageOutcome run_width_stage(SearchSharedContext& ctx,
             boot_pq.pop();
         }
         if (init_nodes.empty()) {
-            outcome.exhausted = true;
+            outcome.exhausted = !boot_wide_capped;
             return outcome;
         }
     }
@@ -2315,16 +2570,22 @@ StageOutcome run_width_stage(SearchSharedContext& ctx,
     struct WorkerQueue {
         std::mutex mtx;
         std::priority_queue<Partial, std::vector<Partial>, PartialGreater> pq;
+        explicit WorkerQueue(PartialGreater cmp) : pq(cmp) {}
     };
 
-    std::vector<WorkerQueue> queues(static_cast<size_t>(num_threads));
+    std::vector<std::unique_ptr<WorkerQueue>> queues;
+    queues.reserve(static_cast<size_t>(num_threads));
+    for (int t = 0; t < num_threads; ++t) {
+        queues.push_back(std::make_unique<WorkerQueue>(pq_cmp));
+    }
     for (size_t i = 0; i < init_nodes.size(); ++i) {
-        queues[i % static_cast<size_t>(num_threads)].pq.push(std::move(init_nodes[i]));
+        queues[i % static_cast<size_t>(num_threads)]->pq.push(std::move(init_nodes[i]));
     }
 
     std::atomic<int> active_workers{num_threads};
     std::atomic<bool> stage_stop{false};
     std::atomic<bool> hit_budget_flag{false};
+    std::atomic<bool> wide_capped{false};
     std::mutex wake_mtx;
     std::condition_variable wake_cv;
 
@@ -2340,10 +2601,10 @@ StageOutcome run_width_stage(SearchSharedContext& ctx,
 
             // Try local queue first
             {
-                std::lock_guard<std::mutex> lk(queues[tid].mtx);
-                if (!queues[tid].pq.empty()) {
-                    p = queues[tid].pq.top();
-                    queues[tid].pq.pop();
+                std::lock_guard<std::mutex> lk(queues[tid]->mtx);
+                if (!queues[tid]->pq.empty()) {
+                    p = queues[tid]->pq.top();
+                    queues[tid]->pq.pop();
                     got_work = true;
                 }
             }
@@ -2355,18 +2616,18 @@ StageOutcome run_width_stage(SearchSharedContext& ctx,
                 for (int off = 0; off < num_threads; ++off) {
                     const int v = (start_v + off) % num_threads;
                     if (v == tid) continue;
-                    std::unique_lock<std::mutex> lk(queues[v].mtx, std::try_to_lock);
-                    if (lk.owns_lock() && !queues[v].pq.empty()) {
-                        p = queues[v].pq.top();
-                        queues[v].pq.pop();
+                    std::unique_lock<std::mutex> lk(queues[v]->mtx, std::try_to_lock);
+                    if (lk.owns_lock() && !queues[v]->pq.empty()) {
+                        p = queues[v]->pq.top();
+                        queues[v]->pq.pop();
                         got_work = true;
                         // Steal a second node if victim has plenty
-                        if (queues[v].pq.size() >= 4) {
-                            Partial extra = queues[v].pq.top();
-                            queues[v].pq.pop();
+                        if (queues[v]->pq.size() >= 4) {
+                            Partial extra = queues[v]->pq.top();
+                            queues[v]->pq.pop();
                             lk.unlock();
-                            std::lock_guard<std::mutex> my_lk(queues[tid].mtx);
-                            queues[tid].pq.push(std::move(extra));
+                            std::lock_guard<std::mutex> my_lk(queues[tid]->mtx);
+                            queues[tid]->pq.push(std::move(extra));
                         }
                         break;
                     }
@@ -2380,8 +2641,8 @@ StageOutcome run_width_stage(SearchSharedContext& ctx,
                         // Last worker became idle -> check if all queues are empty
                         bool any_left = false;
                         for (int i = 0; i < num_threads; ++i) {
-                            std::lock_guard<std::mutex> lk(queues[i].mtx);
-                            if (!queues[i].pq.empty()) {
+                            std::lock_guard<std::mutex> lk(queues[i]->mtx);
+                            if (!queues[i]->pq.empty()) {
                                 any_left = true;
                                 break;
                             }
@@ -2414,11 +2675,15 @@ StageOutcome run_width_stage(SearchSharedContext& ctx,
                 break;
             }
 
-            if (expand_partial_node(ctx, cur_width, p, ws, tie_seq)) {
+            if (expand_partial_node(ctx, cur_width, p, ws, tie_seq,
+                                    max_children, has_stage_deadline, stage_deadline)) {
+                if (max_children > 0 && ws.children.size() >= max_children) {
+                    wide_capped.store(true, std::memory_order_relaxed);
+                }
                 {
-                    std::lock_guard<std::mutex> lk(queues[tid].mtx);
+                    std::lock_guard<std::mutex> lk(queues[tid]->mtx);
                     for (auto& ch : ws.children) {
-                        queues[tid].pq.push(std::move(ch));
+                        queues[tid]->pq.push(std::move(ch));
                     }
                 }
                 if (active_workers.load(std::memory_order_relaxed) < num_threads) {
@@ -2441,7 +2706,8 @@ StageOutcome run_width_stage(SearchSharedContext& ctx,
     }
 
     outcome.hit_budget = hit_budget_flag.load(std::memory_order_relaxed);
-    outcome.exhausted = !outcome.hit_budget && !ctx.stop_flag.load(std::memory_order_relaxed) &&
+    outcome.exhausted = !boot_wide_capped && !wide_capped.load(std::memory_order_relaxed) &&
+                        !outcome.hit_budget && !ctx.stop_flag.load(std::memory_order_relaxed) &&
                         !ctx.time_exceeded();
     return outcome;
 }
@@ -2749,6 +3015,13 @@ ShipResult run_ship_search(const ShipConfig& cfg,
     res.nogood_hits = ctx.nogood_hits.load(std::memory_order_relaxed);
     res.elapsed_sec = std::chrono::duration<double>(end_time - ctx.start_time).count();
     res.exhausted = overall_exhausted;
+    if (ctx.best_partial.depth > 0) {
+        res.best_partial_depth = ctx.best_partial.depth;
+        Pattern2D bp = extract_phase0_pattern(ctx, ctx.best_partial, ctx.best_partial_width);
+        if (!bp.cells.empty()) {
+            res.best_partial_rle = to_rle(bp, rule.canonical_name);
+        }
+    }
     res.records = std::move(ctx.records);
     return res;
 }
