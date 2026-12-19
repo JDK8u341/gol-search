@@ -1,3 +1,5 @@
+// Modified for Gol Desktop: opt-in progress counters.
+#include "golx/progress.hpp"
 #include "golx/engines/soup_engine.hpp"
 
 #include <algorithm>
@@ -5794,6 +5796,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
             if (start >= total_soups) break;
             const uint64_t end = std::min(total_soups, start + chunk_size);
             ctx.run_chunk(start, end);
+            desktop::advance("soups", end - start, total_soups);
         }
     };
 

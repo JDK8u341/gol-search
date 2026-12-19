@@ -1,5 +1,7 @@
 # `golx` (`gol_search`) — Multi-Rule High-Performance Cellular Automaton Search Suite
 
+[Windows desktop app](desktop/README.md) · Chinese UI, CPU only, built separately with .NET 9.
+
 **English** | [简体中文](README.zh-CN.md)
 
 ---

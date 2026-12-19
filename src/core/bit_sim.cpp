@@ -1,3 +1,5 @@
+// Modified for Gol Desktop: opt-in progress counters.
+#include "golx/progress.hpp"
 #include "golx/core/bit_sim.hpp"
 
 #include <algorithm>
@@ -933,6 +935,7 @@ SparseTileGrid::PeriodInfo SparseTileGrid::detect_period_or_ship(const CompiledR
     const int limit = std::max(1, max_steps);
     for (int t = 1; t <= limit; ++t) {
         step(rule, 1);
+        if (desktop::verifying) desktop::advance("verify", 1, limit);
 
         int64_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
         if (!bounding_box(x0, y0, x1, y1)) {

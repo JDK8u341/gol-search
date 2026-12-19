@@ -1,5 +1,7 @@
 # `golx`（`gol_search`）——多规则高性能细胞自动机通用搜索套件
 
+[Windows 中文桌面版](desktop/README.md)使用 CPU 引擎，通过 .NET 9 单独构建。
+
 [English](README.md) | **简体中文**
 
 ---
