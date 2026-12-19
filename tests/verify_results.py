@@ -1393,7 +1393,8 @@ def check_repo(repo_root: Path) -> Tuple[bool, List[str]]:
     if untracked:
         errors.append(f"Untracked non-ignored files in git status: {untracked}")
 
-    # 2. Check ALL Git-tracked .md files contain both English and Chinese (CJK)
+    # 2. Check ALL Git-tracked .md files have paired English (<base>.md) and
+    #    Simplified Chinese (<base>.zh-CN.md) counterparts (or inline bilingual fallback).
     ls = subprocess.run(
         ["git", "-C", str(repo_root), "ls-files", "*.md", "**/*.md"],
         capture_output=True,
@@ -1417,6 +1418,7 @@ def check_repo(repo_root: Path) -> Tuple[bool, List[str]]:
             set(ln.strip() for ln in ls_all.stdout.splitlines() if ln.strip().lower().endswith(".md"))
         )
 
+    md_set = set(md_files)
     cjk_re = re.compile(r"[\u4e00-\u9fff]")
     en_re = re.compile(r"[A-Za-z]{3,}")
     for rel in md_files:
@@ -1427,10 +1429,24 @@ def check_repo(repo_root: Path) -> Tuple[bool, List[str]]:
         txt = p.read_text(encoding="utf-8", errors="replace")
         has_cjk = bool(cjk_re.search(txt))
         has_en = bool(en_re.search(txt))
-        if not (has_cjk and has_en):
-            errors.append(
-                f"Tracked markdown '{rel}' failed bilingual check (has_en={has_en}, has_cjk={has_cjk})"
-            )
+
+        if rel.endswith(".zh-CN.md"):
+            en_counterpart = rel[: -len(".zh-CN.md")] + ".md"
+            if en_counterpart not in md_set:
+                errors.append(
+                    f"Chinese markdown '{rel}' is missing tracked English counterpart '{en_counterpart}'"
+                )
+            if not has_cjk:
+                errors.append(f"Chinese markdown '{rel}' contains no CJK text")
+        else:
+            zh_counterpart = rel[:-3] + ".zh-CN.md"
+            if zh_counterpart in md_set:
+                if not has_en:
+                    errors.append(f"English markdown '{rel}' contains no English text")
+            elif not (has_cjk and has_en):
+                errors.append(
+                    f"Tracked markdown '{rel}' has neither a paired '{zh_counterpart}' nor inline EN+ZH text"
+                )
 
     return len(errors) == 0, errors
 
