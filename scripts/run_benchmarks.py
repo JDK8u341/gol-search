@@ -4,10 +4,12 @@ Reproducible controlled benchmark harness for gol_search (golx) vs upstream
 baselines (apgmera/apgluxe, ikpx2, dr, drift).
 
 Supports:
-  --mode local  : Run benchmarks directly on the current Linux/WSL2 host.
-  --mode colab  : Spin up a clean Google Colab VM via `colab` CLI, build golx &
-                  baselines, run CTest + verify_results.py + local benchmarks,
-                  download results, and always stop the Colab session.
+  --mode local     : Run benchmarks directly on the current Linux/WSL2 host.
+  --mode colab     : Spin up a clean Google Colab VM via `colab` CLI, build golx &
+                     baselines, run CTest + verify_results.py + local benchmarks,
+                     download results, and always stop the Colab session.
+  --mode gpu-bench : Run reproducible CUDA GPU vs CPU & baseline-CUDA benchmarks
+                     for `golx soup` and `golx gun`, verified via verify_results.py.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import platform
 import queue
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tarfile
@@ -155,18 +158,42 @@ def run_streaming_until_k_matches(
     }
 
 
-def collect_env_info(golx_bin: Path) -> Dict[str, Any]:
+def collect_env_info(golx_bin: Path, threads_max: Optional[int] = None) -> Dict[str, Any]:
+    nproc = os.cpu_count() or 1
     info: Dict[str, Any] = {
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "platform": platform.platform(),
         "machine": platform.machine(),
-        "nproc": os.cpu_count() or 1,
+        "nproc": nproc,
+        "threads_max": threads_max if threads_max is not None else min(8, nproc),
     }
     try:
         if shutil.which("lscpu"):
             rc, out, _, _ = run_cmd(["lscpu"])
             if rc == 0:
                 info["lscpu"] = out.strip()
+                for ln in out.splitlines():
+                    if ln.lower().startswith("model name:"):
+                        info["cpu_model"] = ln.split(":", 1)[1].strip()
+                        break
+        elif os.name == "nt":
+            if shutil.which("powershell"):
+                rc, out, _, _ = run_cmd([
+                    "powershell", "-NoProfile", "-Command",
+                    "(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)",
+                ])
+                if rc == 0 and out.strip():
+                    info["cpu_model"] = out.strip()
+                rc_m, out_m, _, _ = run_cmd([
+                    "powershell", "-NoProfile", "-Command",
+                    "[math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 2)",
+                ])
+                if rc_m == 0 and out_m.strip():
+                    info["mem_total"] = f"{out_m.strip()} GiB"
+            elif shutil.which("wmic"):
+                rc, out, _, _ = run_cmd(["wmic", "cpu", "get", "Name", "/value"])
+                if rc == 0 and "Name=" in out:
+                    info["cpu_model"] = out.split("Name=", 1)[1].strip().splitlines()[0]
         if Path("/proc/meminfo").exists():
             for ln in Path("/proc/meminfo").read_text().splitlines():
                 if ln.startswith("MemTotal:"):
@@ -176,14 +203,34 @@ def collect_env_info(golx_bin: Path) -> Dict[str, Any]:
             rc, out, _, _ = run_cmd(["g++", "--version"])
             if rc == 0:
                 info["gxx_version"] = out.splitlines()[0].strip()
+        if shutil.which("clang++"):
+            rc, out, _, _ = run_cmd(["clang++", "--version"])
+            if rc == 0 and out.splitlines():
+                info["clang_version"] = out.splitlines()[0].strip()
         if golx_bin.exists():
             rc, out, _, _ = run_cmd([str(golx_bin), "rule-info", "--rule", "B3/S23"])
             if rc == 0:
                 info["golx_rule_info"] = out.strip()
         if shutil.which("nvidia-smi"):
-            rc, out, _, _ = run_cmd(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"])
+            rc, out, _, _ = run_cmd([
+                "nvidia-smi",
+                "--query-gpu=name,driver_version,compute_cap,memory.total",
+                "--format=csv,noheader",
+            ])
             if rc == 0 and out.strip():
                 info["gpu"] = out.strip()
+                parts = [p.strip() for p in out.strip().splitlines()[0].split(",")]
+                if len(parts) >= 4:
+                    info["gpu_details"] = {
+                        "name": parts[0],
+                        "driver_version": parts[1],
+                        "compute_cap": parts[2],
+                        "memory_total": parts[3],
+                    }
+        if shutil.which("nvcc"):
+            rc, out, _, _ = run_cmd(["nvcc", "--version"])
+            if rc == 0 and out.strip():
+                info["nvcc_version"] = " | ".join(ln.strip() for ln in out.strip().splitlines() if ln.strip())
     except OSError as exc:
         info["env_probe_warning"] = str(exc)
     return info
@@ -1183,9 +1230,392 @@ print(f'DETACHED_PID={proc.pid}', flush=True)
     return 0
 
 
+def resolve_golx_bin(golx_bin_arg: str) -> Optional[Path]:
+    if golx_bin_arg:
+        p = Path(golx_bin_arg)
+        if not p.is_absolute():
+            p = REPO_ROOT / p
+        return p if p.exists() else None
+    candidates = [
+        REPO_ROOT / "build_win" / "golx.exe",
+        REPO_ROOT / "build_win" / "Release" / "golx.exe",
+        REPO_ROOT / "build" / "golx",
+        REPO_ROOT / "build" / "golx.exe",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    which_bin = shutil.which("golx")
+    return Path(which_bin) if which_bin else None
+
+
+def _run_soup_gpu_case(
+    case_id: str,
+    rule: str,
+    soups: int,
+    max_gen: int,
+    seed: str,
+    t_max: int,
+    trials: int,
+    baseline_trials: int,
+    golx_bin: Path,
+    artifacts_dir: Path,
+) -> Dict[str, Any]:
+    modes = [
+        ("cpu", ["--backend", "cpu"], trials),
+        ("gpu_baseline", ["--gpu-baseline"], baseline_trials),
+        ("gpu", ["--gpu"], trials),
+    ]
+    results_by_mode: Dict[str, Dict[str, Any]] = {}
+
+    for mode_key, backend_flags, n_trials in modes:
+        trial_records: List[Dict[str, Any]] = []
+        last_json: Optional[Path] = None
+        last_data: Optional[Dict[str, Any]] = None
+        for tr in range(max(1, n_trials)):
+            json_path = artifacts_dir / f"{case_id}_{mode_key}_t{tr}.json"
+            cmd = [
+                str(golx_bin), "soup",
+                "--rule", rule,
+                "--sym", "C1",
+                "--soups", str(soups),
+                "--max-gen", str(max_gen),
+                "--seed", seed,
+                "--threads", str(t_max),
+                *backend_flags,
+                "--json", str(json_path),
+            ]
+            rc, out, err, dt = run_cmd(cmd, timeout=1800)
+            if rc != 0 or not json_path.exists():
+                raise RuntimeError(f"soup {case_id} {mode_key} failed (rc={rc}): {err}\n{out}")
+            jd = json.loads(json_path.read_text(encoding="utf-8"))
+            elapsed = float(jd.get("elapsed_sec") or dt)
+            rate = float(jd.get("soups_per_sec") or (soups / elapsed if elapsed > 0 else 0.0))
+            m_be = re.search(r"backend=([^\s]+)", out)
+            trial_records.append({
+                "trial": tr,
+                "elapsed_sec": round(elapsed, 4),
+                "wall_sec": round(dt, 4),
+                "soups_per_sec": round(rate, 2),
+                "reported_backend": m_be.group(1) if m_be else mode_key,
+                "stage_a_stabilized": int(jd.get("stage_a_stabilized", 0)),
+                "stage_b_promoted": int(jd.get("stage_b_promoted", 0)),
+                "total_objects": int(jd.get("total_objects", 0)),
+                "unique_apgcodes": len(jd.get("census", {})),
+            })
+            last_json = json_path
+            last_data = jd
+
+        assert last_json is not None and last_data is not None
+        max_samp = "2" if rule == "B2e3-jnqr8/S234cijrty" else "50"
+        ver = verify_output("soup", last_json, ["--max-samples", max_samp])
+        if not ver["passed"] and mode_key != "gpu_baseline":
+            raise RuntimeError(f"verify_results failed for {case_id} {mode_key}: {ver}")
+
+        med_elapsed = float(statistics.median(r["elapsed_sec"] for r in trial_records))
+        med_rate = float(statistics.median(r["soups_per_sec"] for r in trial_records))
+        results_by_mode[mode_key] = {
+            "reported_backend": trial_records[0]["reported_backend"],
+            "trials": trial_records,
+            "median_elapsed_sec": round(med_elapsed, 4),
+            "median_soups_per_sec": round(med_rate, 2),
+            "stage_a_stabilized": int(last_data.get("stage_a_stabilized", 0)),
+            "stage_b_promoted": int(last_data.get("stage_b_promoted", 0)),
+            "total_objects": int(last_data.get("total_objects", 0)),
+            "unique_apgcodes": len(last_data.get("census", {})),
+            "verified": ver["passed"],
+            "verify_summary": ver.get("stdout", "").splitlines()[-1] if ver.get("stdout") else "",
+            "verify_error": ver.get("stderr", "").splitlines()[-1] if (not ver["passed"] and ver.get("stderr")) else "",
+        }
+
+    cpu_rate = results_by_mode["cpu"]["median_soups_per_sec"]
+    base_rate = results_by_mode["gpu_baseline"]["median_soups_per_sec"]
+    gpu_rate = results_by_mode["gpu"]["median_soups_per_sec"]
+
+    stage_parity = (
+        results_by_mode["cpu"]["stage_a_stabilized"] == results_by_mode["gpu"]["stage_a_stabilized"]
+        and results_by_mode["cpu"]["stage_b_promoted"] == results_by_mode["gpu"]["stage_b_promoted"]
+        and results_by_mode["cpu"]["stage_a_stabilized"] == results_by_mode["gpu_baseline"]["stage_a_stabilized"]
+    )
+
+    return {
+        "id": case_id,
+        "category": "soup",
+        "rule": rule,
+        "sym": "C1",
+        "soups": soups,
+        "max_gen": max_gen,
+        "seed": seed,
+        "threads": t_max,
+        "stage_parity_exact": stage_parity,
+        "cpu": results_by_mode["cpu"],
+        "gpu_baseline": results_by_mode["gpu_baseline"],
+        "gpu": results_by_mode["gpu"],
+        "speedup_vs_cpu": round(gpu_rate / cpu_rate, 3) if cpu_rate > 0 else None,
+        "speedup_vs_baseline_cuda": round(gpu_rate / base_rate, 3) if base_rate > 0 else None,
+    }
+
+
+def _run_gun_gpu_case(
+    case_id: str,
+    rule: str,
+    gun_mode: str,
+    sym: str,
+    soups: int,
+    seed: str,
+    screen_gen: int,
+    max_gen: int,
+    t_max: int,
+    trials: int,
+    golx_bin: Path,
+    artifacts_dir: Path,
+    input_rle_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    results_by_mode: Dict[str, Dict[str, Any]] = {}
+    parsed_lists: Dict[str, List[Dict[str, Any]]] = {}
+
+    for mode_key, backend_flag in [("cpu", "cpu"), ("gpu", "gpu")]:
+        trial_records: List[Dict[str, Any]] = []
+        last_json: Optional[Path] = None
+        last_recs: List[Dict[str, Any]] = []
+        for tr in range(max(1, trials)):
+            json_path = artifacts_dir / f"{case_id}_{mode_key}_t{tr}.json"
+            cmd = [
+                str(golx_bin), "gun",
+                "--rule", rule,
+                "--mode", gun_mode,
+                "--sym", sym,
+                "--screen-gen", str(screen_gen),
+                "--max-gen", str(max_gen),
+                "--max-solutions", "0",
+                "--threads", str(t_max),
+                "--backend", backend_flag,
+                "--json", str(json_path),
+            ]
+            if gun_mode == "soup":
+                cmd.extend(["-n", str(soups), "-s", seed])
+            else:
+                assert input_rle_path is not None
+                cmd.extend(["--input", str(input_rle_path)])
+
+            rc, out, err, dt = run_cmd(cmd, timeout=1800)
+            if rc != 0 or not json_path.exists():
+                raise RuntimeError(f"gun {case_id} {mode_key} failed (rc={rc}): {err}\n{out}")
+
+            recs = json.loads(json_path.read_text(encoding="utf-8"))
+            m_stats = re.search(
+                r"backend=([^\s]+)\s+threads=\d+\s+tested=(\d+)\s+screened=(\d+)\s+elapsed=([0-9.]+)s\s+rate=([0-9.]+)",
+                out,
+            )
+            tested = int(m_stats.group(2)) if m_stats else soups
+            screened = int(m_stats.group(3)) if m_stats else 0
+            elapsed = float(m_stats.group(4)) if m_stats else dt
+            rate = float(m_stats.group(5)) if m_stats else (tested / elapsed if elapsed > 0 else 0.0)
+            reported_be = m_stats.group(1) if m_stats else mode_key
+
+            trial_records.append({
+                "trial": tr,
+                "reported_backend": reported_be,
+                "tested": tested,
+                "screened": screened,
+                "elapsed_sec": round(elapsed, 4),
+                "wall_sec": round(dt, 4),
+                "cands_per_sec": round(rate, 2),
+                "guns_found": len(recs),
+            })
+            last_json = json_path
+            last_recs = recs
+
+        assert last_json is not None
+        if last_recs:
+            ver = verify_output("gun", last_json)
+            if not ver["passed"]:
+                raise RuntimeError(f"verify_results --mode gun failed for {case_id} {mode_key}: {ver}")
+        else:
+            ver = {"passed": True, "stdout": "0 guns found (exhausted cleanly)"}
+
+        med_elapsed = float(statistics.median(r["elapsed_sec"] for r in trial_records))
+        med_rate = float(statistics.median(r["cands_per_sec"] for r in trial_records))
+        parsed_lists[mode_key] = last_recs
+        results_by_mode[mode_key] = {
+            "reported_backend": trial_records[0]["reported_backend"],
+            "trials": trial_records,
+            "tested": trial_records[0]["tested"],
+            "screened": trial_records[0]["screened"],
+            "guns_found": len(last_recs),
+            "apgcodes": [r.get("apgcode", "") for r in last_recs],
+            "median_elapsed_sec": round(med_elapsed, 4),
+            "median_cands_per_sec": round(med_rate, 2),
+            "verified": ver["passed"],
+            "verify_summary": ver.get("stdout", "").splitlines()[-1] if ver.get("stdout") else "",
+            "verify_error": ver.get("stderr", "").splitlines()[-1] if (not ver["passed"] and ver.get("stderr")) else "",
+        }
+
+    cpu_codes = [(r.get("source_index"), r.get("apgcode"), r.get("gun_period")) for r in parsed_lists["cpu"]]
+    gpu_codes = [(r.get("source_index"), r.get("apgcode"), r.get("gun_period")) for r in parsed_lists["gpu"]]
+    parity_exact = (
+        cpu_codes == gpu_codes
+        and results_by_mode["cpu"]["tested"] == results_by_mode["gpu"]["tested"]
+        and results_by_mode["cpu"]["screened"] == results_by_mode["gpu"]["screened"]
+    )
+    if not parity_exact:
+        raise RuntimeError(f"Gun CPU vs GPU parity mismatch on {case_id}!")
+
+    cpu_rate = results_by_mode["cpu"]["median_cands_per_sec"]
+    gpu_rate = results_by_mode["gpu"]["median_cands_per_sec"]
+
+    return {
+        "id": case_id,
+        "category": "gun",
+        "gun_mode": gun_mode,
+        "rule": rule,
+        "sym": sym,
+        "candidates_tested": results_by_mode["cpu"]["tested"],
+        "screen_gen": screen_gen,
+        "max_gen": max_gen,
+        "threads": t_max,
+        "parity_exact": parity_exact,
+        "cpu": results_by_mode["cpu"],
+        "gpu": results_by_mode["gpu"],
+        "gpu_vs_cpu": round(gpu_rate / cpu_rate, 3) if cpu_rate > 0 else None,
+    }
+
+
+def write_gpu_summary_md(report: Dict[str, Any], out_path: Path) -> None:
+    env = report["environment"]
+    gpu_det = env.get("gpu_details", {})
+    lines = [
+        "# GPU & Glider Gun Benchmark Report (`golx`)",
+        "",
+        f"- Timestamp (UTC): `{env.get('timestamp_utc', '')}`",
+        f"- Platform: `{env.get('platform', '')}`",
+        f"- CPU: `{env.get('cpu_model', env.get('machine', ''))}` (`nproc={env.get('nproc', '')}`, `threads_max={env.get('threads_max', '')}`)",
+        f"- GPU: `{env.get('gpu', '')}`",
+        f"- NVCC: `{env.get('nvcc_version', '')}`",
+        "",
+        "## 1. `golx soup` (CPU vs Baseline CUDA vs New GPU)",
+        "",
+        "| ID | Rule | Soups (`max_gen`) | Threads | CPU (`soups/s`) | Baseline CUDA (`soups/s`) | New GPU (`soups/s`) | vs CPU | vs Baseline CUDA | Verified |",
+        "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
+    ]
+    for b in report["soup_benchmarks"]:
+        ver_str = "PASS" if (b["gpu"]["verified"] and b["cpu"]["verified"]) else "FAIL"
+        if ver_str == "PASS" and not b["gpu_baseline"]["verified"]:
+            ver_str = "PASS (CPU+GPU; legacy baseline failed odd-phase parity)"
+        lines.append(
+            f"| **{b['id']}** | `{b['rule']}` | {b['soups']:,} (`{b['max_gen']}`) | {b['threads']} | "
+            f"{b['cpu']['median_soups_per_sec']:,.1f} ({b['cpu']['median_elapsed_sec']:.3f}s) | "
+            f"{b['gpu_baseline']['median_soups_per_sec']:,.1f} ({b['gpu_baseline']['median_elapsed_sec']:.3f}s) | "
+            f"**{b['gpu']['median_soups_per_sec']:,.1f}** ({b['gpu']['median_elapsed_sec']:.3f}s) | "
+            f"**{b['speedup_vs_cpu']}x** | **{b['speedup_vs_baseline_cuda']}x** | "
+            f"{ver_str} |"
+        )
+
+    lines.extend([
+        "",
+        "## 2. `golx gun` (CPU vs GPU)",
+        "",
+        "| ID | Rule & Mode | Candidates (`screen_gen`) | Threads | Guns Found | CPU (`cands/s`) | GPU (`cands/s`) | GPU vs CPU | Parity & Verified |",
+        "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
+    ])
+    for b in report["gun_benchmarks"]:
+        lines.append(
+            f"| **{b['id']}** | `{b['rule']}` (`{b['gun_mode']}`, `{b['sym']}`) | {b['candidates_tested']:,} (`{b['screen_gen']}`) | "
+            f"{b['threads']} | {b['gpu']['guns_found']} | "
+            f"{b['cpu']['median_cands_per_sec']:,.1f} ({b['cpu']['median_elapsed_sec']:.3f}s) | "
+            f"**{b['gpu']['median_cands_per_sec']:,.1f}** ({b['gpu']['median_elapsed_sec']:.3f}s) | "
+            f"**{b['gpu_vs_cpu']}x** | {'PASS (exact)' if b['parity_exact'] and b['gpu']['verified'] else 'FAIL'} |"
+        )
+
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def run_gpu_bench(args: argparse.Namespace) -> int:
+    golx_bin = resolve_golx_bin(args.golx_bin)
+    if golx_bin is None or not golx_bin.exists():
+        print("[run_benchmarks] Could not find golx binary (pass --golx-bin).", file=sys.stderr)
+        return 2
+
+    out_dir = Path(args.out_dir) if args.out_dir else (REPO_ROOT / "results" / "gpu_bench")
+    if not out_dir.is_absolute():
+        out_dir = REPO_ROOT / out_dir
+    artifacts_dir = out_dir / "artifacts"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+
+    nproc = os.cpu_count() or 1
+    t_max = args.threads_max if args.threads_max > 0 else min(8, nproc)
+    trials = max(1, args.trials)
+    baseline_trials = max(1, args.baseline_trials)
+
+    env_info = collect_env_info(golx_bin, threads_max=t_max)
+    print(f"[gpu-bench] Using golx: {golx_bin}", flush=True)
+    print(f"[gpu-bench] GPU: {env_info.get('gpu', 'none')}", flush=True)
+    print(f"[gpu-bench] CPU: {env_info.get('cpu_model', env_info.get('machine', ''))} (threads_max={t_max})", flush=True)
+
+    soup_specs = [
+        ("G1_soup_B3S23", "B3/S23", 20000 if args.quick else 100000, 25000, "gpubench_b3s23_"),
+        ("G2_soup_INT_tlife", "B3/S2-i34q", 10000 if args.quick else 50000, 25000, "gpubench_tlife_"),
+        ("G3_soup_INT_semiexp", "B2e3-jnqr8/S234cijrty", 400 if args.quick else 2000, 1000, "gpubench_semiexp_"),
+    ]
+    soup_benchmarks: List[Dict[str, Any]] = []
+    for cid, rule, soups, max_gen, seed in soup_specs:
+        print(f"[gpu-bench] Running {cid} ({rule}, n={soups}, max_gen={max_gen})...", flush=True)
+        res = _run_soup_gpu_case(cid, rule, soups, max_gen, seed, t_max, trials, baseline_trials, golx_bin, artifacts_dir)
+        soup_benchmarks.append(res)
+        print(
+            f"  cpu={res['cpu']['median_soups_per_sec']} soups/s, "
+            f"base_cuda={res['gpu_baseline']['median_soups_per_sec']} soups/s, "
+            f"gpu={res['gpu']['median_soups_per_sec']} soups/s "
+            f"(vs_cpu={res['speedup_vs_cpu']}x, vs_base={res['speedup_vs_baseline_cuda']}x)",
+            flush=True,
+        )
+
+    gosper_inc_path = artifacts_dir / "gosper_incomplete.rle"
+    gosper_inc_path.write_text(
+        "x = 25, y = 9, rule = B3/S23\n"
+        "24bo$22bobo$12b2o6b2o$11bo3bo4b2o$2o8bo5bo3b2o$2o8bo3bob2o4bobo$"
+        "10bo5bo7bo$11bo3bo$12b2o!\n",
+        encoding="utf-8",
+    )
+
+    gun_benchmarks: List[Dict[str, Any]] = []
+    gun_soup_n = 4096 if args.quick else 32768
+    for cid, rule, gmode, sym, n_soups, seed, sgen, mgen, in_path in [
+        ("G4_gun_INT_soup", "B3/S2-i34q", "soup", "D2_+1", gun_soup_n, "m5_int_gun_", 512, 2048, None),
+        ("G5_gun_B3S23_soup", "B3/S23", "soup", "C1", gun_soup_n, "gpubench_b3s23_gun_", 512, 2048, None),
+        ("G6_gun_B3S23_reaction", "B3/S23", "reaction", "C1", 0, "", 256, 1024, gosper_inc_path),
+    ]:
+        print(f"[gpu-bench] Running {cid} ({rule}, mode={gmode}, sym={sym})...", flush=True)
+        res = _run_gun_gpu_case(
+            cid, rule, gmode, sym, n_soups, seed, sgen, mgen, t_max, trials, golx_bin, artifacts_dir, in_path
+        )
+        gun_benchmarks.append(res)
+        print(
+            f"  guns={res['gpu']['guns_found']} cpu={res['cpu']['median_cands_per_sec']} cands/s, "
+            f"gpu={res['gpu']['median_cands_per_sec']} cands/s (gpu_vs_cpu={res['gpu_vs_cpu']}x)",
+            flush=True,
+        )
+
+    report = {
+        "environment": env_info,
+        "quick_mode": args.quick,
+        "trials": trials,
+        "baseline_trials": baseline_trials,
+        "soup_benchmarks": soup_benchmarks,
+        "gun_benchmarks": gun_benchmarks,
+    }
+    json_out = out_dir / "gpu_benchmark_results.json"
+    json_out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    md_out = out_dir / "gpu_benchmark_summary.md"
+    write_gpu_summary_md(report, md_out)
+    print(f"[gpu-bench] Wrote {json_out} and {md_out}", flush=True)
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Run controlled golx benchmarks locally or on Google Colab.")
-    parser.add_argument("--mode", choices=["local", "colab"], default="local")
+    parser = argparse.ArgumentParser(description="Run controlled golx benchmarks locally, on GPU, or on Google Colab.")
+    parser.add_argument("--mode", choices=["local", "colab", "gpu-bench"], default="local")
+    parser.add_argument("--golx-bin", default="", help="Optional path to golx executable (auto-detected if omitted)")
     parser.add_argument("--out-dir", default="", help="Output directory for JSON/MD/artifacts")
     parser.add_argument("--benchmarks", default="all", help="Comma-separated list e.g. B1,B3,B6 or 'all'")
     parser.add_argument("--quick", action="store_true", help="Scaled-down smoke benchmark suite")
@@ -1193,6 +1623,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--b1-soups", type=int, default=200000)
     parser.add_argument("--b2-soups", type=int, default=100000)
     parser.add_argument("--threads-max", type=int, default=0, help="0 = min(8, nproc)")
+    parser.add_argument("--trials", type=int, default=3, help="Number of timed trials per gpu-bench config")
+    parser.add_argument("--baseline-trials", type=int, default=1, help="Number of timed trials for --gpu-baseline")
     parser.add_argument("--colab-bin", default="/home/lenovo/.local/bin/colab")
     parser.add_argument("--colab-session", default="golx_bench")
     parser.add_argument("--colab-gpu", default="", help="Optional Colab GPU e.g. T4, L4")
@@ -1201,6 +1633,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     if args.mode == "local":
         return run_local(args)
+    if args.mode == "gpu-bench":
+        return run_gpu_bench(args)
     return run_colab(args)
 
 

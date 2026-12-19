@@ -598,6 +598,7 @@ struct SearchSharedContext {
     int jumpahead = 1;
     size_t max_solutions = 1;
     uint64_t native_conflict_budget = 256;
+    bool exhaustive_wide = false;
     std::chrono::steady_clock::time_point start_time;
     double max_time_sec = 0.0;
 
@@ -2478,9 +2479,10 @@ StageOutcome run_width_stage(SearchSharedContext& ctx,
     const int adaptive_depth_cap =
         std::max(22 + 4 * std::max(0, cur_width - 4), max_init_depth + 22);
     const uint64_t adaptive_node_cap = 32768ULL;
-    // Unlimited desktop searches must not discard branches before reaching the requested count.
+    // Unlimited / exhaustive-wide searches must not discard branches before reaching the requested count.
     const bool wide_mode = (ctx.max_solutions > 0) && (cur_width >= 12) &&
-                           (!desktop::enabled || ctx.max_time_sec > 0.0);
+                           !ctx.exhaustive_wide &&
+                           (!desktop::enabled.load(std::memory_order_relaxed) || ctx.max_time_sec > 0.0);
     const size_t max_children = wide_mode ? 4u : 0u;
     const bool has_stage_deadline = allow_adaptive_cutoff && (stage_time_cap_sec > 0.0);
     const auto stage_deadline =
@@ -2839,6 +2841,8 @@ std::string ship_symmetry_name(ShipSymmetry sym) {
 ShipResult run_ship_search(const ShipConfig& cfg,
                            const RuleSpec& rule,
                            const CompiledRule& compiled) {
+    desktop::reset();
+
     if (rule.lut[0] != 0) {
         throw std::invalid_argument(
             "B0 rules (lut[0]==1) flip infinite empty space and are unsupported in ship search: " +
@@ -2975,6 +2979,7 @@ ShipResult run_ship_search(const ShipConfig& cfg,
     ctx.jumpahead = cfg.jumpahead;
     ctx.max_solutions = cfg.max_solutions;
     ctx.native_conflict_budget = std::max<uint64_t>(1, cfg.native_conflict_budget);
+    ctx.exhaustive_wide = cfg.exhaustive_wide;
     ctx.start_time = std::chrono::steady_clock::now();
     desktop::report("search", true);
     ctx.max_time_sec = cfg.max_time_sec;

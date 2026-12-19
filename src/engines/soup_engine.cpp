@@ -8,9 +8,11 @@
 #include <bit>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <memory>
 #include <string_view>
@@ -26,10 +28,8 @@
 #include "golx/common/hashsoup.hpp"
 #include "golx/core/apgcode.hpp"
 #include "golx/core/bit_sim.hpp"
-
-#ifdef GOLX_HAS_CUDA
+#include "golx/cuda/gpu_rule_plan.hpp"
 #include "golx/cuda/soup_cuda.hpp"
-#endif
 
 namespace golx {
 namespace {
@@ -694,9 +694,8 @@ struct FastSparseGrid48 {
         start_gen = s_gen;
         soup_idx = s_idx;
         has_prev_odd = (prev_odd_rows != nullptr && s_gen >= 2);
-        next_check_gen = std::max(512, s_gen + 64);
-        unconditional_next = 512;
-        while (unconditional_next <= s_gen) unconditional_next *= 2;
+        next_check_gen = std::max(512, s_gen + 48);
+        unconditional_next = (s_gen < 512) ? 512 : ((s_gen + 128) & ~127);
 
         // 64x64 spans (tx, ty) in {0, 1} x {0, 1} of 48x48 tiles.
         auto load_sub = [&](int32_t tx, int32_t ty, int x0, int w_bits, int y0, int h_rows) {
@@ -730,6 +729,86 @@ struct FastSparseGrid48 {
         load_sub(1, 1, 48, 16, 48, 16);
 
         // Initial 8-cell rim neighbor wake-up
+        const size_t init_n = active_tiles.size();
+        for (size_t i = 0; i < init_n; ++i) {
+            const uint32_t tid = active_tiles[i];
+            uint64_t or_n = 0, or_s = 0, or_all = 0;
+            for (int y = 0; y < 48; ++y) {
+                const uint64_t v = tiles[tid].rows[0][y] | tiles[tid].rows[1][y];
+                or_all |= v;
+                if (y < 8) or_n |= v;
+                if (y >= 40) or_s |= v;
+            }
+            uint8_t wm = 0;
+            if (or_n & 0xFFULL) wm |= (1u << 0);
+            if (or_n != 0) wm |= (1u << 1);
+            if ((or_n >> 40) & 0xFFULL) wm |= (1u << 2);
+            if (or_all & 0xFFULL) wm |= (1u << 3);
+            if ((or_all >> 40) & 0xFFULL) wm |= (1u << 4);
+            if (or_s & 0xFFULL) wm |= (1u << 5);
+            if (or_s != 0) wm |= (1u << 6);
+            if ((or_s >> 40) & 0xFFULL) wm |= (1u << 7);
+            tiles[tid].rim_wm = wm;
+
+            const int32_t tx = tiles[tid].tx;
+            const int32_t ty = tiles[tid].ty;
+            for (int d = 0; d < 8; ++d) {
+                if (wm & (1u << d)) {
+                    const uint32_t ni = get_or_create_tile(tx + kNbrDx[d], ty + kNbrDy[d]);
+                    mark_active(ni);
+                }
+            }
+        }
+    }
+
+    void load_128x128(const uint64_t cur_rows[256],
+                      const uint64_t* prev_odd_rows,
+                      int s_gen,
+                      uint64_t s_idx) {
+        reset();
+        in_use = true;
+        start_gen = s_gen;
+        soup_idx = s_idx;
+        has_prev_odd = (prev_odd_rows != nullptr && s_gen >= 2);
+        next_check_gen = std::max(512, s_gen + 48);
+        unconditional_next = (s_gen < 512) ? 512 : ((s_gen + 128) & ~127);
+
+        auto get_x48 = [](const uint64_t* r128, int y, int tx) -> uint64_t {
+            const uint64_t lo = r128[2 * y + 0];
+            const uint64_t hi = r128[2 * y + 1];
+            if (tx == 0) return lo & kMask48;
+            if (tx == 1) return ((lo >> 48) & 0xFFFFULL) | ((hi & 0xFFFFFFFFULL) << 16);
+            return (hi >> 32) & 0xFFFFFFFFULL;
+        };
+
+        for (int32_t ty = 0; ty < 3; ++ty) {
+            const int y0 = ty * 48;
+            const int h_rows = (ty < 2) ? 48 : 32;
+            for (int32_t tx = 0; tx < 3; ++tx) {
+                uint64_t any = 0;
+                for (int y = 0; y < h_rows; ++y) {
+                    any |= get_x48(cur_rows, y0 + y, tx);
+                    if (prev_odd_rows) any |= get_x48(prev_odd_rows, y0 + y, tx);
+                }
+                if (any == 0) continue;
+
+                const uint32_t tid = get_or_create_tile(tx, ty);
+                Tile48& t = tiles[tid];
+                uint32_t pop = 0;
+                for (int y = 0; y < h_rows; ++y) {
+                    const uint64_t cv = get_x48(cur_rows, y0 + y, tx);
+                    t.rows[0][y] = cv;
+                    pop += fast_popcnt64(cv);
+                    if (prev_odd_rows) {
+                        t.rows[1][y] = get_x48(prev_odd_rows, y0 + y, tx);
+                    }
+                }
+                t.pop = pop;
+                live_pop += static_cast<int64_t>(pop);
+                mark_active(tid);
+            }
+        }
+
         const size_t init_n = active_tiles.size();
         for (size_t i = 0; i < init_n; ++i) {
             const uint32_t tid = active_tiles[i];
@@ -1520,7 +1599,7 @@ struct FastSparseGrid24 {
         soup_idx = s_idx;
         has_prev_odd = (prev_odd_rows != nullptr && s_gen >= 2);
         peel_enabled = true;
-        next_peel_gen = std::max(128, ((s_gen + 31) / 32) * 32);
+        next_peel_gen = std::max(128, s_gen);
         next_check_gen = std::max(160, s_gen + 24);
         unconditional_next = 4096;
         while (unconditional_next <= s_gen) unconditional_next *= 2;
@@ -1550,6 +1629,100 @@ struct FastSparseGrid24 {
                     pop += static_cast<uint16_t>(fast_popcnt64(cv));
                     if (prev_odd_rows) {
                         const uint32_t pv = static_cast<uint32_t>((prev_odd_rows[y0 + y] >> x0) & xmask);
+                        t.r1[4 + y] = (pv << 4);
+                        any_p |= pv;
+                    }
+                }
+                t.dirty_mask = 0xFFu;
+                t.r1_nz = (any_p != 0);
+                set_tile_pop(tid, pop);
+                mark_active(tid);
+            }
+        }
+
+        const size_t init_n = active_tiles.size();
+        for (size_t i = 0; i < init_n; ++i) {
+            const uint32_t tid = active_tiles[i];
+            uint32_t or_n = 0, or_s = 0, or_all = 0;
+            for (int y = 0; y < 24; ++y) {
+                const uint32_t v = tiles[tid].row[4 + y] | tiles[tid].r1[4 + y];
+                or_all |= v;
+                if (y < 4) or_n |= v;
+                if (y >= 20) or_s |= v;
+            }
+            uint8_t wm = 0;
+            if (or_n & 0x000000F0U) wm |= (1u << 0);
+            if (or_n != 0)          wm |= (1u << 1);
+            if (or_n & 0x0F000000U) wm |= (1u << 2);
+            if (or_all & 0x000000F0U) wm |= (1u << 3);
+            if (or_all & 0x0F000000U) wm |= (1u << 4);
+            if (or_s & 0x000000F0U) wm |= (1u << 5);
+            if (or_s != 0)          wm |= (1u << 6);
+            if (or_s & 0x0F000000U) wm |= (1u << 7);
+            tiles[tid].rim_wm = wm;
+
+            const int32_t tx = tiles[tid].tx;
+            const int32_t ty = tiles[tid].ty;
+            for (int d = 0; d < 8; ++d) {
+                if (wm & (1u << d)) {
+                    const uint32_t ni = get_or_create_tile(tx + kNbrDx[d], ty + kNbrDy[d]);
+                    mark_active(ni);
+                }
+            }
+        }
+    }
+
+    void load_128x128(const uint64_t cur_rows[256],
+                      const uint64_t* prev_odd_rows,
+                      int s_gen,
+                      uint64_t s_idx) {
+        reset();
+        in_use = true;
+        start_gen = s_gen;
+        soup_idx = s_idx;
+        has_prev_odd = (prev_odd_rows != nullptr && s_gen >= 2);
+        peel_enabled = true;
+        next_peel_gen = std::max(128, s_gen);
+        next_check_gen = std::max(160, s_gen + 24);
+        unconditional_next = 4096;
+        while (unconditional_next <= s_gen) unconditional_next *= 2;
+
+        auto get_x24 = [](const uint64_t* r128, int y, int tx) -> uint32_t {
+            const uint64_t lo = r128[2 * y + 0];
+            const uint64_t hi = r128[2 * y + 1];
+            switch (tx) {
+                case 0: return static_cast<uint32_t>(lo & 0xFFFFFFULL);
+                case 1: return static_cast<uint32_t>((lo >> 24) & 0xFFFFFFULL);
+                case 2: return static_cast<uint32_t>(((lo >> 48) & 0xFFFFULL) | ((hi & 0xFFULL) << 16));
+                case 3: return static_cast<uint32_t>((hi >> 8) & 0xFFFFFFULL);
+                case 4: return static_cast<uint32_t>((hi >> 32) & 0xFFFFFFULL);
+                default: return static_cast<uint32_t>((hi >> 56) & 0xFFULL);
+            }
+        };
+
+        for (int32_t ty = 0; ty < 6; ++ty) {
+            const int y0 = ty * 24;
+            const int h_rows = (ty < 5) ? 24 : 8;
+            for (int32_t tx = 0; tx < 6; ++tx) {
+                uint32_t any = 0;
+                for (int y = 0; y < h_rows; ++y) {
+                    any |= get_x24(cur_rows, y0 + y, tx);
+                    if (prev_odd_rows) {
+                        any |= get_x24(prev_odd_rows, y0 + y, tx);
+                    }
+                }
+                if (any == 0) continue;
+
+                const uint32_t tid = get_or_create_tile(tx, ty);
+                Tile24& t = tiles[tid];
+                uint16_t pop = 0;
+                uint32_t any_p = 0;
+                for (int y = 0; y < h_rows; ++y) {
+                    const uint32_t cv = get_x24(cur_rows, y0 + y, tx);
+                    t.row[4 + y] = (cv << 4);
+                    pop += static_cast<uint16_t>(fast_popcnt64(cv));
+                    if (prev_odd_rows) {
+                        const uint32_t pv = get_x24(prev_odd_rows, y0 + y, tx);
                         t.r1[4 + y] = (pv << 4);
                         any_p |= pv;
                     }
@@ -2813,6 +2986,207 @@ struct WorkerContext {
                             const int x = ctz64(r);
                             scratch_pat.cells.emplace_back(x - min_x, y - comp_min_y);
                             r &= (r - 1);
+                        }
+                    }
+                    const uint32_t cid = classify_pattern_slow(scratch_pat);
+                    record_code_id(cid, soup_idx, is_sample);
+                }
+            }
+        }
+    }
+
+    void extract_ash_128x128(const uint64_t rows[256],
+                             int min_y_hint,
+                             int max_y_hint,
+                             uint64_t soup_idx,
+                             bool verified_p2_stable = false) {
+        const int y_lo = std::max(0, min_y_hint);
+        const int y_hi = std::min(127, max_y_hint);
+        if (y_lo > y_hi) return;
+
+        uint64_t or_lo = 0, or_hi = 0;
+        int real_y0 = 128, real_y1 = -1;
+        for (int y = y_lo; y <= y_hi; ++y) {
+            const uint64_t lo = rows[2 * y + 0];
+            const uint64_t hi = rows[2 * y + 1];
+            if ((lo | hi) != 0ULL) {
+                or_lo |= lo;
+                or_hi |= hi;
+                if (real_y0 == 128) real_y0 = y;
+                real_y1 = y;
+            }
+        }
+        if ((or_lo | or_hi) == 0ULL) return;
+
+        const int bx0 = (or_lo != 0ULL) ? ctz64(or_lo) : (64 + ctz64(or_hi));
+        const int bx1 = (or_hi != 0ULL) ? (64 + (63 - clz64(or_hi))) : (63 - clz64(or_lo));
+        if ((bx1 - bx0 + 1) <= 64 && (real_y1 - real_y0 + 1) <= 64) {
+            uint64_t rows64[64]{};
+            for (int y = real_y0; y <= real_y1; ++y) {
+                const uint64_t lo = rows[2 * y + 0];
+                const uint64_t hi = rows[2 * y + 1];
+                uint64_t r64 = 0ULL;
+                if (bx0 == 0) {
+                    r64 = lo;
+                } else if (bx0 < 64) {
+                    r64 = (lo >> bx0) | (hi << (64 - bx0));
+                } else {
+                    r64 = hi >> (bx0 - 64);
+                }
+                rows64[y - real_y0] = r64;
+            }
+            extract_ash_64x64(rows64, soup_idx, verified_p2_stable);
+            return;
+        }
+
+        const bool is_sample = (soup_idx < actual_samples);
+        uint64_t rem_lo[128]{};
+        uint64_t rem_hi[128]{};
+        uint64_t act_lo = 0ULL;
+        uint64_t act_hi = 0ULL;
+        for (int y = real_y0; y <= real_y1; ++y) {
+            const uint64_t lo = rows[2 * y + 0];
+            const uint64_t hi = rows[2 * y + 1];
+            rem_lo[y] = lo;
+            rem_hi[y] = hi;
+            if ((lo | hi) != 0ULL) {
+                if (y < 64) act_lo |= (1ULL << y);
+                else act_hi |= (1ULL << (y - 64));
+            }
+        }
+
+        uint64_t hd_lo[128]{};
+        uint64_t hd_hi[128]{};
+        uint64_t front_lo[128]{};
+        uint64_t front_hi[128]{};
+        uint64_t comp_lo[128]{};
+        uint64_t comp_hi[128]{};
+
+        auto clear_act = [&](int y) {
+            if (y < 64) act_lo &= ~(1ULL << y);
+            else act_hi &= ~(1ULL << (y - 64));
+        };
+
+        while ((act_lo | act_hi) != 0ULL) {
+            const int start_y = (act_lo != 0ULL) ? ctz64(act_lo) : (64 + ctz64(act_hi));
+            while ((rem_lo[start_y] | rem_hi[start_y]) != 0ULL) {
+                uint64_t seed_lo = 0ULL;
+                uint64_t seed_hi = 0ULL;
+                if (rem_lo[start_y] != 0ULL) {
+                    seed_lo = rem_lo[start_y] & (~rem_lo[start_y] + 1ULL);
+                    rem_lo[start_y] ^= seed_lo;
+                } else {
+                    seed_hi = rem_hi[start_y] & (~rem_hi[start_y] + 1ULL);
+                    rem_hi[start_y] ^= seed_hi;
+                }
+                if ((rem_lo[start_y] | rem_hi[start_y]) == 0ULL) clear_act(start_y);
+
+                int ay0 = std::max(real_y0, start_y - 2);
+                int ay1 = std::min(real_y1, start_y + 2);
+                int comp_min_y = start_y;
+                int comp_max_y = start_y;
+
+                front_lo[start_y] = seed_lo;
+                front_hi[start_y] = seed_hi;
+                comp_lo[start_y] = seed_lo;
+                comp_hi[start_y] = seed_hi;
+                uint64_t comp_or_lo = seed_lo;
+                uint64_t comp_or_hi = seed_hi;
+                int f_y0 = start_y, f_y1 = start_y;
+
+                bool any_front = true;
+                while (any_front) {
+                    any_front = false;
+                    int ny0 = 128, ny1 = -1;
+                    for (int y = f_y0; y <= f_y1; ++y) {
+                        const uint64_t lo = front_lo[y];
+                        const uint64_t hi = front_hi[y];
+                        if ((lo | hi) != 0ULL) {
+                            hd_lo[y] = lo | (lo << 1) | (lo << 2) | (lo >> 1) | (lo >> 2) | (hi << 63) | (hi << 62);
+                            hd_hi[y] = hi | (hi << 1) | (hi << 2) | (hi >> 1) | (hi >> 2) | (lo >> 63) | (lo >> 62);
+                            front_lo[y] = 0ULL;
+                            front_hi[y] = 0ULL;
+                        } else {
+                            hd_lo[y] = 0ULL;
+                            hd_hi[y] = 0ULL;
+                        }
+                    }
+                    const int scan0 = std::max(real_y0, ay0);
+                    const int scan1 = std::min(real_y1, ay1);
+                    for (int y = scan0; y <= scan1; ++y) {
+                        uint64_t vlo = 0ULL, vhi = 0ULL;
+                        const int k0 = std::max(f_y0, y - 2);
+                        const int k1 = std::min(f_y1, y + 2);
+                        for (int k = k0; k <= k1; ++k) {
+                            vlo |= hd_lo[k];
+                            vhi |= hd_hi[k];
+                        }
+                        const uint64_t nflo = vlo & rem_lo[y];
+                        const uint64_t nfhi = vhi & rem_hi[y];
+                        if ((nflo | nfhi) != 0ULL) {
+                            front_lo[y] = nflo;
+                            front_hi[y] = nfhi;
+                            rem_lo[y] ^= nflo;
+                            rem_hi[y] ^= nfhi;
+                            if ((rem_lo[y] | rem_hi[y]) == 0ULL) clear_act(y);
+                            comp_lo[y] |= nflo;
+                            comp_hi[y] |= nfhi;
+                            comp_or_lo |= nflo;
+                            comp_or_hi |= nfhi;
+                            any_front = true;
+                            ny0 = std::min(ny0, y);
+                            ny1 = std::max(ny1, y);
+                            comp_min_y = std::min(comp_min_y, y);
+                            comp_max_y = std::max(comp_max_y, y);
+                        }
+                    }
+                    f_y0 = ny0;
+                    f_y1 = ny1;
+                    ay0 = ny0 - 2;
+                    ay1 = ny1 + 2;
+                }
+
+                const int c_min_x = (comp_or_lo != 0ULL) ? ctz64(comp_or_lo) : (64 + ctz64(comp_or_hi));
+                const int c_max_x = (comp_or_hi != 0ULL) ? (64 + (63 - clz64(comp_or_hi))) : (63 - clz64(comp_or_lo));
+                const int w = c_max_x - c_min_x + 1;
+                const int h = comp_max_y - comp_min_y + 1;
+
+                if (w <= 8 && h <= 8) {
+                    uint64_t bb = 0ULL;
+                    for (int y = comp_min_y; y <= comp_max_y; ++y) {
+                        uint64_t rbits = 0ULL;
+                        if (c_min_x == 0) {
+                            rbits = comp_lo[y];
+                        } else if (c_min_x < 64) {
+                            rbits = (comp_lo[y] >> c_min_x) | (comp_hi[y] << (64 - c_min_x));
+                        } else {
+                            rbits = comp_hi[y] >> (c_min_x - 64);
+                        }
+                        bb |= (rbits & 0xFFULL) << ((y - comp_min_y) * 8);
+                        comp_lo[y] = 0ULL;
+                        comp_hi[y] = 0ULL;
+                    }
+                    const uint32_t cid = classify_bb64(bb, w, h, verified_p2_stable ? 1u : 0u, 2, 0, 0);
+                    record_code_id(cid, soup_idx, is_sample);
+                } else {
+                    scratch_pat.width = w;
+                    scratch_pat.height = h;
+                    scratch_pat.cells.clear();
+                    scratch_pat.lh_states.clear();
+                    for (int y = comp_min_y; y <= comp_max_y; ++y) {
+                        uint64_t rlo = comp_lo[y];
+                        uint64_t rhi = comp_hi[y];
+                        comp_lo[y] = 0ULL;
+                        comp_hi[y] = 0ULL;
+                        while (rlo != 0ULL) {
+                            const int x = ctz64(rlo);
+                            scratch_pat.cells.emplace_back(x - c_min_x, y - comp_min_y);
+                            rlo &= (rlo - 1ULL);
+                        }
+                        while (rhi != 0ULL) {
+                            const int x = 64 + ctz64(rhi);
+                            scratch_pat.cells.emplace_back(x - c_min_x, y - comp_min_y);
+                            rhi &= (rhi - 1ULL);
                         }
                     }
                     const uint32_t cid = classify_pattern_slow(scratch_pat);
@@ -5670,6 +6044,82 @@ struct WorkerContext {
             process_chunk_simd<1>(start_idx, end_idx);
         }
     }
+
+    template <int NLanes>
+    void process_gpu_items_generic(const std::vector<cuda::GpuSoupResultItem>& items,
+                                   std::atomic<size_t>& next_item) {
+        const size_t total = items.size();
+        const size_t kBatch = (use_tile24 && total >= 2048) ? 8 : 1;
+        while (true) {
+            const size_t start = next_item.fetch_add(kBatch, std::memory_order_relaxed);
+            if (start >= total) break;
+            const size_t end = std::min(total, start + kBatch);
+            for (size_t idx = start; idx < end; ++idx) {
+                const cuda::GpuSoupResultItem& it = items[idx];
+                const uint32_t f = it.flags;
+                if (f & cuda::GPU_SOUP_EMPTY_64) {
+                    ++stage_a_stabilized;
+                } else if (f & cuda::GPU_SOUP_STABLE_64) {
+                    ++stage_a_stabilized;
+                    extract_ash_64x64(it.rows_64.data(), it.soup_idx, true);
+                } else if (f & cuda::GPU_SOUP_MAXGEN_64) {
+                    extract_ash_64x64(it.rows_64.data(), it.soup_idx, false);
+                } else if (f & cuda::GPU_SOUP_STABLE_128) {
+                    ++stage_b_promoted;
+                    extract_ash_128x128(it.rows_128.data(), it.min_y, it.max_y, it.soup_idx, true);
+                } else if (f & cuda::GPU_SOUP_MAXGEN_128) {
+                    ++stage_b_promoted;
+                    extract_ash_128x128(it.rows_128.data(), it.min_y, it.max_y, it.soup_idx, false);
+                } else if (f & cuda::GPU_SOUP_PROMOTE_CPU_64) {
+                    ++stage_b_promoted;
+                    if (use_tile24) {
+#if defined(__GNUC__) || defined(__clang__)
+                        stage_b_grid24.load_64x64(it.rows_64.data(), it.prev_64.data(), it.gen, it.soup_idx);
+                        run_stage_b_grid24();
+#endif
+                    } else {
+                        int slot = find_free_stage_b_slot();
+                        if (slot < 0) {
+                            drain_stage_b_pool<NLanes>(false);
+                            slot = find_free_stage_b_slot();
+                        }
+                        stage_b_pool[slot].load_64x64(it.rows_64.data(), it.prev_64.data(), it.gen, it.soup_idx);
+                    }
+                } else if (f & cuda::GPU_SOUP_PROMOTE_CPU_128) {
+                    ++stage_b_promoted;
+                    if (use_tile24) {
+#if defined(__GNUC__) || defined(__clang__)
+                        stage_b_grid24.load_128x128(it.rows_128.data(), it.prev_128.data(), it.gen, it.soup_idx);
+                        run_stage_b_grid24();
+#endif
+                    } else {
+                        int slot = find_free_stage_b_slot();
+                        if (slot < 0) {
+                            drain_stage_b_pool<NLanes>(false);
+                            slot = find_free_stage_b_slot();
+                        }
+                        stage_b_pool[slot].load_128x128(it.rows_128.data(), it.prev_128.data(), it.gen, it.soup_idx);
+                    }
+                }
+            }
+        }
+        if (use_tile24) {
+            drain_stage_b_pool24(true);
+        } else {
+            drain_stage_b_pool<NLanes>(true);
+        }
+    }
+
+    void process_gpu_items(const std::vector<cuda::GpuSoupResultItem>& items,
+                           std::atomic<size_t>& next_item) {
+        if (cpu.avx512f && cpu.avx512bw && cpu.avx512dq && cpu.avx512vl) {
+            process_gpu_items_generic<8>(items, next_item);
+        } else if (cpu.avx2) {
+            process_gpu_items_generic<4>(items, next_item);
+        } else {
+            process_gpu_items_generic<1>(items, next_item);
+        }
+    }
 };
 
 }  // namespace
@@ -5677,11 +6127,14 @@ struct WorkerContext {
 SoupResult run_soup_search(const SoupConfig& cfg,
                            const RuleSpec& rule,
                            const CompiledRule& compiled) {
+    desktop::reset();
     const auto t0 = std::chrono::steady_clock::now();
 
     if (rule.lut[0] != 0) {
         throw std::invalid_argument("run_soup_search does not support B0 rules (alternating vacuum): " + rule.canonical_name);
     }
+
+    desktop::report("soups", true);
 
     SoupResult res;
     res.rule = rule.canonical_name;
@@ -5696,6 +6149,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
     }
 
     if (total_soups == 0) {
+        desktop::report("soups", true);
         const auto t1 = std::chrono::steady_clock::now();
         res.elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
         return res;
@@ -5703,8 +6157,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
 
     const CpuFeatures cpu = compiled.cpu();
 
-#ifdef GOLX_HAS_CUDA
-    if (cfg.use_gpu && cuda::is_cuda_available() && rule.lut[0] == 0) {
+    if (cfg.use_baseline_cuda && cuda::is_cuda_available() && rule.lut[0] == 0 && cfg.max_gen > 0) {
         const ParsedSym parsed_sym = parse_soup_sym(cfg.symmetry);
         std::string prefix = cfg.seed;
         if (!prefix.empty() && prefix.front() == '@') prefix.erase(0, 1);
@@ -5713,7 +6166,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
 
         constexpr uint64_t kGpuBatch = 4096;
         WorkerContext host_ctx(cfg, rule, compiled, cpu, actual_samples);
-        const int eff_stage_a_max = std::max(0, std::min(cfg.stage_a_max_gen, cfg.max_gen));
+        const int eff_stage_a_max = (std::max(0, std::min(cfg.stage_a_max_gen, cfg.max_gen)) & ~1);
 
         std::vector<SoupSeed> seeds;
         std::vector<cuda::CudaSoupOutcome> outcomes;
@@ -5729,10 +6182,11 @@ SoupResult run_soup_search(const SoupConfig& cfg,
                     fast_prng_soup(base + i, sh, seeds[static_cast<size_t>(i)]);
                 }
             }
-            if (!cuda::eval_soups_stage_a_cuda(rule.lut, seeds, eff_stage_a_max, outcomes)) {
+            if (!cuda::eval_soups_stage_a_cuda_baseline(rule.lut, seeds, eff_stage_a_max, outcomes)) {
                 gpu_ok = false;
                 break;
             }
+            desktop::advance("soups", cnt, total_soups);
             for (uint64_t i = 0; i < cnt; ++i) {
                 const auto& o = outcomes[static_cast<size_t>(i)];
                 if (o.p2_stable && !o.border_touched) {
@@ -5773,10 +6227,172 @@ SoupResult run_soup_search(const SoupConfig& cfg,
             const auto t1 = std::chrono::steady_clock::now();
             res.elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
             res.soups_per_sec = (res.elapsed_sec > 0.0) ? (static_cast<double>(total_soups) / res.elapsed_sec) : 0.0;
+            desktop::report("soups", true);
             return res;
         }
+        desktop::reset();
+        desktop::report("soups", true);
     }
-#endif
+
+    if (cfg.use_gpu && !cfg.use_baseline_cuda && cuda::is_cuda_available() && rule.lut[0] == 0 && cfg.max_gen > 0) {
+        const ParsedSym parsed_sym = parse_soup_sym(cfg.symmetry);
+        std::string prefix = cfg.seed;
+        if (!prefix.empty() && prefix.front() == '@') prefix.erase(0, 1);
+        uint64_t sh = 0x123456789abcdef0ULL;
+        for (char ch : cfg.seed) sh = splitmix64(sh ^ static_cast<uint8_t>(ch));
+
+        const cuda::GpuRulePlan plan = cuda::build_gpu_rule_plan(compiled);
+        cuda::GpuSoupBatchConfig bcfg;
+        bcfg.total_soups = total_soups;
+        bcfg.seed_prefix = prefix;
+        bcfg.symmetry = cfg.symmetry;
+        bcfg.use_hashsoup = cfg.use_hashsoup;
+        bcfg.prng_seed_hash = sh;
+        bcfg.eff_stage_a_max = (std::max(0, std::min(cfg.stage_a_max_gen, cfg.max_gen)) & ~1);
+        bcfg.max_gen = cfg.max_gen;
+        bcfg.stage_b_max_delta = (plan.tier == cuda::GpuRuleTier::Robdd3Lut) ? 248 : 768;
+        bcfg.sample_count = actual_samples;
+        bcfg.batch_size = (total_soups <= 32768ULL) ? 4096u : 8192u;
+
+        const int n_threads = std::max(1, cfg.threads);
+        std::vector<std::unique_ptr<WorkerContext>> workers;
+        workers.reserve(static_cast<size_t>(n_threads));
+        for (int t = 0; t < n_threads; ++t) {
+            workers.push_back(std::make_unique<WorkerContext>(cfg, rule, compiled, cpu, actual_samples));
+        }
+
+        std::mutex mtx;
+        std::condition_variable cv_work;
+        std::condition_variable cv_done;
+        const std::vector<cuda::GpuSoupResultItem>* cur_items = nullptr;
+        std::atomic<size_t> next_item{0};
+        uint64_t epoch = 0;
+        int active_workers = 0;
+        bool stop = false;
+        std::vector<std::thread> pool;
+
+        if (n_threads > 1) {
+            pool.reserve(static_cast<size_t>(n_threads - 1));
+            for (int t = 1; t < n_threads; ++t) {
+                pool.emplace_back([&, t]() {
+                    uint64_t my_epoch = 0;
+                    WorkerContext& ctx = *workers[static_cast<size_t>(t)];
+                    while (true) {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        cv_work.wait(lk, [&]() { return stop || epoch != my_epoch; });
+                        if (stop) break;
+                        my_epoch = epoch;
+                        const auto* items_ptr = cur_items;
+                        lk.unlock();
+
+                        if (items_ptr && !items_ptr->empty()) {
+                            ctx.process_gpu_items(*items_ptr, next_item);
+                        }
+
+                        lk.lock();
+                        if (--active_workers == 0) {
+                            cv_done.notify_one();
+                        }
+                    }
+                });
+            }
+        }
+
+        auto stop_pool = [&]() {
+            if (!pool.empty()) {
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    stop = true;
+                    cv_work.notify_all();
+                }
+                for (auto& th : pool) {
+                    if (th.joinable()) th.join();
+                }
+                pool.clear();
+            }
+        };
+
+        bool gpu_ok = false;
+        try {
+            auto on_chunk = [&](const std::vector<cuda::GpuSoupResultItem>& items,
+                                uint64_t empty_a,
+                                uint64_t empty_b) {
+                workers[0]->stage_a_stabilized += empty_a;
+                workers[0]->stage_b_promoted += empty_b;
+                const uint64_t chunk_count = static_cast<uint64_t>(items.size()) + empty_a + empty_b;
+                desktop::advance("soups", chunk_count, total_soups);
+                if (items.empty()) return;
+
+                if (n_threads == 1) {
+                    next_item.store(0, std::memory_order_relaxed);
+                    workers[0]->process_gpu_items(items, next_item);
+                    return;
+                }
+
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    cur_items = &items;
+                    next_item.store(0, std::memory_order_relaxed);
+                    active_workers = n_threads - 1;
+                    ++epoch;
+                    cv_work.notify_all();
+                }
+                workers[0]->process_gpu_items(items, next_item);
+                {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    cv_done.wait(lk, [&]() { return active_workers == 0; });
+                }
+            };
+
+            auto host_seed_fn = [&](uint64_t start_idx, uint32_t count, std::vector<SoupSeed>& out_seeds) {
+                out_seeds.resize(count);
+                for (uint32_t i = 0; i < count; ++i) {
+                    fast_hashsoup(prefix, start_idx + i, parsed_sym, cfg.symmetry, out_seeds[i]);
+                }
+            };
+
+            gpu_ok = cuda::eval_soups_pipeline_cuda(plan, bcfg, on_chunk, host_seed_fn);
+        } catch (...) {
+            stop_pool();
+            throw;
+        }
+        stop_pool();
+
+        if (gpu_ok) {
+            for (const auto& wptr : workers) {
+                const WorkerContext& ctx = *wptr;
+                res.stage_a_stabilized += ctx.stage_a_stabilized;
+                res.stage_b_promoted += ctx.stage_b_promoted;
+                for (size_t id = 0; id < ctx.id_to_code.size(); ++id) {
+                    const uint64_t c = ctx.id_counts[id];
+                    if (c > 0) {
+                        res.census[ctx.id_to_code[id]] += c;
+                        res.total_objects += c;
+                    }
+                }
+                for (uint64_t s = 0; s < actual_samples; ++s) {
+                    const auto& vec = ctx.sample_local_counts[static_cast<size_t>(s)];
+                    if (!vec.empty()) {
+                        auto& sc_map = res.sample_censuses[s];
+                        for (const auto& kv : vec) {
+                            sc_map[ctx.id_to_code[kv.first]] += kv.second;
+                        }
+                    }
+                }
+            }
+            for (uint64_t s = 0; s < actual_samples; ++s) {
+                res.sample_censuses[s];
+            }
+            res.soups_completed = total_soups;
+            const auto t1 = std::chrono::steady_clock::now();
+            res.elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
+            res.soups_per_sec = (res.elapsed_sec > 0.0) ? (static_cast<double>(total_soups) / res.elapsed_sec) : 0.0;
+            desktop::report("soups", true);
+            return res;
+        }
+        desktop::reset();
+        desktop::report("soups", true);
+    }
 
     const int n_threads = std::max(1, cfg.threads);
     const uint64_t chunk_size = (total_soups >= static_cast<uint64_t>(n_threads) * 2048ULL) ? 256ULL
@@ -5841,6 +6457,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
     const auto t1 = std::chrono::steady_clock::now();
     res.elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
     res.soups_per_sec = (res.elapsed_sec > 0.0) ? (static_cast<double>(total_soups) / res.elapsed_sec) : 0.0;
+    desktop::report("soups", true);
     return res;
 }
 

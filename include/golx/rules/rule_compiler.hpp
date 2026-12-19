@@ -93,7 +93,10 @@ public:
 
     const TriRuleTables& tri_tables() const;
 
-    // Additional read-only accessors for Tseitin CNF & inspection
+    // Additional read-only accessors for Tseitin CNF, GPU rule plan & inspection
+    const std::vector<TernaryLutOp>& exec_ops() const { return plan_.exec_ops; }
+    uint8_t exec_out_reg() const { return plan_.exec_out_reg; }
+    uint8_t exec_num_regs() const { return plan_.exec_num_regs; }
     const std::vector<TernaryLutOp>& lut3_ops() const { return plan_.ssa_lut3_ops; }
     uint8_t lut3_out_reg() const { return plan_.ssa_lut3_out_reg; }
     uint32_t base_birth_mask() const { return plan_.base_birth_mask; }

@@ -1,4 +1,4 @@
-# `golx` 混合多规则搜索算法架构深度解析
+# `golx` 混合多规则搜索与 CUDA GPU 算法架构深度解析
 
 [English](ALGORITHM.md) | **简体中文** · [返回 README](../README.zh-CN.md)
 
@@ -11,9 +11,9 @@
 - `ikpx2` 将前瞻搜索树的每个节点直接交给重量级 SAT 求解器（`kissat`/`cadical`），即使在大量局部约束极简的浅层节点上也承受高昂的 CNF 编码与求解器开销；
 - `dr` / `drift` 依赖坐标列表或标量网格维护工作队列，且默认不将局部背景自动补全为可独立运行的有限静物。
 
-`golx` 通过**两层混合架构**同时突破上述三大瓶颈：
-1. **共享多规则编译与位切片代数层（`rules/`、`core/`、`solver/`）**：在**运行时一次性**将任意 `B/S`、Hensel INT 或 512 项 `MAP` 规则编译为硬件原生的 AVX-512 / AVX2 / 标量位切片电路、惰性 $O(3^9)$ 三态弧相容查表（`tri_ac`）以及素蕴含项 / Tseitin CNF 编码器；
-2. **三大专用搜索引擎（`engines/`）**：针对随机汤普查（`soup_engine`）、飞船搜索（`ship_engine`）与局部反应/催化剂搜索（`react_engine`）分别构建专属核心数据结构与剪枝策略，而非用单一通用算法硬套所有问题。
+`golx` 通过**两层混合架构**突破上述瓶颈：
+1. **共享多规则编译与位切片代数层（`rules/`、`core/`、`solver/`、`cuda/`）**：在**运行时一次性**将任意 `B/S`、Hensel INT、Golly `MAP` 或 128 位十六进制规则编译为硬件原生的 AVX-512 / AVX2 / 标量位切片电路、CUDA PTX `lop3.b32` 设备执行计划（`GpuRulePlan`）、惰性 $O(3^9)$ 三态弧相容查表（`tri_ac`）以及素蕴含项 / Tseitin CNF 编码器；
+2. **四大专用搜索引擎（`engines/`）**：针对随机汤普查（`soup_engine`）、飞船搜索（`ship_engine`）、局部反应/催化剂搜索（`react_engine`）与滑翔机枪搜索（`gun_engine`）分别构建专属核心数据结构与剪枝策略，并在未启用 CUDA 或运行时无 GPU 时无缝回退至 CPU 执行。
 
 ---
 
@@ -47,40 +47,82 @@
 
 ---
 
-## 3. 引擎一：`soup_engine`（L1 驻留批处理 SIMD 随机汤普查引擎）
+## 3. 通用 CUDA GPU 多规则加速架构（`cuda/`）
 
-1. **Stage A —— L1 驻留 8 路批处理 SIMD 演化（`64×64` 通道）**：
-   - 采用 SoA 内存布局将 **8 个独立的 `64×64` 随机汤并排打包**进 `__m512i` 寄存器（每个演化平面仅占 `4 KiB`，完全驻留于单核 `32 KiB` L1d 缓存；AVX2 平台下为 4 路 `__m256i`）。
-   - **动态通道压缩与即时补汤**：周期性在单次扫描中按通道检测 `(gen[t] ^ gen[t-2]) == 0` 与 2 格边界洁净标志。先稳定的通道立即送往 Stage C 提取灰烬并原地填充下一颗 `hashsoup` 种子，其余活跃通道不中断继续演化，彻底消除尾延迟浪费。
-   - **严格健全性晋升**：触碰 2 格边界或超过 `stage_a_max_gen`（默认 `256`）仍未稳定的通道无缝移交 Stage B；为保证与 `apgmera` 及 `verify_results.py` 100% 一致，默认关闭激进滑翔机剥离（`allow_glider_peeling = false`）。
-2. **Stage B —— `Tile24` / `FastSparseGrid48` / `SparseTileGrid` 稀疏活跃分块网格演化**：
-   - 对长寿 Methuselah、高周期振荡器与逃逸飞船采用 AVX-512/AVX2 `Tile24`（内置传递性边界预唤醒 `rim_wm` 与滑翔机射线清理 `glider_ray`）及稀疏活跃块脏标记跳过机制，并复用同一套运行时编译的 AVX-512/AVX2 规则内核，使 INT 与 `MAP` 规则在 Stage B 同样保持全向量化高速演化。
-3. **Stage C —— 精确 1 格 Moore 晕环分离与 `FastAshCache`**：
-   - 按切比雪夫距离 $\le 2$ 通过 $O(1)$ 位板泛洪提取连通分量并拆分伪物体（Pseudo-Objects），随后仅在 `RuleSpec::sym` 允许的 D8 子群内计算规范 Wechsler `apgcode`，常见灰烬由线程局部有界 2 路组相联缓存 `FastAshCache` 在约 `5 ns` 内直接命中返回。
+### 3.1 `GpuRulePlan` 与纯 C++20 头文件边界
+`include/golx/cuda/*.hpp`（`gpu_rule_plan.hpp`、`soup_cuda.hpp`、`catalyst_cuda.hpp`、`gun_cuda.hpp`）严格保持为**纯 C++20 头文件**（零 `<cuda_runtime.h>` 依赖），确保在 `-DGOLX_ENABLE_CUDA=ON` 与 `OFF` 下均可无缝编译；当禁用 CUDA 或运行时无可用 GPU 时，`is_cuda_available()` 返回 `false`，引擎自动回退至 CPU。
 
----
+`build_gpu_rule_plan()`（`src/cuda/gpu_rule_plan.cpp`）将 `CompiledRule` 编译为 4 字节对齐的轻量设备计划 `GpuRulePlan`，支持全部五档执行路径（`GpuRuleTier`）：
+- **`B3S23Fast`**：硬件 PTX `lop3.b32` 3:2 进位保留加法器（`eval_b3s23_word`），零共享内存寄存器开销；
+- **`TotalisticBS`**：8 邻域 CSA 计数器 `(s3, s2, s1, s0)` + 无分支 8 位 `birth_mask`/`surv_mask` 多路选择（`eval_totalistic_word`）；
+- **`IntPatch` 与 `Robdd3Lut`**：将 `CompiledRule::exec_ops()`（上限 `kMaxGpuOps = 256`、`kMaxGpuRegs = 32`，其中寄存器 `0..8` 对应 `se..nw, c`，`9..31` 为临时寄存器）编译为 `GpuLut3Op` 序列，在设备上通过统一无分歧的 `eval_lop3_switch(op.imm8, a, b, c)` 映射至硬件 PTX `lop3.b32`；
+- **`Lut512Fallback`**：当 `exec_ops.size() > 256` 或 `exec_num_regs > 32` 时自动退化为基于 `plan.lut_words[16]`（512 位真值表）的零溢出查表。
 
-## 4. 引擎二：`ship_engine`（字并行三态前瞻 + 增量 `MiniCDCL` 混合飞船引擎）
-
-1. **规则感知速度归一化与显式斜向/对角前驱映射**：
-   - 仅当 `RuleSpec::sym` 真正允许对应 D8 变换时才将 `(dx, dy)/p` 规约到标准八分象限 `0 <= dx <= dy`；对于非各向同性 `MAP` 规则，引擎在内部旋转规则查找表并在输出时逆变换还原，严格保持真实方向。
-   - 为正交、对角（如 `c/4d`）与任意斜飞船（如 `(2,1)c/6`）在剪切坐标系下预计算精确 9 邻域前驱偏移 `(dr_k, dc_k, prev_t)`，使字并行前瞻与 `tri_ac` 统一支持所有速度向量。
-2. **第一级 —— 字并行 `TriStateLookahead` 与 Zobrist 前沿禁手缓存**：
-   - 将宽度 `W <= 61`、周期 `P` 的每一行打包进 `uint64_t` `(may1, may0)` 平面，对 `B/S` 规则使用 L1 驻留 `BsAcTable`、对 INT/`MAP` 使用 `tri_ac` 执行字并行弧相容传播，结合可回退栈与无锁原子 2 路 **Zobrist 前沿禁手缓存**记忆死胡同前沿。
-3. **第二级 —— 增量 `MiniCDCL` 升级与 Bandit 自适应路由**：
-   - 当原生前瞻冲突次数超过 `native_conflict_budget` 时，将已传播的三态约束直接导入增量 `MiniCDCL`（自动选用素蕴含项或 Tseitin CNF）完成求解；
-   - 按搜索深度分桶的 **Bandit 自适应开关**实时统计原生求解与 CDCL 耗时，自动将困难深度前沿直接路由至 `MiniCDCL`，而将绝大多数浅层简单节点保留在纳秒级字并行通道上，并配合自适应拓宽（`--width` → `--max-width`）与多线程任务窃取实现高扩展性。
+### 3.2 零寄存器溢出、无 Bank 冲突的共享内存布局（`gpu_kernels_common.cuh`）
+- **32 位 SIMT 字并行步进**：GPU 内核统一按 32 位 `uint32_t` 字组织行数据（64 列使用 `uint2`，128 列使用 `uint4`），利用 `__funnelshift_r` / `__funnelshift_l` 处理跨字水平边界进位，并在 `64×64` 内核中使用 warp 洗牌（`__shfl_up_sync` / `__shfl_down_sync`）完成行间通信。
+- **无 Bank 冲突静态共享内存寄存器文件（`s_regs[32][128]`）**：由于运行期动态索引的线程私有数组（`uint32_t regs[32]`）会导致 `nvcc` 将寄存器溢出至高延迟局部内存（local memory），`golx` 将线程块规模固定为 **4 个 warp = 128 线程/块**，并分配静态共享内存：
+  ```cpp
+  __shared__ uint32_t s_regs[GpuRulePlan::kMaxGpuRegs][128]; // 16,384 字节 (16 KiB)
+  ```
+  线程 `tid = threadIdx.x` 访问 `s_regs[reg][tid]`，同一 warp 的 32 个线程命中 32 个互异共享内存 bank（**0 bank 冲突、0 局部内存溢出**）。在 `128×128` Stage B 内核中，行晕环交换区 `s_plane[130][4]` 仅占 `2,080 B`，总静态共享内存仅 `~18.0 KiB <= 32 KiB`。
+- **GPU 多块 FIPS 180-4 SHA-256 `hashsoup` 与 `splitmix64`**：`gpu_kernels_common.cuh` 完整实现支持任意长度前缀（含 `prefix.size() + digits >= 56` 多块填充）的设备端 SHA-256 `hashsoup`，并与 CPU 的 `C1`、`D2_*`、`C2_*`、`D4_*`、`D8_*`、`10x10`、`D2_x` 及 `C2_2`（`l_` 前缀）对齐细节逐比特等价；仅对极少数条带/膨胀对称性（`8x32`、`i*` 或超长前缀 `> 1024 B`）回退至主机端上传种子。
 
 ---
 
-## 5. 引擎三：`react_engine`（位切片差分波前漂移与 XOR 差分催化剂引擎）
+## 4. 引擎一：`soup_engine`（CPU SIMD 与双缓冲异步 GPU 混合管线）
 
-1. **位切片差分波前核心（`64×64` 快速路径与 `128×128` 扩展路径）**：
-   - 将三态背景 `(bg_may1, bg_may0)` 与各代差异掩码 `changed_hist[t]` 直接存储在行位图 `uint64_t[64]`（或 `Word128[128]`）中，彻底消除 `(row, col)` 坐标列表与堆分配。
-   - 通过每活跃行 3 次移位或运算生成 `horizon[t]`，利用 `popcnt` 与 `tzcnt`/`lzcnt` 在每代约 10 条指令内完成扰动规模与包围盒剪枝。
-2. **4 级零排序位掩码 MRV 分支与字并行 `RuleAccel` / `tri_ac` 一致性**：
-   - 利用进位保留位运算对未知前沿细胞做 4 级 MRV 优先级划分（已知输出待定背景 → 仅剩 1 个未知邻居 → 按邻域变化数 `>=3, 2, 1, 0` 分级），全程零排序。
-   - 结合精确字并行三值规则加速器 `RuleAccel`（支持 `TotalisticBS`、`IsotropicINT`、`CustomMAP`）、`tri_ac` 静物一致性传播、每工作线程 `256 KiB` L2 驻留 Zobrist 禁手缓存，以及可重放前缀的无锁工作窃取实现高速并行搜索。
-3. **有限背景自动补全（`--complete 1`）与 XOR 差分催化剂搜索（`--mode catalyst`）**：
-   - **背景补全**：利用 `MiniCDCL` 在带边距网格内将局部反应补全为有限可独立演化的完整静物背景，并通过 `SparseTileGrid` 独立验证后输出（`--complete 0` 用于与 `dr`/`drift` 做同等局部输出速率对比）；
-   - **催化剂模式**：预计算活跃反应轨迹与晕环并集，按 `RuleSpec::sym` 生成所有合法催化剂朝向，利用掩码 XOR 差分 `(cur ^ cat_rows) & cat_halo` 实时追踪催化剂恢复与扰动消散，并支持在单催化剂修改波前上扩展双催化剂组合，最终全部在无界 `SparseTileGrid` 中验证通过。
+### 4.1 CPU 批处理 SIMD 路径（`--backend cpu`）
+1. **Stage A —— L1 驻留 8 路批处理 SIMD（`64×64`）**：采用 SoA 布局将 8 个独立 `64×64` 汤并排打包进 `__m512i`（每平面 `4 KiB`，全驻留于 `32 KiB` L1d；AVX2 下为 4 路 `__m256i`）。先稳定的通道即时刷新至 Stage C 并原地补汤。
+2. **Stage B —— `FastSparseGrid24` / `FastSparseGrid48` / `SparseTileGrid`**：采用 AVX-512/AVX2 `Tile24`（`rim_wm` 预唤醒、`glider_ray` 清理）与活跃块脏标记跳过机制，确保 INT 与 `MAP` 规则在 Stage B 同样保持全向量化演化。
+3. **Stage C —— Moore 晕环分离与 `FastAshCache`**：通过切比雪夫距离 $\le 2$ 位板泛洪分离连通分量并拆分伪物体，在 `RuleSpec::sym` 允许的 D8 子群内编码规范 `apgcode`，常见灰烬由 `FastAshCache` 在约 `5 ns` 内命中。
+
+### 4.2 持久化双缓冲 GPU+CPU 混合管线（`--gpu` / `--backend gpu`）
+1. **持久化锁页上下文（`PipelineWorkspace`）**：每次搜索仅初始化一次双非阻塞 CUDA 流与 `cudaHostAlloc` 锁页缓冲区（每批 `16,384` 颗汤），彻底消除旧版基线原型 `soup_cuda_baseline.cu` 中每批同步 `cudaMalloc`/`cudaFree` 与全量拷贝开销。
+2. **GPU 种子生成 + Stage A（`64×64` 单 Warp 负责 1 汤，每块 4 Warp）**：
+   - 严格先检查 2 格边界 `border` 再检查 `p2_eq`，与 CPU 语义完全一致；
+   - 在 `p2_eq && !border && gen >= 4` 时执行 **`p1 == p3` 奇偶相位判别**（修复了 `--gpu-baseline` 原型遗漏奇相位检查的缺陷）；
+   - 空汤（`empty_ok`）仅在 GPU 端原子累加 `empty_stage_a`，**0 字节 D2H 回传**（除非 `soup_idx < sample_count`）。
+3. **GPU Stage B（`128×128` 单 Block 负责 1 汤，128 线程/块）**：
+   - 直接接管 Stage A 晋升汤（或在 `eff_stage_a_max < 2` 时从 `gen = 0` 直接进入 Stage B），演化至 `min(max_gen, eff_stage_a_max + 768)`，每 64 代检测 `pop_hist` 周期性，并在 `max_gen` 为奇数时执行精确单步收尾；
+   - 仅回传压缩非零行区间 `[min_y .. max_y]`（`uint4` 行数据），并通过双缓冲流 `s ^ 1` 与 `cfg.threads` 个 CPU Stage B/C 工作线程（`load_128x128` + `extract_ash_128x128`）完全重叠执行。
+
+---
+
+## 5. 引擎二：`ship_engine`（字并行三态前瞻 + 增量 `MiniCDCL` + `P` 相位斜向续搜）
+
+1. **规则感知速度归一化与显式剪切前驱映射**：仅当 `RuleSpec::sym` 允许对应 D8 变换时才规约 `(dx, dy)/p`，非各向同性 `MAP` 规则内部旋转规则表并在输出时逆变换；为正交、对角（`c/4d`）与斜飞船（`(2,1)c/6`）预计算剪切坐标系 9 邻域前驱偏移 `(dr_k, dc_k, prev_t)`。
+2. **第一级 —— 字并行 `TriStateLookahead` 与 Zobrist 前沿禁手缓存**：将 `W <= 61` 列打包进 `uint64_t` `(may1, may0)` 平面，执行字并行 `BsAcTable` / `tri_ac` 弧相容传播，结合可回退栈与无锁 2 路 Zobrist 禁手缓存。
+3. **第二级 —— 增量 `MiniCDCL` 升级、Bandit 路由与有界宽分支**：超限冲突节点升级至 `MiniCDCL`；按深度分桶的 Bandit 开关自适应选择原生前瞻或 CDCL；宽宽度搜索（`cur_width >= 12 && max_solutions > 0`）启用 `wide_mode` 有界分支（`max_children = 4`，最深优先）并设置 `wide_capped` 标记以防误报 `exhausted`。
+4. **精确 `P` 相位斜向局部种子导入与最佳局部追踪（`seed_from_initial_partials`）**：
+   - 在 `SparseTileGrid` 上对输入 RLE 精确前向演化 `P` 步取得全部 `0..P-1` 相位，统一以所有 `P` 个相位的最前端坐标定位 `y0` / `(sx0, sy0)`（彻底修复 `(2,1)c/6` 中 `t > 0` 相位超前于 `t = 0` 导致 `r = -1` 立即 `UNSAT` 的缺陷），并计算全相位 `[min_c_all .. max_c_all]` 居中偏移；
+   - 针对未完成局部（如 `almost.rle`），定位最早相位失配行 `min_r_err` 与因果安全前沿深度 `causal_safe_depth`，回退选取可在 `TriStateLookahead` 中干净传播的最深前缀 `d`（并自动尝试保持规则不变的 D8 朝向）；
+   - 实时记录 `best_partial_depth` 与 `best_partial_rle`（`--partial-out` / `--show-partials`），同时保持 `--json` 仅输出已完成飞船记录以兼容 `verify_results.py`。
+
+---
+
+## 6. 引擎三：`react_engine`（位切片差分波前漂移 + GPU 批处理催化剂）
+
+1. **位切片差分波前核心（`64×64` 与 `128×128` 路径）**：用 `uint64_t[64]` / `Word128[128]` 位图直接存储三态背景与 `changed_hist[t]`，通过 3 次移位或与 `popcnt`/`tzcnt`/`lzcnt` 完成每代扩展与剪枝。
+2. **4 级零排序位掩码 MRV 分支与 `RuleAccel` / `tri_ac`**：通过进位保留位运算对未知前沿分级，结合字并行 `RuleAccel`、`tri_ac`、`256 KiB` Zobrist 禁手缓存与可重放前缀工作窃取并行搜索。
+3. **有限背景补全（`--complete 1`）与 GPU 批处理催化剂筛选（`--mode catalyst --gpu`）**：
+   - `--complete 1` 将局部反应框编码进 `MiniCDCL` 合成独立静物背景并在 `SparseTileGrid` 验证；
+   - 在 `--mode catalyst --gpu` 下，`catalyst_cuda.cu`（`catalyst_warp_kernel`）将 1-催化剂与 2-催化剂候选批次（`>= 64` 个候选）调度至 `64×64` 单 warp 负责 1 候选的 GPU 核，执行与 CPU 完全一致的 2 格边界、包围盒及掩码 XOR 差分 `(cur ^ cat_rows) & cat_halo` 恢复检测，并按严格递增候选索引返回结果交由主机 `SparseTileGrid` 复核，保证 **100% 确定性等价**。
+
+---
+
+## 7. 引擎四：`gun_engine`（CPU 与 GPU 滑翔机/飞船枪搜索与零误报校验）
+
+### 7.1 候选生成（`--mode soup` 与 `--mode reaction`）
+- **`--mode soup`**：在 `16×16`（或 `--size WxH`，`1 <= W, H <= 48`）区域生成 Catagolue `hashsoup` 或 `splitmix64` 伪随机汤（支持 `C1` 与 `D2_+1`、`D4_+1` 等对称群）。
+- **`--mode reaction`**：需通过 `--input <file.rle>` 指定活跃核心。在 `64×64` 上预演化活跃轨迹（上限 `min(max(screen_gen, 64), 256)` 代）并计算晕环膨胀并集，按指定对称性（`C1`、`D2_+1`、`D2_+2`、`C2_1`、`C2_2`、`C2_4`）遍历摆放 `--catalysts` 库或内置**规则动态过滤目录**（先用 `step(pat, rule) == pat` 筛选当前规则下合法的常见小静物，再补充系统性 `1..4`-格微扰团簇）。
+
+### 7.2 高召回 CPU / GPU 筛选管线（`gun_cuda.cu` + `gun_engine.cpp`）
+- CPU（`screen_single_64x64_cpu`）与 GPU（`gun_stage_a_kernel` `64×64` + `gun_stage_b_kernel` `128×128`）在 `screen_gen`（默认 `512`）步内**仅剔除已灭绝（`pop == 0`）或严格界内周期 $\le 2$ 稳定（`p2_eq && !border`）的平凡候选**；所有在 `screen_gen` 仍活跃或触及 `128×128` 边界的候选均送交多线程 CPU `extract_and_verify_gun` 精确提取验证，确保 **100% 召回率**与 CPU/GPU 结果完全一致。
+- 最终输出按 `(source_index, apgcode)` 确定性排序并按规范 `apgcode` 去重。
+
+### 7.3 零误报 3 周期与向外多飞船无碰撞校验不变量
+每条产出的枪记录（以及 `golx verify --gun` 与 `tests/verify_results.py --mode gun`）均严格强制执行以下数学校验：
+1. **核心剥离与相位前移**：调用 `strip_outward_ships` 剥离向外逃逸飞船以分离核心 $C_0$；针对 L 形核心，在保持发射周期不变的前提下将起始相位前移 $P_g$ 的整数倍（至多 $4 P_g$），确保首批发射飞船离开 $C_0$ 包围盒。
+2. **静止周期核心与最小周期性**：对全部 $k \in \{1, 2, 3\}$ 满足 $|G_t| > 0$（$1 \le t \le 3 P_g$）、$C_0 \subseteq G_{k P_g}$、$\text{dist}_{\infty}(C_0, G_{k P_g} \setminus C_0) > 2$，且不存在更小周期 $1 \le t < P_g$ 同时在 $t$ 与 $2t$ 满足核心与 2 格晕环复现条件。
+3. **向外纯飞船流与两两多飞船防碰撞检查**：将 $S_1 = G_{P_g} \setminus C_0 \neq \emptyset$ 按 Moore 晕环（切比雪夫 $\le 2$）拆分为若干连通分量，**每个分量**均须为独立验证的纯周期飞船（$(dx_s, dy_s) \neq (0, 0)$）且沿前向射线完全越过 $C_0$ 包围盒；若单周期发射多艘飞船，任意两艘具有非零相对速度 $(dx_A P_B - dx_B P_A, dy_A P_B - dy_B P_A) \neq (0, 0)$ 的飞船必须沿分离轴保持 $> 3$ 格的前向净距，防止 $k \ge 4$ 时发生追尾碰撞。
+4. **流可加性与 3 周期精确不交性**：独立演化发射流 $F^{P_g}(S_1)$ 与 $F^{2 P_g}(S_1)$ 不得侵入 $C_0$ 及其 2 格晕环，且严格满足 $(G_{2 P_g} \setminus C_0) \setminus F^{P_g}(S_1) == S_1$ 与 $G_{3 P_g} \setminus C_0 == F^{2 P_g}(S_1) \sqcup F^{P_g}(S_1) \sqcup S_1$。

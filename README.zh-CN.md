@@ -1,4 +1,4 @@
-# `golx`（`gol_search`）——多规则高性能细胞自动机通用搜索套件
+# `golx`（`gol_search`）——多规则高性能细胞自动机通用搜索套件（CPU SIMD + CUDA GPU）
 
 [English](README.md) | **简体中文**
 
@@ -6,14 +6,15 @@
 
 ## 1. 项目概述
 
-`golx` 是一套面向生命游戏社区的生产级 C++20 多规则细胞自动机通用搜索工具与基础库，原生支持康威生命游戏（`B3/S23`）、任意外全同（Outer-Totalistic `B.../S...`）规则、完整 Hensel **各向同性非全同（INT）**规则（覆盖邻域数 `0..8` 的全部 102 个各向同性轨道类），以及任意 **512 项 3×3 Moore 邻域（`MAP`）**规则——全部在**运行时即时编译，无需重新编译二进制程序**。
+`golx` 是一套面向生命游戏社区的生产级 C++20 / CUDA 多规则细胞自动机通用搜索工具与基础库，原生支持康威生命游戏（`B3/S23`）、任意外全同（Outer-Totalistic `B.../S...`）规则、完整 Hensel **各向同性非全同（INT）**规则（覆盖邻域数 `0..8` 的全部 102 个各向同性轨道类）、Golly **512 项 3×3 Moore 邻域（`MAP`）**规则及 **128 位十六进制 LUT**——全部在**运行时即时编译，无需重新编译二进制程序**，同时支持 **CPU（AVX-512 / AVX2 / 标量）**与 **NVIDIA CUDA GPU（`-DGOLX_ENABLE_CUDA=ON`）**。
 
-`golx` 摒弃单一“大而全”的求解器思路，采用**两层混合架构**：
-1. **共享多规则编译与位切片代数层（`rules/` + `core/` + `solver/`）**：运行时三层 SIMD 内核合成器（`B3S23Fast`、`TotalisticBS`、`IntPatch` / `Robdd3Lut`）、惰性初始化的 `262K` 项 $O(3^9)$ 三态弧相容查表（`TriRuleTables::tri_ac`）、素蕴含项 / Tseitin-CNF 编码器、L1 驻留 `BatchGrid8x64`、稀疏分块网格 `SparseTileGrid` 与增量 SAT 求解器 `MiniCDCL`。
-2. **三大专用混合搜索引擎（`engines/`）**：
-   - **`golx soup`**（对标 `apgsearch`/`apgmera`）：L1 缓存驻留的 8 路 AVX-512 / 4 路 AVX2 批处理 SIMD 随机汤演化，支持动态通道压缩与即时补汤、`Tile24` / `SparseTileGrid` Stage B 晋升、精确 1 格 Moore 晕环连通分离、受规则对称群门控的 Wechsler `apgcode` 编码、`FastAshCache` 缓存、Catagolue `hashsoup` 完全兼容，以及可选 CUDA Stage A 加速（`-DGOLX_ENABLE_CUDA=ON`）。
-   - **`golx ship`**（对标 `ikpx2`）：字并行 `TriStateLookahead` 求解器，支持显式斜向/对角剪切 3×3 前驱坐标映射、规则感知速度归一化、无锁 Zobrist 前沿禁手缓存、自适应宽度扩展、增量 `MiniCDCL` 升级（内置防止素蕴含项爆炸的 Tseitin CNF 守卫）以及按深度分桶的 Bandit 自适应路由。
-   - **`golx react`**（对标 `dr`/`drift`）：位切片差分波前漂移引擎（`64×64` 与 `128×128`）、精确字并行三值规则加速器 `RuleAccel`、4 级零排序位掩码 MRV 分支、兼容经典 `dr` 标准输入/`drift.cfg`/RLE/LifeHistory 语法、`MiniCDCL` 有限静物背景补全（`--complete 1`），以及基于 XOR 差分的单/双催化剂搜索（`--mode catalyst`）。
+`golx` 采用**两层混合架构**：
+1. **共享多规则编译、位切片代数与 CUDA 层（`rules/` + `core/` + `solver/` + `cuda/`）**：运行时三层 SIMD 内核合成器（`B3S23Fast`、`TotalisticBS`、`IntPatch` / `Robdd3Lut`）、通用 PTX `lop3.b32` 设备计划 `GpuRulePlan`（零溢出无 bank 冲突 `s_regs[32][128]` + `Lut512Fallback`）、惰性 `262K` 项 $O(3^9)$ 三态弧相容查表（`TriRuleTables::tri_ac`）、素蕴含项 / Tseitin-CNF 编码器、`BatchGrid8x64`、`SparseTileGrid` 与 `MiniCDCL`。
+2. **四大专用混合搜索引擎（`engines/`）**：
+   - **`golx soup`**（对标 `apgsearch`/`apgmera`）：L1 驻留 8 路 AVX-512 / 4 路 AVX2 批处理 SIMD 随机汤演化、`FastSparseGrid24`/`48`、精确 1 格 Moore 晕环分离、`FastAshCache`、Catagolue `hashsoup` 完全兼容，以及**持久化双缓冲 CUDA GPU+CPU 异步管线**（`--gpu`、`--backend gpu|auto`、`--gpu-baseline`），完整支持 `B/S`、全部 102 类 `INT`、`MAP` 与 `128-hex` 规则并支持自动无感回退 CPU。
+   - **`golx ship`**（对标 `ikpx2`）：字并行 `TriStateLookahead` 求解器，支持显式斜向/对角剪切 3×3 前驱坐标映射、精确 `P` 相位斜向局部续搜（`almost.rle` / Sir Robin 恢复）、无锁 Zobrist 前沿禁手缓存、自适应宽度扩展、增量 `MiniCDCL` 升级、Bandit 自适应路由以及最佳局部导出（`--partial-out`、`--show-partials`）。
+   - **`golx react`**（对标 `dr`/`drift`）：位切片差分波前漂移引擎（`64×64` 与 `128×128`）、字并行三值规则加速器 `RuleAccel`、4 级零排序位掩码 MRV 分支、经典 `dr` / `drift.cfg` / RLE / LifeHistory 解析、`MiniCDCL` 有限静物背景补全（`--complete 1`），以及 **CPU + GPU 批处理 XOR 差分催化剂搜索**（`--mode catalyst --gpu`）。
+   - **`golx gun`**：高性能 **CPU 与 CUDA GPU 周期滑翔机/飞船枪搜索引擎**，同时提供 `--mode soup`（`hashsoup` 或 `splitmix64`）与 `--mode reaction`（活跃核心 + 自定义催化剂库或规则过滤微扰目录），并配备**零误报 3 周期 + 向外多飞船校验器**（`golx verify --gun` 与 `tests/verify_results.py --mode gun`）。
 
 ---
 
@@ -21,10 +22,10 @@
 
 | 能力 | 说明 |
 | :--- | :--- |
-| **运行时多规则编译器** | 运行时解析 `B/S`、INT（含 `-` 排除语法）、Golly `MAP...` 及 128 位十六进制 LUT，免重编译生成 AVX-512 / AVX2 / 标量内核。 |
-| **跨编译器指令集分发** | 分离的 `*_avx512.cpp`、`*_avx2.cpp`、`*_scalar.cpp` 编译单元，运行时通过 CPUID（`detect_cpu_features()`）自动调度，杜绝 `SIGILL`。 |
-| **100% 规则合法性保障** | 独立的零依赖 Python 验证器（`tests/verify_results.py`）与内置 `golx verify` 子命令逐项严格校验。 |
-| **统一 CLI 与 JSON 格式** | 统一命令行工具包含 6 个子命令（`soup`、`ship`、`react`、`verify`、`rule-info`、`bench`），支持标准 JSON / JSONL 输出以对接自动化评测与社区管线。 |
+| **运行时多规则 CPU + GPU 编译器** | 运行时解析 `B/S`、INT（全部 102 个 Hensel 类）、Golly `MAP...` 及 128 位十六进制 LUT，免重编译生成 AVX-512 / AVX2 / 标量与 CUDA PTX `lop3.b32`（`GpuRulePlan`）内核。 |
+| **无感 CUDA 加速与 CPU 回退** | `--gpu` 与 `--backend <cpu|gpu|auto>` 加速 `soup`、`gun` 与 `react --mode catalyst`；支持 `-DGOLX_ENABLE_CUDA=OFF` 编译及运行时无 GPU 自动回退 CPU（`drifter` 与 `ship` 原生运行于 CPU）。 |
+| **滑翔机枪搜索与严格防误报校验** | `golx gun`（`--mode soup` 与 `--mode reaction`）在 `B3/S23`、`INT`、`MAP` 与 `128-hex` 下发现经严格验证的周期枪；`golx verify --gun` 与 `tests/verify_results.py --mode gun` 强制验证 3 周期流可加性与向外多飞船无碰撞净空。 |
+| **100% 规则合法性与严格双语文档** | 独立零依赖 Python 验证器（`tests/verify_results.py`）校验 `soup`、`ship`、`react`、`gun` 以及严格成对的中英文 `.md` 规范（`--check-repo`）。 |
 
 ---
 
@@ -32,16 +33,19 @@
 
 ### 3.1 Linux / WSL2 Ubuntu 22.04
 
-前置依赖：支持 C++20 的 `g++ >= 11`（或 `clang++ >= 14`）、`cmake >= 3.20`、`ninja`（或 `make`）、`python3 >= 3.10` 与 `git`。
+前置依赖：支持 C++20 的 `g++ >= 11`（或 `clang++ >= 14`）、`cmake >= 3.20`、`ninja`（或 `make`）、`python3 >= 3.10`、`git`，可选 NVIDIA CUDA Toolkit（`nvcc >= 12`）。
 
 ```bash
 # 1. 在 Linux / WSL2 Ubuntu 22.04 中进入项目根目录
 cd /path/to/gol_search
 
-# 2. 配置并编译 Release 版本二进制文件（build/golx）与测试程序
-bash scripts/build.sh
+# 2. 配置并编译纯 CPU Release 二进制（build/golx）与测试程序
+bash scripts/build.sh -DGOLX_ENABLE_CUDA=OFF
 
-# 3. 运行 C++ 单元与集成测试
+# 或启用 CUDA GPU 加速编译（默认架构 SM 75;80;86;89）：
+bash scripts/build.sh -DGOLX_ENABLE_CUDA=ON
+
+# 3. 运行 C++ 单元与集成测试（全部 4 个测试目标，含 test_cuda_and_gun）
 ctest --test-dir build --output-on-failure
 
 # 4. 运行独立 Python 验证器自检与仓库双语/洁净度检查
@@ -49,38 +53,23 @@ python3 tests/verify_results.py --self-test
 python3 tests/verify_results.py --check-repo
 ```
 
-可选 CUDA Stage A 随机汤加速（需安装 NVIDIA CUDA Toolkit / `nvcc`）：
-```bash
-bash scripts/build.sh -DGOLX_ENABLE_CUDA=ON
-```
+### 3.2 Windows 原生构建（LLVM Clang + Ninja + 可选 CUDA）
 
-### 3.2 Windows 原生构建（LLVM Clang / MinGW-w64）
+`golx` 不依赖任何 Linux/POSIX 系统调用，可直接编译为 **Windows 原生 x64 可执行文件（`build_win\golx.exe`）**，在运行时自动启用完整 AVX-512 / AVX2 / BMI2 SIMD 分发与可选 NVIDIA CUDA GPU 加速。
 
-`golx` 不依赖任何 Linux/POSIX 系统调用，可直接编译为 **Windows 原生 x64 可执行文件（`build_win\golx.exe`）**，并在运行时自动启用完整的 AVX-512 / AVX2 / BMI2 SIMD 加速。
+> **Windows 推荐编译器**：建议使用 **LLVM Clang（`clang++`）**（`build.ps1` 会自动配合 VS Build Tools `vcvars64.bat`/`cl.exe` 为 `nvcc` 提供主机编译器）或 **MSYS2 / MinGW-w64（`g++` / `clang++`）**。
 
-> **Windows 推荐编译器**：请使用 **LLVM Clang（`clang++`）** 或 **MSYS2 / MinGW-w64（`g++` / `clang++`）**。  
-> 由于 `soup_engine` 中的 AVX-512 / AVX2 `Tile24` 热路径使用了 GCC/Clang 的函数级 `__attribute__((target(...)))` 多版本指令集分发，建议使用 LLVM Clang 或 MinGW-w64 GCC（而非纯 MSVC `cl.exe`）进行原生编译，以零改动获得完整的高性能 SIMD 路径。
-
-**方式一 —— 一键 PowerShell 脚本（自动检测本机 LLVM `clang++` + VS Build Tools/Ninja，或 MinGW-w64 `g++`）：**
+**一键 PowerShell 构建脚本（`scripts/build.ps1`）：**
 ```powershell
-.\scripts\build.ps1
+# 启用 CUDA 的 Windows 原生构建（已安装 NVIDIA CUDA Toolkit 时推荐）
+.\scripts\build.ps1 -BuildDir build_win -ExtraCmakeArgs "-DGOLX_ENABLE_CUDA=ON"
 ctest --test-dir build_win --output-on-failure
+
+# 纯 CPU Windows 原生构建（零 CUDA 依赖）
+.\scripts\build.ps1 -BuildDir build_win_cpu -ExtraCmakeArgs "-DGOLX_ENABLE_CUDA=OFF"
+ctest --test-dir build_win_cpu --output-on-failure
+
 .\build_win\golx.exe rule-info --rule B3/S23
-```
-
-**方式二 —— 手动使用 LLVM Clang + Visual Studio Build Tools（在 `x64 Native Tools Command Prompt` 或执行 `vcvars64.bat` 后）：**
-```powershell
-cmake -S . -B build_win -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
-cmake --build build_win -j
-ctest --test-dir build_win --output-on-failure
-```
-
-**方式三 —— MSYS2 UCRT64 / MINGW64 终端（使用 `g++` 或 `clang++`）：**
-```bash
-pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
-cmake -S . -B build_win -G Ninja -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release
-cmake --build build_win -j
-ctest --test-dir build_win --output-on-failure
 ```
 
 ---
@@ -102,22 +91,21 @@ ctest --test-dir build_win --output-on-failure
 ./build/golx bench --rule B3/S2-i34q --threads 8 --soups 16384 --gens 256
 ```
 
-`rule-info` 输出规范规则名称、`RuleKind`、精确 D8 对称性标志、编译所得的 `KernelTier`、`lut3_ops` 指令数、素蕴含项数量及检测到的 CPU 指令集；`bench` 测量规则编译耗时、惰性 `tri_tables()` 构建时间、`BatchGrid8x64` 吞吐量（十亿格步/秒）及 `SparseTileGrid` 演化速率。
-
-### 4.2 `golx soup` —— 随机汤普查与灰烬统计
+### 4.2 `golx soup` —— 随机汤普查（CPU SIMD 与 CUDA GPU）
 
 ```bash
-# B3/S23 C1 Catagolue hashsoup 普查（100,000 汤，8 线程）并输出 JSON
+# CPU 多线程 B3/S23 C1 Catagolue hashsoup 普查
 ./build/golx soup --rule B3/S23 -n 100000 -s golx_demo_ --sym C1 --threads 8 --json soup_b3s23.json
 
-# INT 规则（B3/S2-i34q / tlife）随机汤普查
-./build/golx soup --rule B3/S2-i34q -n 50000 -s tlife_demo_ --sym C1 --threads 8 --json soup_tlife.json
+# CUDA GPU 加速随机汤普查（支持 B3/S23、INT、MAP 与 128-hex；无 GPU 时自动回退 CPU）
+./build/golx soup --rule B3/S2-i34q -n 50000 -s tlife_demo_ --sym C1 --gpu --threads 8 --json soup_tlife_gpu.json
+./build/golx soup --rule B2e3-jnqr8/S234cijrty -n 2000 --max-gen 1000 --backend auto --threads 8 --json soup_semiexp.json
 
 # 独立校验采样随机汤与所有 apgcode
-python3 tests/verify_results.py --mode soup --input soup_b3s23.json
+python3 tests/verify_results.py --mode soup --input soup_tlife_gpu.json
 ```
 
-主要参数：`--rule <R>`、`-n/--soups <N>`、`-s/--seed <str>`、`--sym <C1|D2_+1|D4_+1|...>`、`--max-gen <N>`（默认 `25000`）、`--stage-a-gen <N>`（默认 `256`）、`--threads <N>`、`--use-hashsoup <0|1>`、`--sample-count <K>`（默认 `100`）、`--gpu`、`--json <path>`、`--out <path>`。
+主要参数：`--rule <R>`、`-n/--soups <N>`、`-s/--seed <str>`、`--sym <C1|D2_+1|D4_+1|...>`、`--max-gen <N>`（默认 `25000`）、`--stage-a-gen <N>`（默认 `256`）、`--threads <N>`、`--use-hashsoup <0|1>`、`--sample-count <K>`（默认 `100`）、`--gpu`、`--gpu-baseline`、`--backend <cpu|gpu|auto>`（默认 `cpu`）、`--json <path>`、`--out <path>`。
 
 ### 4.3 `golx ship` —— 飞船与斜飞船搜索
 
@@ -125,15 +113,18 @@ python3 tests/verify_results.py --mode soup --input soup_b3s23.json
 # 在 B3/S23 中搜索 c/3 正交偶对称飞船（Turtle）
 ./build/golx ship --rule B3/S23 -v c/3 --sym even -w 6 -x 8 --threads 4 --max-solutions 1 --json ship_c3.json
 
-# 搜索 (2,1)c/6 骑士船或 INT c/5 飞船
-./build/golx ship --rule B3/S23 -v "(2,1)c/6" --sym c1 -w 6 -x 10 --threads 8 --max-time 30 --json ship_knight.json
-./build/golx ship --rule B3/S2-i34q -v c/5 --sym even -w 4 -x 8 --threads 4 --max-solutions 3 --json ship_tlife.json
+# 搜索 (2,1)c/6 骑士船，或从斜向局部 RLE 续搜并导出最深局部前沿
+./build/golx ship --rule B3/S23 -v "(2,1)c/6" --sym c1 -w 6 -x 10 --threads 8 --max-time 30 \
+  --show-partials --partial-out best_partial.rle --json ship_knight.json
+./build/golx ship --rule B3/S23 -v "(-1,-2)c/6" --sym c1 -w 2 -x 30 --threads 4 almost.rle --partial-out resumed.rle
 
 # 独立验证所有搜索到的飞船
 python3 tests/verify_results.py --mode ship --input ship_c3.json
 ```
 
-主要参数：`--rule <R>`、`-v/--velocity <c/3|c/4d|(2,1)c/6>`、`--sym <c1|even|odd|gutter|diag>`、`-w/--width <W>`、`-x/--max-width <Wmax>`、`-l/--lookahead <L>`、`-j/--jumpahead <J>`、`--native-budget <N>`、`--max-solutions <K>`、`--max-time <sec>`、`--threads <N>`、`--seed <S>`、`--json <path>`，并支持可选位置参数 `[partial.rle ...]` 导入已知飞船局部。
+主要参数：`--rule <R>`、`-v/--velocity <c/3|c/4d|(2,1)c/6>`、`--sym <c1|even|odd|gutter|diag>`、`-w/--width <W>`、`-x/--max-width <Wmax>`、`-l/--lookahead <L>`、`-j/--jumpahead <J>`、`--native-budget <N>`、`--exhaustive-wide`（在宽度 `>= 12` 阶段禁用启发式分支上限）、`--max-solutions <K>`、`--max-time <sec>`、`--threads <N>`、`--seed <S>`、`--partial-out <path>`（保存最佳局部 RLE，若扩展名为 `*.json`/`*.jsonl` 则写入 JSON 元数据）、`--show-partials`、`--progress-stream`、`--json <path>`（严格仅输出已完成的 `"type":"ship"` 记录），以及可选位置参数 `[partial.rle ...]`。
+
+*斜向局部续搜与扩展性说明*：`ship_engine` 已实现基于精确 `P` 相位 `SparseTileGrid` 前向模拟的斜向局部导入与续搜（在 `tests/test_engines.cpp` 中经 Sir Robin `p=6 (1,2) pop=293` 与 `almost.rle` 永久回归验证）。在窄/中宽度搜索（`c/3`、`c/4d`、`c/5` 及较窄 `(2,1)c/6` `w=6..9`）中 `golx ship` 相对 `ikpx2` 具备显著优势，而随着斜向 `(2,1)c/6` 宽度继续增加，加速幅度会因全局 SAT 耦合增强而收窄。
 
 ### 4.4 `golx react` —— 局部反应、振荡器与催化剂搜索
 
@@ -142,44 +133,81 @@ python3 tests/verify_results.py --mode ship --input ship_c3.json
 ./build/golx react --rule B3/S23 --mode drifter --input baselines/drift/drift/examples/stillater.cfg \
   --complete 1 --max-outcomes 10 --threads 4 --json react_drifter.json
 
-# 从标准输入解析经典 Dean Hickerson 'dr' 语法
-./build/golx react --classic --complete 0 --max-outcomes 10 --json react_classic.json < dr_input.txt
-
-# 催化剂摆放搜索（如滑翔机 + 吞噬者库）
+# 催化剂摆放搜索（支持 --gpu / --backend gpu|auto 启用 CUDA 批处理筛选）
 ./build/golx react --rule B3/S23 --mode catalyst --input glider.rle --catalysts catalysts.rle \
-  --max-gen 64 --max-restore-gen 40 --max-outcomes 16 --threads 4 --json react_cat.json
+  --max-gen 64 --max-restore-gen 40 --max-outcomes 16 --gpu --threads 4 --json react_cat.json
 
 # 独立校验产出结果
 python3 tests/verify_results.py --mode react --strict-complete --input react_drifter.json
 python3 tests/verify_results.py --mode react --catalyst --strict-complete --input react_cat.json
 ```
 
-使用 `--complete 0` 可与 `dr`/`drift` 的局部输出进行对等速度对比；使用默认 `--complete 1` 则由 `MiniCDCL` 自动将局部背景补全为可直接在 Golly 或 `verify_results.py` 中独立运行的有限完整静物背景。
+主要参数：`--rule <R>`、`--mode <drifter|catalyst>`、`--input <file|->`、`--classic`、`--catalysts <lib.rle>`、`--max-changed <C>`、`--max-size <WxH>`、`--max-gen <G>`、`--max-restore-gen <G>`、`--complete <0|1>`、`--drop-incomplete`、`--skip-stable`、`--skip-fizzle`、`--min-period <P>`、`--max-outcomes <K>`、`--max-time <sec>`、`--threads <N>`、`--seed <S>`、`--gpu`、`--backend <cpu|gpu|auto>`、`--json <path>`。
 
-### 4.5 `golx verify` —— 独立模式校验
+### 4.5 `golx gun` —— 周期滑翔机/飞船枪搜索（CPU & GPU）
+
+```bash
+# INT 规则 B3/S2-i34q D2_+1 对称随机汤模式滑翔机枪 GPU 搜索
+./build/golx gun --rule B3/S2-i34q --mode soup --sym D2_+1 -n 32768 -s m5_int_gun_ \
+  --screen-gen 512 --max-gen 2048 --max-solutions 0 --gpu --threads 8 --json guns_tlife.json
+
+# 反应模式滑翔机枪搜索（输入残缺活跃核心，自动结合规则过滤催化剂库与微扰）
+./build/golx gun --rule B3/S23 --mode reaction --input gosper_part.rle --sym C1 \
+  --screen-gen 256 --max-gen 1024 --gpu --threads 8 --json guns_reaction.json
+
+# 独立校验所有发现的滑翔机/飞船枪
+python3 tests/verify_results.py --mode gun --input guns_tlife.json
+```
+
+主要参数：`--rule <R>`、`--mode <soup|reaction>`（默认 `soup`）、`-n/--soups <N>`（默认 `100000`）、`-s/--seed <str>`、`--sym <S>`（reaction 模式支持 `C1`、`D2_+1`、`D2_+2`、`C2_1`、`C2_2`、`C2_4`）、`--size <WxH>`（`1..48`，默认 `16x16`）、`--density <P>`（`1..99`，默认 `50`）、`--use-hashsoup <0|1>`（默认 `1`）、`--input <file.rle|->`（`--mode reaction` 必填）、`--catalysts <lib.rle>`、`--screen-gen <G>`（默认 `512`）、`--max-gen <G>`（默认 `4096`）、`--min-period <P>`（默认 `4`）、`--max-period <P>`（默认 `256`）、`--max-solutions <K>`（默认 `10`，`0` 表示穷举）、`--max-time <sec>`、`--threads <N>`、`--gpu`、`--backend <cpu|gpu|auto>`、`--json <path>`。
+
+### 4.6 `golx verify` —— 独立模式与枪结构校验
 
 ```bash
 # 校验飞船 RLE 的精确最小周期与位移
 ./build/golx verify --rule B3/S23 --rle glider.rle --period 4 --dx 1 --dy 1
 
+# 校验周期滑翔机/飞船枪 RLE（自动识别 RLE 头部规则与周期）
+./build/golx verify --gun gosper_gun.rle
+
 # 从标准输入自动检测稳定化与周期
 printf 'x = 3, y = 1, rule = B3/S23\n3o!\n' | ./build/golx verify --max-gen 128
+```
+
+### 4.7 机器可读流式协议（`--progress-stream` / `GOL_DESKTOP_PROGRESS=1`）
+
+全部七个子命令（`soup`、`ship`、`react`、`gun`、`verify`、`rule-info`、`bench`）均支持 `--progress-stream`（及别名 `--stream-progress`），同时完全向后兼容 `GOL_DESKTOP_PROGRESS=1` 环境变量，便于 GUI 客户端或外部编排器实时消费。启用后，`golx` 在保持 `stdout` 正常输出的同时，通过互斥锁保护向 `stderr` 输出按行分隔的协议消息：
+
+- `@lut <512 位 0/1 字符串>`：当前生效规则的标准 512 项真值表。
+- `@golx <phase> <done> <nodes>`：按约 80 ms 节流并在阶段起止强制刷新的进度计数（阶段名包括 `soups`、`search`、`verify`、`rule`、`batches`、`sparse`）。
+- `@record <json>`：`ship`、`react` 或 `gun` 每接受一条唯一且通过验证的解时立即实时输出的 JSON 记录（与 `--json` 字段格式一致）。
+
+> 说明：在 `golx ship` 中传入 `--exhaustive-wide`（或在使用 `--progress-stream` / `GOL_DESKTOP_PROGRESS=1` 且 `--max-time 0` 进行无时间上限搜索时），会在宽度 `>= 12` 阶段关闭 `max_children = 4` 分支截断，确保穷尽分支直到达到 `--max-solutions`。
+
+```bash
+# 向 stderr 实时流式输出规则 LUT、进度计数器与 JSON 结果记录
+./build/golx gun --rule B3/S2-i34q --mode soup --sym D2_+1 -n 8192 --gpu --progress-stream
+GOL_DESKTOP_PROGRESS=1 ./build/golx rule-info --rule B3/S23
 ```
 
 ---
 
 ## 5. 测试、基准评测与技术文档
 
-1. **单元与集成测试**：执行 `ctest --test-dir build --output-on-failure`（Windows 原生为 `build_win`）可验证 `B/S`、全部 102 类 Hensel INT 与随机 `MAP` 规则的解析编译、AVX-512/AVX2/标量逐比特一致性、`MiniCDCL`、`apgcode` 以及三大搜索引擎。
-2. **独立外部验证**：`python3 tests/verify_results.py --self-test` 可运行零 C++ 共享代码的独立 Python 验证器自测；`--input <file.json>` 可对 `golx` 实际输出结果进行 100% 合法性检验。
-3. **受控基线基准测试（`B1`–`B7`，提交 `aee53cb`）**：请参阅 [docs/BENCHMARKS.zh-CN.md](docs/BENCHMARKS.zh-CN.md) 获取基线拉取编译步骤与 Colab 标准 CPU 虚拟机（Broadwell AVX2，`T=1,2`）及本地 Ryzen 7 8745H（Zen 4 AVX-512，`T=1,8`）实测结果：
-   - INT 随机汤（`B2` vs `apgluxe`）：**`7.09x`–`7.52x`**；
-   - 飞船搜索（`B3`–`B5` vs `ikpx2`）：**`28.33x`–`59.75x`**；
-   - `B3/S23` 局部反应（`B6` vs `dr`/`drift`）：**`1.52x`–`10.65x`**；
-   - INT 火花振荡器（`B7` vs `drift`）：**`1.40x`–`3.27x`**；
-   - `B3/S23` 随机汤（`B1` vs `apgluxe`）：AVX-512 `T=8` 下达 **`1.189x`**（`20k`）/ **`0.987x`**（`100k`），单线程与 Colab AVX2 下为 **`0.824x`–`0.929x`**；
-   - 全部输出独立校验通过率 **100%**。
-4. **核心算法原理**：请参阅 [docs/ALGORITHM.zh-CN.md](docs/ALGORITHM.zh-CN.md) 了解通用多规则编译器与三大专用引擎的数学建模与数据结构设计。
+1. **单元与集成测试**：执行 `ctest --test-dir build --output-on-failure`（Windows 原生为 `build_win`）运行全部 `4/4` 测试套件（`test_rules`、`test_core_solver`、`test_engines`、`test_cuda_and_gun`），全面覆盖 102 类 INT / `MAP` / `128-hex` 512 掩码 GPU/CPU 逐位等价性、`hashsoup` 一致性、`soup` / `catalyst` / `gun` 等价性、`almost.rle` / Sir Robin 斜向续搜及非 CUDA CPU 回退。
+2. **独立外部验证**：`python3 tests/verify_results.py --self-test` 与 `--check-repo` 校验零 C++ 依赖验证器与严格中英文成对文档规范。
+3. **RTX 4060 GPU 实测基准亮点（`python scripts/run_benchmarks.py --mode gpu-bench`）**：
+   实测硬件为 **AMD Ryzen 7 8745H**（`T=8`，AVX-512）+ **NVIDIA GeForce RTX 4060 Laptop GPU**（`8188 MiB`，SM `8.9`，CUDA `12.8`），3 次计时取中位数且 100% 通过 `verify_results.py`：
+   - **`golx soup`（`--gpu` vs. 8 线程 CPU 与 `--gpu-baseline`）**：
+     - `B3/S23`（`100k`）：**`49,277.3 soups/s`** —— 相对 8 线程 CPU **`1.012x`**、相对 `--gpu-baseline` **`24.497x`**（同时修复旧版基线奇相位漏检缺陷）；
+     - `B3/S2-i34q`（`50k`）：**`34,120.8 soups/s`** —— 相对 8 线程 CPU **`1.539x`**、相对 `--gpu-baseline` **`9.466x`**；
+     - `B2e3-jnqr8/S234cijrty`（`2k`，`max_gen=1000`）：**`347.5 soups/s`** —— 相对 8 线程 CPU **`1.159x`**、相对 `--gpu-baseline` **`6.818x`**。
+   - **`golx gun`（`--backend gpu` vs. 8 线程 `--backend cpu`，输出完全一致）**：
+     - `B3/S2-i34q` `--mode soup`（`D2_+1`，`32,768` 汤，发现 **`47` 个验证枪**）：**`10,381.2 cands/s`**（相对 8 线程 CPU **`1.643x`**）；
+     - `B3/S23` `--mode soup`（`C1`，`32,768` 汤）：**`2,274.1 cands/s`**（相对 8 线程 CPU **`1.075x`**）；
+     - `B3/S23` `--mode reaction`（`C1`，Gosper 残缺组件，发现 **`6` 个验证 `p=30` 枪**）：**`3,493.6 cands/s`**（相对 8 线程 CPU **`1.067x`**）。
+4. **Gate-1 CPU 对等基准测试（`B1`–`B7`，提交 `aee53cb`）**：请参阅 [docs/BENCHMARKS.zh-CN.md](docs/BENCHMARKS.zh-CN.md) 获取同线程 CPU 对比详情（INT `soup` `7.09x`–`7.52x`、窄/中宽度 `ship` `28.33x`–`59.75x`、`react` `1.40x`–`10.65x`，以及客观的 `(2,1)c/6` 宽骑士船适用边界说明）。
+5. **核心算法原理**：请参阅 [docs/ALGORITHM.zh-CN.md](docs/ALGORITHM.zh-CN.md) 了解通用多规则编译器、四大搜索引擎与 CUDA GPU 内核设计。
 
 ---
 

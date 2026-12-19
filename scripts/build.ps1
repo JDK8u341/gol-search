@@ -87,7 +87,7 @@ if ($IsMsvcTargetClang) {
     $RootCmake = $RootDir -replace '\\', '/'
     $BuildCmake = $FullBuildDir -replace '\\', '/'
 
-    $cmdLine = "call `"$VcVars`" >nul && set `"PATH=$NinjaDir;$CompilerDir;%PATH%`" && cmake -S `"$RootCmake`" -B `"$BuildCmake`" -G Ninja -DCMAKE_CXX_COMPILER=`"$CompilerCmake`" -DCMAKE_BUILD_TYPE=$BuildType $ExtraArgsStr && cmake --build `"$BuildCmake`" -j"
+    $cmdLine = "set `"PATH=$NinjaDir;$CompilerDir;%PATH%`" && call `"$VcVars`" >nul && cmake -S `"$RootCmake`" -B `"$BuildCmake`" -G Ninja -DCMAKE_CXX_COMPILER=`"$CompilerCmake`" -DCMAKE_BUILD_TYPE=$BuildType $ExtraArgsStr && cmake --build `"$BuildCmake`" -j"
     Write-Host "[golx] Building native Windows binary with LLVM Clang + Ninja -> $FullBuildDir"
     & cmd.exe /c $cmdLine
     if ($LASTEXITCODE -ne 0) {

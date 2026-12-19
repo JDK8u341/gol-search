@@ -24,6 +24,8 @@
 #include "golx/common/types.hpp"
 #include "golx/core/apgcode.hpp"
 #include "golx/core/bit_sim.hpp"
+#include "golx/cuda/soup_cuda.hpp"
+#include "golx/engines/gun_engine.hpp"
 #include "golx/engines/react_engine.hpp"
 #include "golx/engines/ship_engine.hpp"
 #include "golx/engines/soup_engine.hpp"
@@ -187,6 +189,16 @@ std::pair<int, int> parse_wxh_arg(const std::string& val, const std::string& fla
         throw std::invalid_argument("Dimensions must be positive for " + flag);
     }
     return {w, h};
+}
+
+enum class BackendPref { Cpu, Gpu, Auto };
+
+BackendPref parse_backend_arg(const std::string& val, const std::string& flag) {
+    const std::string low = to_lower_copy(trim_copy(val));
+    if (low == "cpu") return BackendPref::Cpu;
+    if (low == "gpu") return BackendPref::Gpu;
+    if (low == "auto") return BackendPref::Auto;
+    throw std::invalid_argument("Invalid value '" + val + "' for " + flag + " (expected cpu, gpu, or auto)");
 }
 
 std::string require_value(int& i, int argc, char** argv, const std::string& flag) {
@@ -358,8 +370,47 @@ std::string serialize_react_record_json(const Rec& rec, const ReactConfig& cfg) 
     return oss.str();
 }
 
-template <typename Fn>
-std::string serialize_records_file(const std::vector<SearchRecord>& records,
+std::string serialize_gun_record_json(const GunRecord& rec) {
+    std::ostringstream oss;
+    oss << "{"
+        << "\"type\": \"" << json_escape(rec.type.empty() ? "gun" : rec.type) << "\", "
+        << "\"rule\": \"" << json_escape(rec.rule) << "\", "
+        << "\"apgcode\": \"" << json_escape(rec.apgcode) << "\", "
+        << "\"gun_period\": " << rec.gun_period << ", "
+        << "\"emission_period\": " << rec.emission_period << ", "
+        << "\"ship_period\": " << rec.ship_period << ", "
+        << "\"ship_dx\": " << rec.ship_dx << ", "
+        << "\"ship_dy\": " << rec.ship_dy << ", "
+        << "\"ships_per_cycle\": " << rec.ships_per_cycle << ", "
+        << "\"ship_apgcode\": \"" << json_escape(rec.ship_apgcode) << "\", "
+        << "\"core_pop\": " << rec.core_pop << ", "
+        << "\"core_width\": " << rec.core_width << ", "
+        << "\"core_height\": " << rec.core_height << ", "
+        << "\"settle_gen\": " << rec.settle_gen << ", "
+        << "\"source_index\": " << rec.source_index << ", "
+        << "\"verified\": " << (rec.verified ? "true" : "false") << ", "
+        << "\"backend\": \"" << json_escape(rec.backend.empty() ? "cpu" : rec.backend) << "\", "
+        << "\"rle\": \"" << json_escape(rec.rle) << "\""
+        << "}";
+    return oss.str();
+}
+
+std::string serialize_ship_partial_json(const ShipResult& res) {
+    std::ostringstream oss;
+    oss << "{"
+        << "\"type\": \"ship_partial\", "
+        << "\"rule\": \"" << json_escape(res.rule) << "\", "
+        << "\"dx\": " << res.velocity.dx << ", "
+        << "\"dy\": " << res.velocity.dy << ", "
+        << "\"period\": " << res.velocity.period << ", "
+        << "\"best_partial_depth\": " << res.best_partial_depth << ", "
+        << "\"rle\": \"" << json_escape(res.best_partial_rle) << "\""
+        << "}\n";
+    return oss.str();
+}
+
+template <typename Rec, typename Fn>
+std::string serialize_records_file(const std::vector<Rec>& records,
                                    bool jsonl_format,
                                    Fn&& format_one) {
     std::ostringstream oss;
@@ -394,6 +445,7 @@ Subcommands:
   soup       Random soup census & ash statistics (apgsearch/apgmera class)
   ship       Spaceship & knightship search (ikpx2 class)
   react      Drifter, oscillator, & catalyst reaction search (dr/drift class)
+  gun        Periodic glider/spaceship gun search (soup & reaction modes)
   verify     Independent RLE verification under exact 512-LUT rule semantics
   rule-info  Inspect parsed rule (B/S, INT, MAP), symmetries, & compiled tier
   bench      Micro-benchmark for rule compilation & bit-sliced step throughput
@@ -417,7 +469,10 @@ Options:
   --use-hashsoup <0|1>       Use SHA-256 Catagolue hashsoup (1) or fast PRNG (0) (default: 1)
   --sample-count <K>         Number of soup indices to record per-soup census (default: 100)
   --allow-glider-peeling <0|1> Enable conservative Stage A glider peeling (default: 0)
-  --gpu                      Enable optional CUDA Stage A acceleration if built
+  --gpu                      Enable CUDA GPU acceleration (alias for --backend gpu)
+  --gpu-baseline             Use unoptimized baseline CUDA prototype for benchmarking
+  --backend <cpu|gpu|auto>   Execution backend (default: cpu)
+  --progress-stream          Stream @lut/@golx/@record machine-readable progress to stderr
   --json <path>              Write census JSON output to <path>
   --out <path>               Alias / additional JSON output path
   -h, --help                 Show this help message
@@ -441,6 +496,10 @@ Options:
   --max-time <sec>           Time limit in seconds, 0 = unlimited (default: 0)
   --max-solutions <K>        Stop after K ships, 0 = exhaust up to max-width (default: 1)
   --native-budget <N>        Conflict budget before MiniCDCL escalation (default: 256)
+  --exhaustive-wide          Keep full branching in wide (>= 12) stages instead of capped wide mode
+  --partial-out <path>       Write best partial pattern (RLE or JSON if *.json/*.jsonl)
+  --show-partials            Print best partial depth and RLE to stdout when available
+  --progress-stream          Stream @lut/@golx/@record machine-readable progress to stderr
   --json <path>              Write JSON array (or JSONL if *.jsonl) to <path>
   -h, --help                 Show this help message
 )";
@@ -469,6 +528,39 @@ Options:
   --max-time <sec>           Time limit in seconds, 0 = unlimited (default: 0)
   --threads <N>              Worker thread count (default: 1)
   --seed <S>                 PRNG seed (default: 1)
+  --gpu                      Enable CUDA GPU acceleration for catalyst mode
+  --backend <cpu|gpu|auto>   Execution backend (default: cpu)
+  --progress-stream          Stream @lut/@golx/@record machine-readable progress to stderr
+  --json <path>              Write JSON array (or JSONL if *.jsonl) to <path>
+  -h, --help                 Show this help message
+)";
+}
+
+void print_gun_help() {
+    std::cout <<
+R"(Usage: golx gun [options]
+
+Options:
+  --rule <R>                 Rule string: B/S, Hensel INT, or MAP (default: B3/S23)
+  --mode <soup|reaction>     Search mode (default: soup)
+  -n, --soups <N>            Number of soups in soup mode (default: 100000)
+  -s, --seed <str>           Seed prefix for hashsoup/PRNG (default: golx_gun_)
+  --sym <S>                  Symmetry (soup: C1, D2_+1, ...; reaction: C1, D2_+1, D2_+2, C2_1, C2_2, C2_4)
+  --size <WxH>               Soup box size WxH with 1 <= W,H <= 48 (default: 16x16)
+  --density <P>              Soup density percentage 1..99 when --use-hashsoup 0 (default: 50)
+  --use-hashsoup <0|1>       Use SHA-256 Catagolue hashsoup (1) or fast PRNG (0) (default: 1)
+  --input <file.rle>         Input active RLE file ('-' = stdin) (required for --mode reaction)
+  --catalysts <lib.rle>      Concatenated RLE catalyst library (--mode reaction)
+  --screen-gen <G>           Screening evolution horizon (default: 512)
+  --max-gen <G>              Max evolution/settle generations (default: 4096)
+  --min-period <P>           Minimum gun period (default: 4)
+  --max-period <P>           Maximum gun period (default: 256)
+  --max-solutions <K>        Stop after K verified guns, 0 = exhaust (default: 10)
+  --max-time <sec>           Time limit in seconds, 0 = unlimited (default: 0)
+  --threads <N>              Worker thread count (default: 1)
+  --gpu                      Enable CUDA GPU screening acceleration
+  --backend <cpu|gpu|auto>   Execution backend (default: cpu)
+  --progress-stream          Stream @lut/@golx/@record machine-readable progress to stderr
   --json <path>              Write JSON array (or JSONL if *.jsonl) to <path>
   -h, --help                 Show this help message
 )";
@@ -481,10 +573,12 @@ R"(Usage: golx verify [options] [pattern.rle]
 Options:
   --rule <R>                 Rule string (overrides RLE header rule if specified; default: B3/S23)
   --rle <file>               RLE pattern file ('-' or omitted = read stdin)
+  --gun                      Verify pattern as a periodic glider/spaceship gun
   --period <P>               Expected exact minimal period P (0 = auto-detect) (default: 0)
   --dx <X>                   Expected X displacement after P generations (default: 0)
   --dy <Y>                   Expected Y displacement after P generations (default: 0)
   --max-gen <G>              Max generations for auto-detect stabilization (default: 1024)
+  --progress-stream          Stream @lut/@golx machine-readable progress to stderr
   -h, --help                 Show this help message
 )";
 }
@@ -495,6 +589,7 @@ R"(Usage: golx rule-info [--rule <R>] [rule] [--json <path>]
 
 Options:
   --rule <R>                 Rule string: B/S, Hensel INT, MAP..., or 128-hex (default: B3/S23)
+  --progress-stream          Stream @lut/@golx machine-readable progress to stderr
   --json <path>              Optional JSON output path
   -h, --help                 Show this help message
 )";
@@ -509,6 +604,7 @@ Options:
   --threads <N>              Thread count for throughput micro-benchmark (default: 1)
   --soups <N>                Number of 64x64 soups for BatchGrid8x64 bench (default: 8192)
   --gens <G>                 Generations per soup in BatchGrid8x64 bench (default: 256)
+  --progress-stream          Stream @lut/@golx machine-readable progress to stderr
   -h, --help                 Show this help message
 )";
 }
@@ -522,6 +618,10 @@ int cmd_soup(int argc, char** argv) {
     std::string json_path;
     std::string out_path;
     SoupConfig cfg;
+    bool has_gpu_flag = false;
+    bool explicit_backend_cpu = false;
+    bool explicit_backend_gpu = false;
+    BackendPref backend_pref = BackendPref::Cpu;
 
     for (int i = 2; i < argc; ++i) {
         std::string arg = argv[i];
@@ -552,13 +652,44 @@ int cmd_soup(int argc, char** argv) {
         } else if (arg == "--allow-glider-peeling") {
             cfg.allow_glider_peeling = parse_bool01_arg(require_value(i, argc, argv, arg), arg);
         } else if (arg == "--gpu") {
+            has_gpu_flag = true;
             cfg.use_gpu = true;
+        } else if (arg == "--gpu-baseline") {
+            has_gpu_flag = true;
+            cfg.use_gpu = true;
+            cfg.use_baseline_cuda = true;
+        } else if (arg == "--backend") {
+            backend_pref = parse_backend_arg(require_value(i, argc, argv, arg), arg);
+            explicit_backend_cpu = (backend_pref == BackendPref::Cpu);
+            explicit_backend_gpu = (backend_pref == BackendPref::Gpu);
+        } else if (arg == "--progress-stream" || arg == "--stream-progress") {
+            desktop::enabled.store(true, std::memory_order_relaxed);
         } else if (arg == "--json") {
             json_path = require_value(i, argc, argv, arg);
         } else if (arg == "--out") {
             out_path = require_value(i, argc, argv, arg);
         } else {
             throw std::invalid_argument("Unknown option for 'soup': " + arg);
+        }
+    }
+
+    if ((has_gpu_flag || cfg.use_baseline_cuda) && explicit_backend_cpu) {
+        throw std::invalid_argument("Cannot combine --gpu/--gpu-baseline with --backend cpu");
+    }
+    if (backend_pref == BackendPref::Gpu || backend_pref == BackendPref::Auto) {
+        cfg.use_gpu = true;
+    }
+
+    const bool cuda_avail = cuda::is_cuda_available();
+    if (explicit_backend_gpu && !cuda_avail) {
+        std::cerr << "[golx] note: CUDA unavailable, falling back to CPU\n";
+    }
+    const char* eff_backend = "cpu";
+    if (cuda_avail && cfg.max_gen > 0) {
+        if (cfg.use_baseline_cuda) {
+            eff_backend = "gpu-baseline";
+        } else if (cfg.use_gpu) {
+            eff_backend = "gpu";
         }
     }
 
@@ -570,6 +701,7 @@ int cmd_soup(int argc, char** argv) {
     std::cout << "[golx soup] rule=" << res.rule
               << " sym=" << res.symmetry
               << " seed=" << res.seed
+              << " backend=" << eff_backend
               << " soups=" << res.soups_completed
               << " threads=" << cfg.threads
               << " elapsed=" << std::fixed << std::setprecision(4) << res.elapsed_sec << "s"
@@ -608,6 +740,8 @@ int cmd_soup(int argc, char** argv) {
 int cmd_ship(int argc, char** argv) {
     std::string rule_str = "B3/S23";
     std::string json_path;
+    std::string partial_out_path;
+    bool show_partials = false;
     std::vector<std::string> partial_files;
     ShipConfig cfg;
 
@@ -642,6 +776,14 @@ int cmd_ship(int argc, char** argv) {
             cfg.max_solutions = static_cast<size_t>(parse_u64_arg(require_value(i, argc, argv, arg), arg));
         } else if (arg == "--native-budget") {
             cfg.native_conflict_budget = parse_u64_arg(require_value(i, argc, argv, arg), arg);
+        } else if (arg == "--exhaustive-wide") {
+            cfg.exhaustive_wide = true;
+        } else if (arg == "--partial-out") {
+            partial_out_path = require_value(i, argc, argv, arg);
+        } else if (arg == "--show-partials") {
+            show_partials = true;
+        } else if (arg == "--progress-stream" || arg == "--stream-progress") {
+            desktop::enabled.store(true, std::memory_order_relaxed);
         } else if (arg == "--json") {
             json_path = require_value(i, argc, argv, arg);
         } else if (arg.size() > 1 && arg[0] == '-') {
@@ -678,6 +820,13 @@ int cmd_ship(int argc, char** argv) {
               << " cdcl=" << res.cdcl_escalations
               << " nogoods=" << res.nogood_hits
               << " exhausted=" << (res.exhausted ? "true" : "false") << "\n";
+    if ((res.records.empty() || show_partials) && res.best_partial_depth > 0) {
+        std::cout << "  best_partial_depth=" << res.best_partial_depth << "\n";
+    }
+    if (show_partials && !res.best_partial_rle.empty()) {
+        std::cout << res.best_partial_rle;
+        if (res.best_partial_rle.back() != '\n') std::cout << "\n";
+    }
 
     for (size_t i = 0; i < res.records.size(); ++i) {
         const auto& rec = res.records[i];
@@ -685,6 +834,14 @@ int cmd_ship(int argc, char** argv) {
                   << " p=" << rec.period
                   << " (" << rec.dx << "," << rec.dy << ")\n"
                   << rec.rle;
+    }
+
+    if (!partial_out_path.empty() && !res.best_partial_rle.empty()) {
+        if (ends_with_ci(partial_out_path, ".json") || ends_with_ci(partial_out_path, ".jsonl")) {
+            write_text_file(partial_out_path, serialize_ship_partial_json(res));
+        } else {
+            write_text_file(partial_out_path, res.best_partial_rle);
+        }
     }
 
     if (!json_path.empty()) {
@@ -706,6 +863,10 @@ int cmd_react(int argc, char** argv) {
     std::string catalysts_path;
     std::string json_path;
     bool has_input = false;
+    bool has_gpu_flag = false;
+    bool explicit_backend_cpu = false;
+    bool explicit_backend_gpu = false;
+    BackendPref backend_pref = BackendPref::Cpu;
     ReactConfig cfg;
 
     for (int i = 2; i < argc; ++i) {
@@ -765,11 +926,27 @@ int cmd_react(int argc, char** argv) {
             if (cfg.threads <= 0) throw std::invalid_argument("--threads must be > 0");
         } else if (arg == "--seed") {
             cfg.seed = parse_seed_u64(require_value(i, argc, argv, arg));
+        } else if (arg == "--gpu") {
+            has_gpu_flag = true;
+            cfg.use_gpu = true;
+        } else if (arg == "--backend") {
+            backend_pref = parse_backend_arg(require_value(i, argc, argv, arg), arg);
+            explicit_backend_cpu = (backend_pref == BackendPref::Cpu);
+            explicit_backend_gpu = (backend_pref == BackendPref::Gpu);
+        } else if (arg == "--progress-stream" || arg == "--stream-progress") {
+            desktop::enabled.store(true, std::memory_order_relaxed);
         } else if (arg == "--json") {
             json_path = require_value(i, argc, argv, arg);
         } else {
             throw std::invalid_argument("Unknown option for 'react': " + arg);
         }
+    }
+
+    if (has_gpu_flag && explicit_backend_cpu) {
+        throw std::invalid_argument("Cannot combine --gpu with --backend cpu");
+    }
+    if (backend_pref == BackendPref::Gpu || backend_pref == BackendPref::Auto) {
+        cfg.use_gpu = true;
     }
 
     if (has_input) {
@@ -817,6 +994,21 @@ int cmd_react(int argc, char** argv) {
         cfg.catalysts_text = read_file_or_stdin(catalysts_path);
     }
 
+    const bool cuda_avail = cuda::is_cuda_available();
+    const char* eff_backend = "cpu";
+    if (cfg.mode == ReactMode::Drifter) {
+        if (explicit_backend_gpu) {
+            std::cerr << "[golx] note: react --mode drifter executes on CPU\n";
+        }
+    } else {
+        if (explicit_backend_gpu && !cuda_avail) {
+            std::cerr << "[golx] note: CUDA unavailable, falling back to CPU\n";
+        }
+        if (cfg.use_gpu && cuda_avail) {
+            eff_backend = "gpu";
+        }
+    }
+
     const RuleSpec rule = parse_rule(rule_str);
     desktop::send_rule(rule);
     const CompiledRule compiled(rule);
@@ -833,6 +1025,7 @@ int cmd_react(int argc, char** argv) {
     const char* mode_name = (res.mode == ReactMode::Catalyst) ? "catalyst" : "drifter";
     std::cout << "[golx react] rule=" << res.rule
               << " mode=" << mode_name
+              << " backend=" << eff_backend
               << " threads=" << cfg.threads
               << " elapsed=" << std::fixed << std::setprecision(4) << res.elapsed_sec << "s\n";
     std::cout << "  outcomes=" << res.records.size()
@@ -855,6 +1048,169 @@ int cmd_react(int argc, char** argv) {
         const bool is_jsonl = ends_with_ci(json_path, ".jsonl");
         const std::string out = serialize_records_file(
             res.records, is_jsonl, [&](const SearchRecord& r) { return serialize_react_record_json(r, cfg); });
+        write_text_file(json_path, out);
+    }
+    return 0;
+}
+
+// =============================================================================
+// Subcommand: gun
+// =============================================================================
+
+int cmd_gun(int argc, char** argv) {
+    std::string rule_str = "B3/S23";
+    std::string input_path;
+    std::string catalysts_path;
+    std::string json_path;
+    bool has_input = false;
+    bool has_gpu_flag = false;
+    bool explicit_backend_cpu = false;
+    bool explicit_backend_gpu = false;
+    BackendPref backend_pref = BackendPref::Cpu;
+    GunConfig cfg;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+            print_gun_help();
+            return 0;
+        } else if (arg == "--rule") {
+            rule_str = require_value(i, argc, argv, arg);
+        } else if (arg == "--mode") {
+            std::string m = to_lower_copy(trim_copy(require_value(i, argc, argv, arg)));
+            if (m == "soup") {
+                cfg.mode = GunMode::Soup;
+            } else if (m == "reaction" || m == "react") {
+                cfg.mode = GunMode::Reaction;
+            } else {
+                throw std::invalid_argument("Unknown gun mode '" + m + "' (expected soup or reaction)");
+            }
+        } else if (arg == "-n" || arg == "--soups") {
+            cfg.soups = parse_u64_arg(require_value(i, argc, argv, arg), arg);
+        } else if (arg == "-s" || arg == "--seed") {
+            cfg.seed = require_value(i, argc, argv, arg);
+        } else if (arg == "--sym") {
+            cfg.symmetry = require_value(i, argc, argv, arg);
+        } else if (arg == "--size") {
+            auto [w, h] = parse_wxh_arg(require_value(i, argc, argv, arg), arg);
+            if (w < 1 || w > 48 || h < 1 || h > 48) {
+                throw std::invalid_argument("gun --size width and height must be in [1, 48]");
+            }
+            cfg.width = w;
+            cfg.height = h;
+        } else if (arg == "--density") {
+            cfg.density_pct = parse_int_arg(require_value(i, argc, argv, arg), arg);
+            if (cfg.density_pct < 1 || cfg.density_pct > 99) {
+                throw std::invalid_argument("gun --density must be in [1, 99]");
+            }
+        } else if (arg == "--use-hashsoup") {
+            cfg.use_hashsoup = parse_bool01_arg(require_value(i, argc, argv, arg), arg);
+        } else if (arg == "--input") {
+            input_path = require_value(i, argc, argv, arg);
+            has_input = true;
+        } else if (arg == "--catalysts") {
+            catalysts_path = require_value(i, argc, argv, arg);
+        } else if (arg == "--screen-gen") {
+            cfg.screen_gen = parse_int_arg(require_value(i, argc, argv, arg), arg);
+            if (cfg.screen_gen <= 0) throw std::invalid_argument("--screen-gen must be > 0");
+        } else if (arg == "--max-gen") {
+            cfg.max_gen = parse_int_arg(require_value(i, argc, argv, arg), arg);
+            if (cfg.max_gen <= 0) throw std::invalid_argument("--max-gen must be > 0");
+        } else if (arg == "--min-period") {
+            cfg.min_period = parse_int_arg(require_value(i, argc, argv, arg), arg);
+            if (cfg.min_period < 1) throw std::invalid_argument("--min-period must be >= 1");
+        } else if (arg == "--max-period") {
+            cfg.max_period = parse_int_arg(require_value(i, argc, argv, arg), arg);
+            if (cfg.max_period < 1) throw std::invalid_argument("--max-period must be >= 1");
+        } else if (arg == "--max-solutions") {
+            cfg.max_solutions = static_cast<size_t>(parse_u64_arg(require_value(i, argc, argv, arg), arg));
+        } else if (arg == "--max-time") {
+            cfg.max_time_sec = parse_double_arg(require_value(i, argc, argv, arg), arg);
+            if (cfg.max_time_sec < 0.0) throw std::invalid_argument("--max-time must be >= 0");
+        } else if (arg == "--threads") {
+            cfg.threads = parse_int_arg(require_value(i, argc, argv, arg), arg);
+            if (cfg.threads <= 0) throw std::invalid_argument("--threads must be > 0");
+        } else if (arg == "--gpu") {
+            has_gpu_flag = true;
+            cfg.use_gpu = true;
+        } else if (arg == "--backend") {
+            backend_pref = parse_backend_arg(require_value(i, argc, argv, arg), arg);
+            explicit_backend_cpu = (backend_pref == BackendPref::Cpu);
+            explicit_backend_gpu = (backend_pref == BackendPref::Gpu);
+        } else if (arg == "--progress-stream" || arg == "--stream-progress") {
+            desktop::enabled.store(true, std::memory_order_relaxed);
+        } else if (arg == "--json") {
+            json_path = require_value(i, argc, argv, arg);
+        } else {
+            throw std::invalid_argument("Unknown option for 'gun': " + arg);
+        }
+    }
+
+    if (has_gpu_flag && explicit_backend_cpu) {
+        throw std::invalid_argument("Cannot combine --gpu with --backend cpu");
+    }
+    if (backend_pref == BackendPref::Gpu || backend_pref == BackendPref::Auto) {
+        cfg.use_gpu = true;
+    }
+    if (cfg.max_period < cfg.min_period) {
+        throw std::invalid_argument("--max-period must be >= --min-period");
+    }
+
+    if (cfg.mode == GunMode::Reaction) {
+        if (!has_input) {
+            throw std::invalid_argument("'gun --mode reaction' requires --input <file.rle|->");
+        }
+        cfg.input_rle = read_file_or_stdin(input_path);
+        if (trim_copy(cfg.input_rle).empty()) {
+            throw std::runtime_error("Empty input RLE provided to 'golx gun --mode reaction'");
+        }
+    } else if (has_input) {
+        cfg.input_rle = read_file_or_stdin(input_path);
+    }
+
+    if (!catalysts_path.empty()) {
+        cfg.catalysts_rle = read_file_or_stdin(catalysts_path);
+    }
+
+    if (explicit_backend_gpu && !cuda::is_cuda_available()) {
+        std::cerr << "[golx] note: CUDA unavailable, falling back to CPU\n";
+    }
+
+    const RuleSpec rule = parse_rule(rule_str);
+    desktop::send_rule(rule);
+    const CompiledRule compiled(rule);
+    if (desktop::enabled.load(std::memory_order_relaxed)) {
+        desktop::serialize<GunRecord> = serialize_gun_record_json;
+    }
+    const GunResult res = run_gun_search(cfg, rule, compiled);
+
+    const char* mode_name = (res.mode == GunMode::Reaction) ? "reaction" : "soup";
+    std::cout << "[golx gun] rule=" << res.rule
+              << " mode=" << mode_name
+              << " backend=" << res.backend
+              << " threads=" << cfg.threads
+              << " tested=" << res.candidates_tested
+              << " screened=" << res.candidates_screened_in
+              << " elapsed=" << std::fixed << std::setprecision(4) << res.elapsed_sec << "s"
+              << " rate=" << std::setprecision(1) << res.candidates_per_sec << " cands/s\n";
+    std::cout << "  guns=" << res.records.size()
+              << " exhausted=" << (res.exhausted ? "true" : "false") << "\n";
+
+    for (size_t i = 0; i < res.records.size(); ++i) {
+        const auto& rec = res.records[i];
+        std::cout << "  [" << i << "] " << rec.apgcode
+                  << " p=" << rec.gun_period
+                  << " ship=" << rec.ship_apgcode
+                  << " ship_p=" << rec.ship_period
+                  << " (" << rec.ship_dx << "," << rec.ship_dy << ")"
+                  << " x" << rec.ships_per_cycle << "\n"
+                  << rec.rle;
+    }
+
+    if (!json_path.empty()) {
+        const bool is_jsonl = ends_with_ci(json_path, ".jsonl");
+        const std::string out = serialize_records_file(
+            res.records, is_jsonl, [](const GunRecord& r) { return serialize_gun_record_json(r); });
         write_text_file(json_path, out);
     }
     return 0;
@@ -927,6 +1283,7 @@ std::vector<std::pair<int, int>> step_exact_eval_lut(const std::vector<std::pair
 int cmd_verify(int argc, char** argv) {
     std::string rule_str = "B3/S23";
     bool rule_explicit = false;
+    bool gun_mode = false;
     std::string rle_path = "-";
     bool has_rle_arg = false;
     int expected_period = 0;
@@ -945,6 +1302,8 @@ int cmd_verify(int argc, char** argv) {
         } else if (arg == "--rle") {
             rle_path = require_value(i, argc, argv, arg);
             has_rle_arg = true;
+        } else if (arg == "--gun") {
+            gun_mode = true;
         } else if (arg == "--period") {
             expected_period = parse_int_arg(require_value(i, argc, argv, arg), arg);
             if (expected_period < 0) throw std::invalid_argument("--period must be >= 0");
@@ -955,6 +1314,8 @@ int cmd_verify(int argc, char** argv) {
         } else if (arg == "--max-gen") {
             max_gen = parse_int_arg(require_value(i, argc, argv, arg), arg);
             if (max_gen <= 0) throw std::invalid_argument("--max-gen must be > 0");
+        } else if (arg == "--progress-stream" || arg == "--stream-progress") {
+            desktop::enabled.store(true, std::memory_order_relaxed);
         } else if (arg.size() > 1 && arg[0] == '-') {
             throw std::invalid_argument("Unknown option for 'verify': " + arg);
         } else if (!has_rle_arg) {
@@ -1020,6 +1381,33 @@ int cmd_verify(int argc, char** argv) {
             std::cerr << "[golx verify] FAIL: Internal SparseTileGrid vs eval_lut mismatch at generation 1\n";
             return 1;
         }
+    }
+
+    if (gun_mode) {
+        GunRecord gun_rec;
+        const int gun_max_p = (expected_period > 0) ? expected_period : max_gen;
+        desktop::verifying = desktop::enabled.load(std::memory_order_relaxed);
+        const bool gun_ok = verify_gun_pattern(pat, rule, compiled, gun_rec, expected_period, gun_max_p);
+        desktop::verifying = false;
+        desktop::report("verify", true);
+        if (!gun_ok) {
+            std::cerr << "[golx verify] FAIL: Pattern is not a valid periodic glider/spaceship gun";
+            if (expected_period > 0) {
+                std::cerr << " with period=" << expected_period;
+            }
+            std::cerr << " under rule " << rule.canonical_name << "\n";
+            return 1;
+        }
+        std::cout << "[golx verify] OK gun rule=" << gun_rec.rule
+                  << " apgcode=" << gun_rec.apgcode
+                  << " gun_period=" << gun_rec.gun_period
+                  << " ship_period=" << gun_rec.ship_period
+                  << " ship_dx=" << gun_rec.ship_dx
+                  << " ship_dy=" << gun_rec.ship_dy
+                  << " ships_per_cycle=" << gun_rec.ships_per_cycle
+                  << " ship_apgcode=" << gun_rec.ship_apgcode
+                  << " core_pop=" << gun_rec.core_pop << "\n";
+        return 0;
     }
 
     if (expected_period > 0) {
@@ -1106,6 +1494,8 @@ int cmd_rule_info(int argc, char** argv) {
             return 0;
         } else if (arg == "--rule") {
             rule_str = require_value(i, argc, argv, arg);
+        } else if (arg == "--progress-stream" || arg == "--stream-progress") {
+            desktop::enabled.store(true, std::memory_order_relaxed);
         } else if (arg == "--json") {
             json_path = require_value(i, argc, argv, arg);
         } else if (arg.size() > 1 && arg[0] == '-') {
@@ -1211,6 +1601,8 @@ int cmd_bench(int argc, char** argv) {
         } else if (arg == "--gens") {
             gens = parse_int_arg(require_value(i, argc, argv, arg), arg);
             if (gens <= 0) throw std::invalid_argument("--gens must be > 0");
+        } else if (arg == "--progress-stream" || arg == "--stream-progress") {
+            desktop::enabled.store(true, std::memory_order_relaxed);
         } else {
             throw std::invalid_argument("Unknown option for 'bench': " + arg);
         }
@@ -1334,6 +1726,8 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    desktop::reset();
+
     try {
         if (sub == "soup") {
             return cmd_soup(argc, argv);
@@ -1341,6 +1735,8 @@ int main(int argc, char** argv) {
             return cmd_ship(argc, argv);
         } else if (sub == "react") {
             return cmd_react(argc, argv);
+        } else if (sub == "gun") {
+            return cmd_gun(argc, argv);
         } else if (sub == "verify") {
             return cmd_verify(argc, argv);
         } else if (sub == "rule-info") {

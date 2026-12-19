@@ -31,6 +31,7 @@ struct ShipConfig {
     double max_time_sec = 0.0;      // 0 = unlimited until solved/exhausted
     size_t max_solutions = 1;       // 0 = exhaust all up to max_width
     uint64_t native_conflict_budget = 256;
+    bool exhaustive_wide = false;
     std::vector<Pattern2D> initial_partials;
 };
 

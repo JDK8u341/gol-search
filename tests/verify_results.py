@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 # ---------------------------------------------------------------------------
@@ -1372,13 +1373,208 @@ def verify_soup_json(
     return True, f"OK soup rule={rule_str} soups={soups} unique_codes={len(census)} verified_samples={len(sample_indices)}"
 
 
+def verify_gun_record(rec: dict, default_rule: str = "B3/S23") -> Tuple[bool, str]:
+    """
+    Independently verify a glider/spaceship gun record per SPEC §5.1:
+      - Non-B0 rule, valid RLE, non-empty core C_0, gun_period >= 1, ship_period >= 1, (dx, dy) != (0, 0)
+      - |G_t| > 0 for all 1 <= t <= 3 * P_g
+      - Core preservation C_0 <= G_{k*P_g} with Chebyshev halo > 2 for k in {1, 2, 3}
+      - Exact minimality predicate for 1 <= t < P_g
+      - Every Moore-halo (<= 2) component of S_1 = G_{P_g} \\ C_0 is a pure periodic spaceship
+        with outward forward clearance and pairwise multi-ship separation
+      - Exact stream additivity: (G_{2*P_g} \\ C_0) \\ F^{P_g}(S_1) == S_1
+      - 3-cycle exactness: G_{3*P_g} \\ C_0 == F^{2*P_g}(S_1) |_| F^{P_g}(S_1) |_| S_1
+    """
+    rle = rec.get("rle")
+    if not rle:
+        return False, "Missing 'rle' in gun record"
+
+    c0, rle_rule, _ = parse_rle(rle)
+    if not c0:
+        return False, "Empty core pattern in gun record"
+
+    effective_rule = rec.get("rule") or rle_rule or default_rule
+    lut, _, _ = parse_rule(effective_rule)
+    if lut[0] != 0:
+        return False, "B0 rules (lut[0]==1) are unsupported in gun verification"
+
+    pg = int(rec.get("gun_period", 0))
+    if pg < 1:
+        return False, f"Invalid gun_period={pg}"
+
+    rec_sp = int(rec.get("ship_period", 0))
+    rec_dx = int(rec.get("ship_dx", 0))
+    rec_dy = int(rec.get("ship_dy", 0))
+    if rec_sp < 1:
+        return False, f"Invalid ship_period={rec_sp}"
+    if rec_dx == 0 and rec_dy == 0:
+        return False, "Gun record has zero ship displacement (ship_dx=0, ship_dy=0)"
+
+    if rec.get("core_pop") is not None and int(rec["core_pop"]) != len(c0):
+        return False, f"core_pop mismatch: reported {rec['core_pop']}, actual {len(c0)}"
+    if rec.get("emission_period") is not None and int(rec["emission_period"]) != pg:
+        return False, f"emission_period mismatch: reported {rec['emission_period']}, gun_period={pg}"
+
+    halo2_only: Set[Cell] = set()
+    for cx, cy in c0:
+        for dy in range(-2, 3):
+            for dx in range(-2, 3):
+                nb = (cx + dx, cy + dy)
+                if nb not in c0:
+                    halo2_only.add(nb)
+
+    ok_1 = [False] * (3 * pg + 1)
+    ok_2 = [False] * (3 * pg + 1)
+    g1: Cells = frozenset()
+    g2: Cells = frozenset()
+    g3: Cells = frozenset()
+
+    cur: Cells = c0
+    for t in range(1, 3 * pg + 1):
+        cur = step(cur, lut)
+        if not cur:
+            return False, f"Pattern died at generation {t} <= 3*P_g={3 * pg}"
+        has_core = c0.issubset(cur) and cur.isdisjoint(halo2_only)
+        ok_2[t] = has_core
+        ok_1[t] = has_core and (len(cur) > len(c0))
+        if t == pg:
+            g1 = cur
+        elif t == 2 * pg:
+            g2 = cur
+        elif t == 3 * pg:
+            g3 = cur
+
+    for k, flag in ((1, ok_2[pg]), (2, ok_2[2 * pg]), (3, ok_2[3 * pg])):
+        if not flag:
+            return False, f"Core C_0 not preserved with Chebyshev halo > 2 at k={k} (t={k * pg})"
+
+    for t in range(1, pg):
+        if ok_1[t] and ok_2[2 * t]:
+            return False, f"Gun period P_g={pg} is not minimal (violated at t={t})"
+
+    s1 = g1 - c0
+    s2 = g2 - c0
+    s3 = g3 - c0
+    if not s1 or not s2 or not s3:
+        return False, "Empty emitted ship stream S_k = G_{k*P_g} \\ C_0"
+
+    comps = moore_halo_components(s1)
+    if not comps:
+        return False, "No emitted components in S_1"
+    comps.sort(key=lambda c: (min(y for _, y in c), min(x for x, _ in c)))
+
+    cx0 = min(x for x, _ in c0)
+    cx1 = max(x for x, _ in c0)
+    cy0 = min(y for _, y in c0)
+    cy1 = max(y for _, y in c0)
+
+    def _clears_forward(ax0: int, ax1: int, ay0: int, ay1: int, vx: int, vy: int) -> bool:
+        return (
+            (vx > 0 and ax0 > cx1 + 2)
+            or (vx < 0 and ax1 < cx0 - 2)
+            or (vy > 0 and ay0 > cy1 + 2)
+            or (vy < 0 and ay1 < cy0 - 2)
+        )
+
+    ships: List[Tuple[int, int, int, int, int, int, int]] = []
+    for idx_c, comp in enumerate(comps):
+        sres = detect_period_and_shift(comp, lut, max_period=1024)
+        if sres is None:
+            return False, f"Emitted component #{idx_c} is not a pure periodic spaceship"
+        p_s, dx_s, dy_s = sres
+        if dx_s == 0 and dy_s == 0:
+            return False, f"Emitted component #{idx_c} is stationary (not a spaceship)"
+
+        sx0 = min(x for x, _ in comp)
+        sx1 = max(x for x, _ in comp)
+        sy0 = min(y for _, y in comp)
+        sy1 = max(y for _, y in comp)
+
+        if not _clears_forward(sx0, sx1, sy0, sy1, dx_s, dy_s):
+            fcur = advance(comp, lut, 2 * pg)
+            if not fcur:
+                return False, f"Emitted spaceship #{idx_c} vanished before k=3"
+            clears_k3 = True
+            for ph in range(p_s):
+                if ph > 0:
+                    fcur = step(fcur, lut)
+                    if not fcur:
+                        clears_k3 = False
+                        break
+                fx0 = min(x for x, _ in fcur)
+                fx1 = max(x for x, _ in fcur)
+                fy0 = min(y for _, y in fcur)
+                fy1 = max(y for _, y in fcur)
+                if not _clears_forward(fx0, fx1, fy0, fy1, dx_s, dy_s):
+                    clears_k3 = False
+                    break
+            if not clears_k3:
+                return False, (
+                    f"Emitted spaceship #{idx_c} does not point strictly outward from core bbox "
+                    f"(dx={dx_s}, dy={dy_s})"
+                )
+
+        ships.append((sx0, sx1, sy0, sy1, p_s, dx_s, dy_s))
+
+    # Pairwise multi-ship separation check (m > 1)
+    for i in range(len(ships)):
+        ax0, ax1, ay0, ay1, ap, adx, ady = ships[i]
+        for j in range(i + 1, len(ships)):
+            bx0, bx1, by0, by1, bp, bdx, bdy = ships[j]
+            rdx = adx * bp - bdx * ap
+            rdy = ady * bp - bdy * ap
+            if rdx == 0 and rdy == 0:
+                continue
+            sep = (
+                (rdx > 0 and ax0 > bx1 + 3)
+                or (rdx < 0 and ax1 < bx0 - 3)
+                or (rdy > 0 and ay0 > by1 + 3)
+                or (rdy < 0 and ay1 < by0 - 3)
+            )
+            if not sep:
+                return False, f"Multi-ship relative velocity separation failed between ships {i} and {j}"
+
+    if rec.get("ships_per_cycle") is not None and int(rec["ships_per_cycle"]) != len(ships):
+        return False, f"ships_per_cycle mismatch: reported {rec['ships_per_cycle']}, actual {len(ships)}"
+
+    if (ships[0][4], ships[0][5], ships[0][6]) != (rec_sp, rec_dx, rec_dy):
+        return False, (
+            f"Reported ship velocity/period mismatch: reported p={rec_sp} ({rec_dx},{rec_dy}), "
+            f"actual p={ships[0][4]} ({ships[0][5]},{ships[0][6]})"
+        )
+
+    # Stream additivity & 3-cycle exactness
+    f_p1 = advance(s1, lut, pg)
+    f_p2 = advance(f_p1, lut, pg)
+    if len(f_p1) != len(s1) or len(f_p2) != len(s1):
+        return False, "Emitted stream changed population during free flight"
+    if not f_p1.isdisjoint(c0) or not f_p1.isdisjoint(halo2_only):
+        return False, "Stream F^{P_g}(S_1) overlaps core C_0 or its 2-cell halo"
+    if not f_p2.isdisjoint(c0) or not f_p2.isdisjoint(halo2_only):
+        return False, "Stream F^{2*P_g}(S_1) overlaps core C_0 or its 2-cell halo"
+    if not f_p1.issubset(s2) or (s2 - f_p1) != s1:
+        return False, "Stream additivity failed: (G_{2*P_g} \\ C_0) \\ F^{P_g}(S_1) != S_1"
+    if not s1.isdisjoint(f_p1) or not s1.isdisjoint(f_p2) or not f_p1.isdisjoint(f_p2):
+        return False, "Stream disjointness failed at 3*P_g"
+    if s3 != (f_p2 | f_p1 | s1):
+        return False, "3-cycle exactness failed: G_{3*P_g} \\ C_0 != F^{2*P_g}(S_1) | F^{P_g}(S_1) | S_1"
+
+    return True, (
+        f"OK gun p={pg} ships={len(ships)} ship_p={ships[0][4]} "
+        f"({ships[0][5]},{ships[0][6]}) pop={len(c0)}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # 7. Git Cleanliness & Bilingual (.md EN + CJK) Repository Check
 # ---------------------------------------------------------------------------
 
 def check_repo(repo_root: Path) -> Tuple[bool, List[str]]:
     errors: List[str] = []
-    # 1. Check git status cleanliness (no untracked non-ignored files)
+    if (repo_root / "desktop").exists():
+        errors.append("Forbidden 'desktop/' directory exists in repository root")
+
+    # 1. Check git status cleanliness (no untracked non-ignored files, no desktop/ paths)
     st = subprocess.run(
         ["git", "-C", str(repo_root), "status", "--porcelain"],
         capture_output=True,
@@ -1393,8 +1589,20 @@ def check_repo(repo_root: Path) -> Tuple[bool, List[str]]:
     if untracked:
         errors.append(f"Untracked non-ignored files in git status: {untracked}")
 
-    # 2. Check ALL Git-tracked .md files have paired English (<base>.md) and
-    #    Simplified Chinese (<base>.zh-CN.md) counterparts (or inline bilingual fallback).
+    for ln in st.stdout.splitlines():
+        if len(ln) <= 3:
+            continue
+        p = ln[3:].strip().strip('"').replace("\\", "/")
+        if " -> " in p:
+            parts = [x.strip().strip('"') for x in p.split(" -> ")]
+        else:
+            parts = [p]
+        for path_item in parts:
+            if path_item == "desktop" or path_item.startswith("desktop/"):
+                errors.append(f"Forbidden 'desktop/' path in git status: {path_item}")
+
+    # 2. Check ALL Git-tracked .md files have strictly paired English (<base>.md) and
+    #    Simplified Chinese (<base>.zh-CN.md) counterparts (no inline-only fallback).
     ls = subprocess.run(
         ["git", "-C", str(repo_root), "ls-files", "*.md", "**/*.md"],
         capture_output=True,
@@ -1414,9 +1622,11 @@ def check_repo(repo_root: Path) -> Tuple[bool, List[str]]:
         check=False,
     )
     if ls_all.returncode == 0:
-        md_files = sorted(
-            set(ln.strip() for ln in ls_all.stdout.splitlines() if ln.strip().lower().endswith(".md"))
-        )
+        tracked_all = [ln.strip() for ln in ls_all.stdout.splitlines() if ln.strip()]
+        desktop_tracked = [p for p in tracked_all if p == "desktop" or p.startswith("desktop/")]
+        if desktop_tracked:
+            errors.append(f"Forbidden tracked 'desktop/' files in git index: {desktop_tracked}")
+        md_files = sorted(set(p for p in tracked_all if p.lower().endswith(".md")))
 
     md_set = set(md_files)
     cjk_re = re.compile(r"[\u4e00-\u9fff]")
@@ -1440,13 +1650,12 @@ def check_repo(repo_root: Path) -> Tuple[bool, List[str]]:
                 errors.append(f"Chinese markdown '{rel}' contains no CJK text")
         else:
             zh_counterpart = rel[:-3] + ".zh-CN.md"
-            if zh_counterpart in md_set:
-                if not has_en:
-                    errors.append(f"English markdown '{rel}' contains no English text")
-            elif not (has_cjk and has_en):
+            if zh_counterpart not in md_set:
                 errors.append(
-                    f"Tracked markdown '{rel}' has neither a paired '{zh_counterpart}' nor inline EN+ZH text"
+                    f"English markdown '{rel}' is missing paired Simplified Chinese counterpart '{zh_counterpart}'"
                 )
+            if not has_en:
+                errors.append(f"English markdown '{rel}' contains no English text")
 
     return len(errors) == 0, errors
 
@@ -1456,7 +1665,7 @@ def check_repo(repo_root: Path) -> Tuple[bool, List[str]]:
 # ---------------------------------------------------------------------------
 
 def run_self_test() -> int:
-    print("[self-test] 1/5 Testing rule parsers (B/S, all 102 Hensel INT classes, Golly MAP, 128-hex)...")
+    print("[self-test] 1/6 Testing rule parsers (B/S, all 102 Hensel INT classes, Golly MAP, 128-hex)...")
     lut_bs, sym_bs, _ = parse_rule("B3/S23")
     lut_bs_lower, _, _ = parse_rule("b3s23")
     assert lut_bs == lut_bs_lower, "B3/S23 != b3s23"
@@ -1517,7 +1726,7 @@ def run_self_test() -> int:
     assert lut_asym == tuple(asym_lut)
     assert not sym_asym["is_isotropic"] and not sym_asym["rot90"]
 
-    print("[self-test] 2/5 Simulating B3/S23 & INT (tlife) classic patterns...")
+    print("[self-test] 2/6 Simulating B3/S23 & INT (tlife) classic patterns...")
     # Blinker (p=2)
     blinker, _, _ = parse_rle("3o!")
     assert advance(blinker, lut_bs, 1) != blinker
@@ -1552,7 +1761,7 @@ def run_self_test() -> int:
     assert detect_period_and_shift(tlife_osc, lut_tlife) == (4, 0, 0)
     assert detect_period_and_shift(tlife_osc, lut_bs) != (4, 0, 0)
 
-    print("[self-test] 3/5 Testing Catagolue hashsoup + Moore halo separation + apgcode...")
+    print("[self-test] 3/6 Testing Catagolue hashsoup + Moore halo separation + apgcode...")
     soup_c1 = hashsoup("k_test0", "C1")
     assert len(soup_c1) > 50
     assert all(8 <= x <= 23 and 8 <= y <= 23 for x, y in soup_c1)
@@ -1579,7 +1788,7 @@ def run_self_test() -> int:
         assert dec is not None
         assert encode_apgcode(dec, lut_bs, sym_bs) == code
 
-    print("[self-test] 4/5 Testing ship / react (drifter + catalyst) / soup verifiers (positive & negative)...")
+    print("[self-test] 4/6 Testing ship / react (drifter + catalyst) / soup verifiers (positive & negative)...")
     ok, msg = verify_ship_record({"type": "ship", "rule": "B3/S23", "period": 4, "dx": 1, "dy": 1, "rle": "bo$2bo$3o!"})
     assert ok, msg
     bad_ok, _ = verify_ship_record({"type": "ship", "rule": "B3/S23", "period": 4, "dx": 2, "dy": 1, "rle": "bo$2bo$3o!"})
@@ -1674,7 +1883,7 @@ def run_self_test() -> int:
     })
     assert not bad_cat_shape, "Verifier failed to catch catalyst shape mismatch"
 
-    print("[self-test] 5/5 Testing end-to-end soup census verification...")
+    print("[self-test] 5/6 Testing end-to-end soup census verification...")
     sample_seed = "selftest_"
     sample_indices = [0, 1, 2]
     agg: Dict[str, int] = defaultdict(int)
@@ -1697,7 +1906,259 @@ def run_self_test() -> int:
     })
     assert ok, msg
 
+    print("[self-test] 6/6 Testing glider gun verifier (positive & negative)...")
+    gosper_rle = (
+        "24bo11b$22bobo11b$12b2o6b2o12b2o$11bo3bo4b2o12b2o$"
+        "2o8bo5bo3b2o14b$2o8bo3bob2o4bobo11b$10bo5bo7bo11b$11bo3bo20b$12b2o!"
+    )
+    ok_gun, msg_gun = verify_gun_record({
+        "type": "gun",
+        "rule": "B3/S23",
+        "gun_period": 30,
+        "emission_period": 30,
+        "ship_period": 4,
+        "ship_dx": 1,
+        "ship_dy": 1,
+        "ships_per_cycle": 1,
+        "core_pop": 36,
+        "rle": gosper_rle,
+    })
+    assert ok_gun, msg_gun
+
+    # Negative: non-minimal gun_period (60 instead of 30 on Gosper gun)
+    bad_gun_min, _ = verify_gun_record({
+        "type": "gun",
+        "rule": "B3/S23",
+        "gun_period": 60,
+        "ship_period": 4,
+        "ship_dx": 1,
+        "ship_dy": 1,
+        "rle": gosper_rle,
+    })
+    assert not bad_gun_min, "Gun verifier failed to reject non-minimal gun_period=60"
+
+    # Negative: blinker + escaping glider (core is not preserved)
+    bad_gun_bg, _ = verify_gun_record({
+        "type": "gun",
+        "rule": "B3/S23",
+        "gun_period": 4,
+        "ship_period": 4,
+        "ship_dx": 1,
+        "ship_dy": 1,
+        "rle": "3o$10b$10b$10b$10b$10bo$11bo$9b3o!",
+    })
+    assert not bad_gun_bg, "Gun verifier failed to reject blinker+glider non-gun"
+
+    # Negative: B0 rule rejection
+    bad_gun_b0, _ = verify_gun_record({
+        "type": "gun",
+        "rule": "B03/S23",
+        "gun_period": 30,
+        "ship_period": 4,
+        "ship_dx": 1,
+        "ship_dy": 1,
+        "rle": gosper_rle,
+    })
+    assert not bad_gun_b0, "Gun verifier failed to reject B0 rule"
+
+    # Negative: wrong ship velocity reported
+    bad_gun_vel, _ = verify_gun_record({
+        "type": "gun",
+        "rule": "B3/S23",
+        "gun_period": 30,
+        "ship_period": 4,
+        "ship_dx": -1,
+        "ship_dy": 1,
+        "rle": gosper_rle,
+    })
+    assert not bad_gun_vel, "Gun verifier failed to reject wrong ship_dx"
+
+    # Negative: colliding / non-separating multi-ship stream (two inward-facing Gosper guns)
+    gosper_cells, _, _ = parse_rle(gosper_rle)
+    gosper_rot180 = translate_cells(frozenset((-x, -y) for x, y in gosper_cells), 95, 65)
+    colliding_guns = gosper_cells | gosper_rot180
+    bad_gun_collide, _ = verify_gun_record({
+        "type": "gun",
+        "rule": "B3/S23",
+        "gun_period": 30,
+        "ship_period": 4,
+        "ship_dx": 1,
+        "ship_dy": 1,
+        "ships_per_cycle": 2,
+        "rle": to_simple_rle(colliding_guns),
+    })
+    assert not bad_gun_collide, "Gun verifier failed to reject colliding multi-ship gun streams"
+
+    # Negative: non-additive / blocked stream (Gosper gun + stationary block intercepting glider at k=3)
+    intercepted_gun = gosper_cells | translate_cells(b1, 35, 21)
+    bad_gun_nonadd, _ = verify_gun_record({
+        "type": "gun",
+        "rule": "B3/S23",
+        "gun_period": 30,
+        "ship_period": 4,
+        "ship_dx": 1,
+        "ship_dy": 1,
+        "rle": to_simple_rle(intercepted_gun),
+    })
+    assert not bad_gun_nonadd, "Gun verifier failed to reject intercepted / non-additive gun"
+
     print("[self-test] ALL CHECKS PASSED (100%).")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 8b. Streaming Protocol Subprocess Tests (--test-streaming --golx <path>)
+# ---------------------------------------------------------------------------
+
+def run_streaming_tests(golx_path: Path) -> int:
+    if not golx_path.exists():
+        print(f"[test-streaming] FAIL: golx binary not found: {golx_path}", file=sys.stderr)
+        return 2
+
+    lut_re = re.compile(r"^@lut [01]{512}$")
+    golx_re = re.compile(r"^@golx (\S+) (\d+) (\d+)$")
+
+    def run_cmd(args: List[str], env_progress: Optional[str] = None, stdin_text: Optional[str] = None):
+        env = os.environ.copy()
+        if env_progress is None:
+            env.pop("GOL_DESKTOP_PROGRESS", None)
+        else:
+            env["GOL_DESKTOP_PROGRESS"] = env_progress
+        return subprocess.run(
+            [str(golx_path)] + args,
+            input=stdin_text,
+            text=True,
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+
+    def assert_silent_stream(proc: subprocess.CompletedProcess, label: str) -> None:
+        if proc.returncode != 0:
+            raise AssertionError(f"{label} failed with rc={proc.returncode}: {proc.stderr}")
+        for ln in proc.stderr.splitlines():
+            s = ln.rstrip("\r")
+            if "@lut" in s or "@golx" in s or "@record" in s:
+                raise AssertionError(f"{label} emitted unexpected streaming line when disabled/help: {s}")
+
+    def validate_stream(
+        proc: subprocess.CompletedProcess,
+        label: str,
+        expected_phases: Set[str],
+        record_mode: Optional[str] = None,
+        expect_records: bool = False,
+        default_rule: str = "B3/S23",
+    ) -> None:
+        if proc.returncode != 0:
+            raise AssertionError(f"{label} failed with rc={proc.returncode}:\n{proc.stderr}")
+        luts: List[str] = []
+        phases_seen: Set[str] = set()
+        last_by_phase: Dict[str, Tuple[int, int]] = {}
+        recs: List[dict] = []
+
+        for raw in proc.stderr.splitlines():
+            ln = raw.rstrip("\r")
+            if not ln:
+                continue
+            if "@lut" in ln and not ln.startswith("@lut "):
+                raise AssertionError(f"{label}: torn/interleaved @lut line: {ln!r}")
+            if "@golx" in ln and not ln.startswith("@golx "):
+                raise AssertionError(f"{label}: torn/interleaved @golx line: {ln!r}")
+            if "@record" in ln and not ln.startswith("@record "):
+                raise AssertionError(f"{label}: torn/interleaved @record line: {ln!r}")
+
+            if ln.startswith("@lut "):
+                if not lut_re.match(ln):
+                    raise AssertionError(f"{label}: invalid @lut format: {ln[:40]!r} (len={len(ln)})")
+                luts.append(ln[5:])
+            elif ln.startswith("@golx "):
+                m = golx_re.match(ln)
+                if not m:
+                    raise AssertionError(f"{label}: invalid @golx format: {ln!r}")
+                ph, d, n = m.group(1), int(m.group(2)), int(m.group(3))
+                phases_seen.add(ph)
+                prev_d, prev_n = last_by_phase.get(ph, (0, 0))
+                if d < prev_d or n < prev_n:
+                    raise AssertionError(
+                        f"{label}: non-monotonic @golx {ph}: ({d},{n}) < ({prev_d},{prev_n})"
+                    )
+                last_by_phase[ph] = (d, n)
+            elif ln.startswith("@record "):
+                try:
+                    rec = json.loads(ln[8:])
+                except Exception as exc:
+                    raise AssertionError(f"{label}: invalid @record JSON: {exc}: {ln!r}") from exc
+                recs.append(rec)
+                if record_mode == "ship":
+                    ok, msg = verify_ship_record(rec, default_rule=default_rule)
+                elif record_mode == "react":
+                    ok, msg = verify_react_record(rec, default_rule=default_rule, force_catalyst=True)
+                elif record_mode == "gun":
+                    ok, msg = verify_gun_record(rec, default_rule=default_rule)
+                else:
+                    ok, msg = False, f"Unexpected @record in mode {record_mode}"
+                if not ok:
+                    raise AssertionError(f"{label}: @record failed independent verification: {msg}")
+
+        if not luts:
+            raise AssertionError(f"{label}: missing @lut line")
+        if not expected_phases.issubset(phases_seen):
+            raise AssertionError(f"{label}: expected phases {expected_phases}, got {phases_seen}")
+        if expect_records and not recs:
+            raise AssertionError(f"{label}: expected at least one @record line")
+
+    print(f"[test-streaming] Testing golx binary: {golx_path}")
+
+    # 1. Silent baseline checks
+    assert_silent_stream(run_cmd(["rule-info", "--rule", "B3/S23"], env_progress="0"), "GOL_DESKTOP_PROGRESS=0")
+    assert_silent_stream(run_cmd(["--help"], env_progress="1"), "--help with env=1")
+    assert_silent_stream(run_cmd(["ship", "--help", "--progress-stream"], env_progress=None), "ship --help --progress-stream")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tp = Path(tmpdir)
+        glider_p = tp / "glider.rle"
+        eater1_p = tp / "eater1.rle"
+        block_p = tp / "block.rle"
+        gosper_inc_p = tp / "gosper_inc.rle"
+        gosper_p = tp / "gosper.rle"
+
+        glider_rle = "x = 3, y = 3, rule = B3/S23\nbo$2bo$3o!\n"
+        glider_p.write_text(glider_rle, encoding="utf-8")
+        eater1_p.write_text("x = 4, y = 4, rule = B3/S23\n2o$obo$2bo$2b2o!\n", encoding="utf-8")
+        block_p.write_text("x = 2, y = 2, rule = B3/S23\n2o$2o!\n", encoding="utf-8")
+        gosper_inc_p.write_text(
+            "x = 25, y = 9, rule = B3/S23\n"
+            "24bo$22bobo$12b2o6b2o$11bo3bo4b2o$2o8bo5bo3b2o$2o8bo3bob2o4bobo$"
+            "10bo5bo7bo$11bo3bo$12b2o!\n",
+            encoding="utf-8",
+        )
+        gosper_rle = (
+            "x = 36, y = 9, rule = B3/S23\n"
+            "24bo11b$22bobo11b$12b2o6b2o12b2o$11bo3bo4b2o12b2o$"
+            "2o8bo5bo3b2o14b$2o8bo3bob2o4bobo11b$10bo5bo7bo11b$11bo3bo20b$12b2o!\n"
+        )
+        gosper_p.write_text(gosper_rle, encoding="utf-8")
+
+        cases = [
+            ("rule-info", ["rule-info", "--rule", "B3/S23"], {"rule"}, None, False, None),
+            ("soup_cpu", ["soup", "--rule", "B3/S23", "--soups", "200", "--seed", "stream_s_", "--threads", "2"], {"soups"}, None, False, None),
+            ("soup_gpu", ["soup", "--rule", "B3/S23", "--soups", "200", "--seed", "stream_s_", "--threads", "2", "--gpu"], {"soups"}, None, False, None),
+            ("ship_exwide", ["ship", "--velocity", "c/4d", "--width", "3", "--max-width", "5", "--max-solutions", "1", "--exhaustive-wide"], {"search"}, "ship", True, None),
+            ("react_cat", ["react", "--mode", "catalyst", "--rule", "B3/S23", "--input", str(glider_p), "--catalysts", str(eater1_p), "--max-gen", "40", "--max-restore-gen", "40", "--max-outcomes", "2"], {"search"}, "react", True, None),
+            ("gun_react_cpu", ["gun", "--mode", "reaction", "--rule", "B3/S23", "--input", str(gosper_inc_p), "--catalysts", str(block_p), "--max-gen", "1024", "--max-solutions", "1"], {"search"}, "gun", True, None),
+            ("gun_react_gpu", ["gun", "--mode", "reaction", "--rule", "B3/S23", "--input", str(gosper_inc_p), "--catalysts", str(block_p), "--max-gen", "1024", "--max-solutions", "1", "--gpu"], {"search"}, "gun", True, None),
+            ("verify_ship", ["verify", "--rule", "B3/S23", "--period", "4", "--dx", "1", "--dy", "1", "--rle", "-"], {"verify"}, None, False, glider_rle),
+            ("verify_gun", ["verify", "--gun", "--rule", "B3/S23", "--rle", str(gosper_p)], {"verify"}, None, False, None),
+        ]
+
+        for name, cmd_args, phases, rec_mode, need_rec, stdin_txt in cases:
+            p_env = run_cmd(cmd_args, env_progress="1", stdin_text=stdin_txt)
+            validate_stream(p_env, f"{name}[env]", phases, record_mode=rec_mode, expect_records=need_rec)
+
+            p_flag = run_cmd(cmd_args + ["--progress-stream"], env_progress=None, stdin_text=stdin_txt)
+            validate_stream(p_flag, f"{name}[flag]", phases, record_mode=rec_mode, expect_records=need_rec)
+
+    print("[test-streaming] ALL STREAMING PROTOCOL CHECKS PASSED (100%).")
     return 0
 
 
@@ -1709,14 +2170,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Independent Python verifier for golx outputs and repo hygiene.")
     parser.add_argument("--self-test", action="store_true", help="Run independent self-tests")
     parser.add_argument("--check-repo", action="store_true", help="Check git status and bilingual EN/ZH .md docs")
+    parser.add_argument("--test-streaming", action="store_true", help="Test @lut/@golx/@record streaming protocol on golx")
+    parser.add_argument("--golx", help="Path to golx executable (for --test-streaming)")
     parser.add_argument("--repo", default=str(Path(__file__).resolve().parent.parent), help="Repository root path")
-    parser.add_argument("--mode", choices=["ship", "react", "soup", "auto"], help="Verification mode")
+    parser.add_argument("--mode", choices=["ship", "react", "soup", "gun", "auto"], help="Verification mode")
     parser.add_argument("--input", help="Input JSON, JSONL, or RLE file")
     parser.add_argument("--rule", default="B3/S23", help="Fallback rule string")
     parser.add_argument("--catalyst", action="store_true", help="Enforce catalyst restoration checks in react mode")
     parser.add_argument("--strict-complete", action="store_true", help="Fail if any react record has completed=false")
     parser.add_argument("--max-samples", type=int, default=None, help="Limit re-simulated soup samples")
-    parser.add_argument("subcommand", nargs="?", choices=["ship", "react", "soup", "verify"], help="Optional subcommand")
+    parser.add_argument("subcommand", nargs="?", choices=["ship", "react", "soup", "gun", "verify"], help="Optional subcommand")
 
     args = parser.parse_args(argv)
 
@@ -1724,7 +2187,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rc = run_self_test()
         if rc != 0:
             return rc
-        if not args.check_repo and not args.input:
+        if not args.check_repo and not args.test_streaming and not args.input:
             return 0
 
     if args.check_repo:
@@ -1733,13 +2196,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for e in errs:
                 print(f"[check-repo] FAIL: {e}", file=sys.stderr)
             return 1
-        print("[check-repo] PASS: git status clean and all tracked .md files are bilingual (EN+ZH).")
+        print("[check-repo] PASS: git status clean and all tracked .md files are strictly paired EN+ZH.")
+        if not args.test_streaming and not args.input:
+            return 0
+
+    if args.test_streaming:
+        golx_path: Optional[Path] = Path(args.golx) if args.golx else None
+        if golx_path is None:
+            repo_p = Path(args.repo)
+            for cand in ("build_win/golx.exe", "build_win_cpu/golx.exe", "build/golx", "build_cpu/golx"):
+                if (repo_p / cand).exists():
+                    golx_path = repo_p / cand
+                    break
+        if golx_path is None:
+            print("[test-streaming] FAIL: specify --golx <path> to golx executable", file=sys.stderr)
+            return 2
+        rc = run_streaming_tests(golx_path)
+        if rc != 0:
+            return rc
         if not args.input:
             return 0
 
     mode = args.mode or args.subcommand
     if not args.input:
-        if not args.self_test and not args.check_repo:
+        if not args.self_test and not args.check_repo and not args.test_streaming:
             parser.print_help()
             return 2
         return 0
@@ -1764,6 +2244,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             rtype = str(rec.get("type", "")).lower()
             if rtype == "census" or "census" in rec:
                 rec_mode = "soup"
+            elif rtype == "gun" or ("gun_period" in rec and "ship_period" in rec):
+                rec_mode = "gun"
             elif rtype == "ship" or ("dx" in rec and "dy" in rec and "period" in rec and int(rec.get("period", 0)) > 0 and (rec.get("dx", 0) != 0 or rec.get("dy", 0) != 0)):
                 rec_mode = "ship"
             else:
@@ -1780,6 +2262,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         elif rec_mode == "soup":
             ok, msg = verify_soup_json(rec, default_rule=args.rule, max_samples=args.max_samples)
+        elif rec_mode == "gun":
+            ok, msg = verify_gun_record(rec, default_rule=args.rule)
         else:
             ok, msg = False, f"Unknown mode: {rec_mode}"
 

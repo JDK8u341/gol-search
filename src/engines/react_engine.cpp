@@ -28,6 +28,9 @@
 #include "golx/common/rle.hpp"
 #include "golx/core/apgcode.hpp"
 #include "golx/core/bit_sim.hpp"
+#include "golx/cuda/catalyst_cuda.hpp"
+#include "golx/cuda/gpu_rule_plan.hpp"
+#include "golx/cuda/soup_cuda.hpp"
 #include "golx/solver/mini_cdcl.hpp"
 
 namespace golx {
@@ -3435,6 +3438,7 @@ ReactResult run_drifter_engine(const ReactConfig& cfg,
     DrifterShared shared;
     shared.cfg = &cfg;
     shared.rule = eff_rule;
+    desktop::reset();
     desktop::send_rule(*eff_rule);
     shared.compiled = eff_compiled;
     shared.tri = &tri;
@@ -3632,6 +3636,7 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
         throw std::invalid_argument("react_engine does not support B0 rules (lut[0] == 1)");
     }
 
+    desktop::reset();
     auto t_start = std::chrono::steady_clock::now();
     desktop::report("search", true);
     ReactResult res;
@@ -3642,6 +3647,7 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
     Pattern2D active_pat = parse_rle(cfg.input_text, &input_rule);
     if (active_pat.cells.empty()) {
         res.exhausted = true;
+        desktop::report("search", true);
         return res;
     }
 
@@ -3956,14 +3962,16 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
     };
 
     const int nthreads = std::max(1, cfg.threads);
-    auto eval_one_cand = [&](const Candidate1& cand) {
-        if (stop.load(std::memory_order_relaxed)) return;
-        nodes.fetch_add(1, std::memory_order_relaxed);
-        desktop::visit(1);
+    const bool use_gpu_catalyst = cfg.use_gpu && cuda::is_cuda_available();
+    cuda::GpuRulePlan gpu_plan{};
+    if (use_gpu_catalyst) {
+        gpu_plan = cuda::build_gpu_rule_plan(compiled);
+    }
 
-        std::array<uint64_t, 64> cur = active_traj[static_cast<size_t>(cand.t_hit)];
-        for (int y = 0; y < 64; ++y) cur[y] |= cand.cat_rows[y];
-
+    auto eval_cand_64x64_cpu = [&](const cuda::CudaCatalystCandidate& cand,
+                                   bool& out_pruned_box) -> int {
+        out_pruned_box = false;
+        std::array<uint64_t, 64> cur = cand.init_rows;
         std::array<uint64_t, 64> nxt{};
         std::array<uint64_t, 64> prev{};
         std::array<uint64_t, 64> prev2{};
@@ -3972,37 +3980,38 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
         int restored_g = -1;
         bool settled = false;
 
+        const int min_y = std::clamp(cand.cat_min_y, 0, 63);
+        const int max_y = std::clamp(cand.cat_max_y, 0, 63);
+
         for (int g = cand.t_hit + 1; g <= max_gen; ++g) {
             prev2 = prev;
             prev = cur;
             compiled.step_64x64_scalar(cur.data(), nxt.data());
             cur = nxt;
 
-            // Check 64x64 border containment
             if ((cur[0] | cur[1] | cur[62] | cur[63]) != 0ULL) {
-                prunes_box.fetch_add(1, std::memory_order_relaxed);
-                return;
+                out_pruned_box = true;
+                return -1;
             }
             uint64_t edge_cols = 0;
             for (int y = 2; y < 62; ++y) edge_cols |= cur[y];
             if (edge_cols & (3ULL | (3ULL << 62))) {
-                prunes_box.fetch_add(1, std::memory_order_relaxed);
-                return;
+                out_pruned_box = true;
+                return -1;
             }
 
             if (cfg.max_width > 0 && cfg.max_height > 0) {
                 int bw = 0, bh = 0;
                 bbox_64x64(cur.data(), bw, bh);
                 if (bw > std::max(cfg.max_width, 32) || bh > std::max(cfg.max_height, 32)) {
-                    prunes_box.fetch_add(1, std::memory_order_relaxed);
-                    return;
+                    out_pruned_box = true;
+                    return -1;
                 }
             }
 
-            // XOR-delta against cat_rows inside cat_halo!
             bool cat_exact_isolated = true;
             bool cat_disturbed = false;
-            for (int y = cand.dy - 1; y <= cand.dy + oriented_cats[cand.cat_idx].height; ++y) {
+            for (int y = min_y; y <= max_y; ++y) {
                 uint64_t diff = (cur[y] ^ cand.cat_rows[y]) & cand.cat_halo[y];
                 if (diff != 0ULL) {
                     cat_exact_isolated = false;
@@ -4024,17 +4033,113 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
         }
 
         if (restored_g > 0 && (settled || restored_g <= max_restore)) {
+            return restored_g;
+        }
+        return -1;
+    };
+
+    auto eval_one_cand = [&](const Candidate1& cand) {
+        if (stop.load(std::memory_order_relaxed)) return;
+        nodes.fetch_add(1, std::memory_order_relaxed);
+        desktop::visit(1);
+
+        cuda::CudaCatalystCandidate cc;
+        cc.init_rows = active_traj[static_cast<size_t>(cand.t_hit)];
+        for (int y = 0; y < 64; ++y) cc.init_rows[y] |= cand.cat_rows[y];
+        cc.cat_rows = cand.cat_rows;
+        cc.cat_halo = cand.cat_halo;
+        cc.t_hit = cand.t_hit;
+        cc.cat_min_y = std::max(0, cand.dy - 1);
+        cc.cat_max_y = std::min(63, cand.dy + oriented_cats[cand.cat_idx].height);
+
+        bool pruned_box = false;
+        int restored_g = eval_cand_64x64_cpu(cc, pruned_box);
+        if (pruned_box) {
+            prunes_box.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (restored_g > 0) {
             std::array<uint64_t, 64> init_rows = active_traj[0];
             for (int y = 0; y < 64; ++y) init_rows[y] |= cand.cat_rows[y];
             verify_and_record(init_rows, cand.cat_rows, cand.cat_halo, restored_g, {cand.cat_idx});
         }
     };
 
-    if (nthreads == 1) {
+    if (use_gpu_catalyst && cands1.size() >= 64) {
+        constexpr size_t kGpuChunk = 8192;
+        for (size_t base = 0; base < cands1.size() && !stop.load(std::memory_order_relaxed);
+             base += kGpuChunk) {
+            if (cfg.max_time_sec > 0.0) {
+                double el =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+                if (el >= cfg.max_time_sec) {
+                    stop.store(true, std::memory_order_relaxed);
+                    break;
+                }
+            }
+            const size_t count = std::min(kGpuChunk, cands1.size() - base);
+            std::vector<cuda::CudaCatalystCandidate> batch(count);
+            for (size_t k = 0; k < count; ++k) {
+                const auto& c = cands1[base + k];
+                auto& bc = batch[k];
+                bc.init_rows = active_traj[static_cast<size_t>(c.t_hit)];
+                for (int y = 0; y < 64; ++y) bc.init_rows[y] |= c.cat_rows[y];
+                bc.cat_rows = c.cat_rows;
+                bc.cat_halo = c.cat_halo;
+                bc.t_hit = c.t_hit;
+                bc.cat_min_y = std::max(0, c.dy - 1);
+                bc.cat_max_y = std::min(63, c.dy + oriented_cats[c.cat_idx].height);
+            }
+
+            std::vector<cuda::CudaCatalystOutcome> outcomes;
+            const bool gpu_ok =
+                (count >= 64) &&
+                cuda::eval_catalyst_batch_cuda(
+                    gpu_plan, batch, max_gen, max_restore, cfg.max_width, cfg.max_height, outcomes);
+
+            if (gpu_ok) {
+                for (size_t k = 0; k < count && !stop.load(std::memory_order_relaxed); ++k) {
+                    if (cfg.max_time_sec > 0.0 && (k & 255u) == 0u) {
+                        double el = std::chrono::duration<double>(
+                                        std::chrono::steady_clock::now() - t_start)
+                                        .count();
+                        if (el >= cfg.max_time_sec) {
+                            stop.store(true, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                    nodes.fetch_add(1, std::memory_order_relaxed);
+                    desktop::visit(1);
+                    if (!outcomes[k].passed) continue;
+                    const auto& c = cands1[base + k];
+                    std::array<uint64_t, 64> init_rows = active_traj[0];
+                    for (int y = 0; y < 64; ++y) init_rows[y] |= c.cat_rows[y];
+                    verify_and_record(
+                        init_rows, c.cat_rows, c.cat_halo, outcomes[k].restored_gen, {c.cat_idx});
+                }
+            } else {
+                for (size_t k = 0; k < count && !stop.load(std::memory_order_relaxed); ++k) {
+                    if (cfg.max_time_sec > 0.0 && (k & 255u) == 0u) {
+                        double el = std::chrono::duration<double>(
+                                        std::chrono::steady_clock::now() - t_start)
+                                        .count();
+                        if (el >= cfg.max_time_sec) {
+                            stop.store(true, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                    eval_one_cand(cands1[base + k]);
+                }
+            }
+        }
+    } else if (nthreads == 1 || cfg.use_gpu) {
         for (size_t i = 0; i < cands1.size() && !stop.load(std::memory_order_relaxed); ++i) {
             if (cfg.max_time_sec > 0.0 && (i & 255u) == 0u) {
                 double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-                if (el >= cfg.max_time_sec) break;
+                if (el >= cfg.max_time_sec) {
+                    stop.store(true, std::memory_order_relaxed);
+                    break;
+                }
             }
             eval_one_cand(cands1[i]);
         }
@@ -4069,11 +4174,23 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
     if (!stop.load(std::memory_order_relaxed) &&
         (cfg.max_outcomes == 0 || records.size() < cfg.max_outcomes) &&
         !cands1.empty()) {
+        struct PairMeta {
+            int cat_idx_1 = 0;
+            int cat_idx_2 = 0;
+        };
+        std::vector<cuda::CudaCatalystCandidate> cands2_batch;
+        std::vector<PairMeta> cands2_meta;
+
         const size_t max_first = std::min<size_t>(cands1.size(), 96);
+        bool time_expired = false;
         for (size_t i = 0; i < max_first && !stop.load(std::memory_order_relaxed); ++i) {
             if (cfg.max_time_sec > 0.0) {
                 double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-                if (el >= cfg.max_time_sec) break;
+                if (el >= cfg.max_time_sec) {
+                    time_expired = true;
+                    stop.store(true, std::memory_order_relaxed);
+                    break;
+                }
             }
             const auto& c1 = cands1[i];
             // Simulate active + c1 to get modified active_after_c1 trajectory
@@ -4081,7 +4198,6 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
             mod_traj[c1.t_hit] = active_traj[static_cast<size_t>(c1.t_hit)];
             for (int y = 0; y < 64; ++y) mod_traj[c1.t_hit][y] |= c1.cat_rows[y];
             std::array<uint64_t, 64> diff_halo_union{};
-            int mod_valid = c1.t_hit;
             for (int t = c1.t_hit; t < std::min(max_gen, max_restore); ++t) {
                 compiled.step_64x64_scalar(mod_traj[t].data(), mod_traj[t + 1].data());
                 std::array<uint64_t, 64> diff{};
@@ -4092,11 +4208,10 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
                 std::array<uint64_t, 64> dh{};
                 dilate_64x64(diff, dh);
                 for (int y = 0; y < 64; ++y) diff_halo_union[y] |= dh[y];
-                mod_valid = t + 1;
             }
 
             // Pair with c2 in diff_halo_union (disjoint from c1's 1-cell halo!)
-            for (size_t j = 0; j < max_first && !stop.load(std::memory_order_relaxed); ++j) {
+            for (size_t j = 0; j < max_first; ++j) {
                 const auto& c2 = cands1[j];
                 bool clash = false;
                 bool touches_mod = false;
@@ -4110,52 +4225,81 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
                     }
                 }
                 if (clash || !touches_mod) continue;
-                nodes.fetch_add(1, std::memory_order_relaxed);
-                desktop::visit(1);
 
-                std::array<uint64_t, 64> both_rows{};
-                std::array<uint64_t, 64> both_halo{};
+                cuda::CudaCatalystCandidate cc;
                 for (int y = 0; y < 64; ++y) {
-                    both_rows[y] = c1.cat_rows[y] | c2.cat_rows[y];
-                    both_halo[y] = c1.cat_halo[y] | c2.cat_halo[y];
+                    cc.cat_rows[y] = c1.cat_rows[y] | c2.cat_rows[y];
+                    cc.cat_halo[y] = c1.cat_halo[y] | c2.cat_halo[y];
                 }
+                const int t0 = std::min(c1.t_hit, c2.t_hit);
+                cc.init_rows = active_traj[static_cast<size_t>(t0)];
+                for (int y = 0; y < 64; ++y) cc.init_rows[y] |= cc.cat_rows[y];
+                cc.t_hit = t0;
+                cc.cat_min_y = std::min(std::max(0, c1.dy - 1), std::max(0, c2.dy - 1));
+                cc.cat_max_y = std::max(
+                    std::min(63, c1.dy + oriented_cats[c1.cat_idx].height),
+                    std::min(63, c2.dy + oriented_cats[c2.cat_idx].height));
+                cands2_batch.push_back(cc);
+                cands2_meta.push_back({c1.cat_idx, c2.cat_idx});
+            }
+        }
 
-                int t0 = std::min(c1.t_hit, c2.t_hit);
-                std::array<uint64_t, 64> cur = active_traj[static_cast<size_t>(t0)];
-                for (int y = 0; y < 64; ++y) cur[y] |= both_rows[y];
-                std::array<uint64_t, 64> nxt{}, prev{}, prev2{};
-                int restored_g = -1;
-                bool settled = false;
-                for (int g = t0 + 1; g <= max_gen; ++g) {
-                    prev2 = prev;
-                    prev = cur;
-                    compiled.step_64x64_scalar(cur.data(), nxt.data());
-                    cur = nxt;
-                    if ((cur[0] | cur[1] | cur[62] | cur[63]) != 0ULL) {
-                        restored_g = -1;
-                        break;
-                    }
-                    bool exact_both = true;
-                    for (int y = 0; y < 64; ++y) {
-                        if (((cur[y] ^ both_rows[y]) & both_halo[y]) != 0ULL) {
-                            exact_both = false;
+        if (!time_expired && !cands2_batch.empty()) {
+            std::vector<cuda::CudaCatalystOutcome> outcomes2;
+            const bool gpu_ok2 =
+                use_gpu_catalyst && (cands2_batch.size() >= 64) &&
+                cuda::eval_catalyst_batch_cuda(
+                    gpu_plan, cands2_batch, max_gen, max_restore, cfg.max_width, cfg.max_height, outcomes2);
+
+            if (gpu_ok2) {
+                for (size_t k = 0; k < cands2_batch.size() && !stop.load(std::memory_order_relaxed); ++k) {
+                    if (cfg.max_time_sec > 0.0 && (k & 255u) == 0u) {
+                        double el = std::chrono::duration<double>(
+                                        std::chrono::steady_clock::now() - t_start)
+                                        .count();
+                        if (el >= cfg.max_time_sec) {
+                            stop.store(true, std::memory_order_relaxed);
                             break;
                         }
                     }
-                    if (g <= max_restore && exact_both && g > std::max(c1.t_hit, c2.t_hit) + 1) {
-                        restored_g = g;
-                    }
-                    if (restored_g > 0 && (cur == prev || cur == prev2)) {
-                        settled = true;
-                        break;
-                    }
-                }
-                if (restored_g > 0 && (settled || restored_g <= max_restore)) {
+                    nodes.fetch_add(1, std::memory_order_relaxed);
+                    desktop::visit(1);
+                    if (!outcomes2[k].passed) continue;
                     std::array<uint64_t, 64> init_rows = active_traj[0];
-                    for (int y = 0; y < 64; ++y) init_rows[y] |= both_rows[y];
-                    verify_and_record(init_rows, both_rows, both_halo, restored_g, {c1.cat_idx, c2.cat_idx});
+                    for (int y = 0; y < 64; ++y) init_rows[y] |= cands2_batch[k].cat_rows[y];
+                    verify_and_record(init_rows,
+                                      cands2_batch[k].cat_rows,
+                                      cands2_batch[k].cat_halo,
+                                      outcomes2[k].restored_gen,
+                                      {cands2_meta[k].cat_idx_1, cands2_meta[k].cat_idx_2});
                 }
-                (void)mod_valid;
+            } else {
+                for (size_t k = 0; k < cands2_batch.size() && !stop.load(std::memory_order_relaxed); ++k) {
+                    if (cfg.max_time_sec > 0.0 && (k & 255u) == 0u) {
+                        double el = std::chrono::duration<double>(
+                                        std::chrono::steady_clock::now() - t_start)
+                                        .count();
+                        if (el >= cfg.max_time_sec) {
+                            stop.store(true, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                    nodes.fetch_add(1, std::memory_order_relaxed);
+                    desktop::visit(1);
+                    bool pruned_box = false;
+                    int restored_g = eval_cand_64x64_cpu(cands2_batch[k], pruned_box);
+                    if (pruned_box) {
+                        prunes_box.fetch_add(1, std::memory_order_relaxed);
+                    } else if (restored_g > 0) {
+                        std::array<uint64_t, 64> init_rows = active_traj[0];
+                        for (int y = 0; y < 64; ++y) init_rows[y] |= cands2_batch[k].cat_rows[y];
+                        verify_and_record(init_rows,
+                                          cands2_batch[k].cat_rows,
+                                          cands2_batch[k].cat_halo,
+                                          restored_g,
+                                          {cands2_meta[k].cat_idx_1, cands2_meta[k].cat_idx_2});
+                    }
+                }
             }
         }
     }

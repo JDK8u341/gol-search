@@ -1,4 +1,4 @@
-# `golx` 受控性能基准测试方法与复现指南
+# `golx` 受控性能基准测试方法、GPU 实测结果与复现指南
 
 [English](BENCHMARKS.md) | **简体中文** · [返回 README](../README.zh-CN.md)
 
@@ -6,24 +6,26 @@
 
 ## 1. 受控基准测试原则
 
-为确保与业界现有最先进搜索工具（`apgmera`/`apgluxe`、`ikpx2`、`dr`、`drift`）的速度对比客观、公正、可复现，所有对等基准测试均严格遵守以下控制准则：
+为确保与业界现有最先进搜索工具（`apgmera`/`apgluxe`、`ikpx2`、`dr`、`drift`）的 CPU 对等比较，以及 CUDA GPU 对 CPU 的加速评测均保持客观、公正、可复现，所有基准测试严格遵守以下控制准则：
 1. **相同硬件与同等 CPU 线程数**：所有 CPU 对 CPU 对比均在同一台机器与同一操作系统环境（WSL2 Ubuntu 22.04 LTS，或在本机存在综合等负载时于干净的云实例中运行）下执行，并严格匹配线程数（`T=1` 单线程与 `T=2`/`T=8` 多线程）。
 2. **任务与输出语义对等**：
    - **`soup`（`B1`–`B2`）**：使用完全一致的 Catagolue `hashsoup` 种子前缀、`C1` 对称性与离线 `apgluxe` 参数（`-t <T> -i 1 -L 1`）；默认关闭激进滑翔机剥离（`allow_glider_peeling = false`）。
    - **`ship`（`B3`–`B5`）**：使用一致的速度向量、对称性（`even` / `odd` / `c1`）、搜索宽度区间与终止条件（找到前 K 个飞船耗时或宽度空间穷举耗时）。
    - **`react`（`B6`–`B7`）**：使用一致的 `max-changed`、`size` 与对称性配置。与仅输出局部背景的 `dr`/`drift` 做纯搜索速率对比时使用 `--complete 0`；同时单独测试并验证 `--complete 1`（`MiniCDCL` 自动补全有限背景）的耗时与 100% 独立合法性。
-3. **可选 CUDA 加速严格隔离**：可选 GPU 加速模式（`golx soup --gpu`）单独列示，不与 CPU 对 CPU 公平对比混为一谈。
-4. **100% 独立校验**：所有基准测试产出的结果均通过 `tests/verify_results.py` 独立检验。
+3. **CUDA GPU 基准严格独立**：GPU 加速（`--gpu`、`--gpu-baseline`、`--backend gpu`）在独立的 `--mode gpu-bench` 套件中对比多线程 CPU（`--threads T_max`）与旧版原型 `soup_cuda_baseline.cu`，不与 CPU 对 CPU 公平对比混为一谈。
+4. **100% 独立校验**：所有基准测试产出的结果（`soup`、`ship`、`react`、`gun`）均通过 `tests/verify_results.py` 独立检验。
 
 ---
 
 ## 2. 基准硬件环境与云端执行说明
 
 ### 2.1 本地参考环境
-- **宿主机 / 系统**：Windows 11 + WSL2 Ubuntu 22.04.5 LTS（`6.6.87.2-microsoft-standard-WSL2`）
-- **CPU**：AMD Ryzen 7 8745H（Zen 4），WSL2 中 12 个逻辑 CPU（AVX-512F/BW/DQ/VL/VPOPCNTDQ、AVX2、BMI2），单核 `32 KiB` L1d
-- **GPU（仅可选 CUDA 模式使用）**：NVIDIA GeForce RTX 4060 Laptop GPU（8188 MiB 显存，算力 `8.9`，CUDA 12.8）
-- **工具链**：`g++ 11.4.0`（`-O3`、C++20）、`cmake 3.22.1`、`ninja`、`python3 3.10.12`（Windows 原生构建另经 LLVM `clang++ 22.1.8` + Ninja 实测通过）
+- **宿主机 / 系统**：Windows 11（`Windows-11-10.0.26300-SP0`）+ WSL2 Ubuntu 22.04.5 LTS（`6.6.87.2-microsoft-standard-WSL2`）
+- **CPU**：AMD Ryzen 7 8745H（Zen 4，支持 AVX-512F/BW/DQ/VL/VPOPCNTDQ、AVX2、BMI2），单核 `32 KiB` L1d（Windows 原生 `16` 逻辑 CPU / 评测 `T=8`；WSL2 下 `12` 逻辑 CPU），`15.31 GiB` 内存
+- **GPU（CUDA 模式）**：NVIDIA GeForce RTX 4060 Laptop GPU（`8188 MiB` 显存，算力 `8.9`，驱动 `621.01`，CUDA Toolkit `12.8` / `nvcc V12.8.93`）
+- **工具链**：
+  - Windows 原生 CUDA 构建（`build_win\golx.exe`）：LLVM `clang++ 22.1.8` + Ninja + VS Build Tools `cl.exe` + `nvcc 12.8.93`
+  - WSL2 / Linux 构建（`build/golx`）：`g++ 11.4.0`（`-O3`、C++20）、`cmake 3.22.1`、`ninja`、`python3 3.10.12`
 
 ### 2.2 干净云实例评测流程（WSL `colab` CLI）
 当本地主机 CPU 正处于综合等重负载或性能波动期时，建议在 WSL2 中通过 `colab` CLI 申请干净的云端实例（或直接在专用 Linux 节点上）同时构建 `golx` 与全部四大基线工具并运行对比测试，从而确保 `golx` 与所有基线处于完全无干扰的受控硬件环境中。
@@ -54,7 +56,7 @@ bash scripts/setup_baselines.sh
 
 ---
 
-## 4. 基准测试矩阵（`B1`–`B7`）
+## 4. 基准测试矩阵（`B1`–`B7` CPU 对等 & `G1`–`G6` GPU 套件）
 
 | 编号 | 类别 | 规则 | 任务与参数 | 对比基线 | 线程数 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -65,15 +67,27 @@ bash scripts/setup_baselines.sh
 | **B5** | `ship` | `B3/S2-i34q`（`tlife`） | INT `c/5` 正交飞船，`c1`，`W=3..6`，前 `K=20` 艘 | `ikpx2_b3s2_i34q` | `T=2` |
 | **B6** | `react` | `B3/S23` | `stillater c6 h4 w4`（`15s`）、`billiard_rot180`（`15s`）、`sokwe_rot90`（穷举）、`--mode catalyst`（`glider+eater1`）（`--complete 0` 速率对标 + `--complete 1` 独立校验） | `dr`（`T=1`）、`drift`（`T=1,2`） | `T=1`、`T=2` |
 | **B7** | `react` | `B3/S23-a5`（INT） | `C!` 火花振荡器（`--max-gen 200`，Colab `15s` / Ryzen `8s`，另测前 `K=20` 结果耗时；`--complete 0` 速率对标 + `--complete 1` 独立校验） | `drift` | `T=1,2`（Colab），`T=1,8`（Ryzen） |
+| **G1** | `soup`（GPU） | `B3/S23` | `C1` `hashsoup`，`N = 100,000`，`max_gen = 25,000`（3 次计时取中位数） | `golx --backend cpu`、`golx --gpu-baseline` | `T=8` + RTX 4060 |
+| **G2** | `soup`（GPU） | `B3/S2-i34q` | `C1` `hashsoup`，`N = 50,000`，`max_gen = 25,000`（3 次计时取中位数） | `golx --backend cpu`、`golx --gpu-baseline` | `T=8` + RTX 4060 |
+| **G3** | `soup`（GPU） | `B2e3-jnqr8/S234cijrty` | `C1` `hashsoup`（半爆炸 INT），`N = 2,000`，`max_gen = 1,000`（3 次计时取中位数） | `golx --backend cpu`、`golx --gpu-baseline` | `T=8` + RTX 4060 |
+| **G4** | `gun`（GPU） | `B3/S2-i34q` | `--mode soup`，`D2_+1`，`N = 32,768`，`screen_gen = 512`，`max_gen = 2,048`（`--max-solutions 0`） | `golx gun --backend cpu` | `T=8` + RTX 4060 |
+| **G5** | `gun`（GPU） | `B3/S23` | `--mode soup`，`C1`，`N = 32,768`，`screen_gen = 512`，`max_gen = 2,048`（`--max-solutions 0`） | `golx gun --backend cpu` | `T=8` + RTX 4060 |
+| **G6** | `gun`（GPU） | `B3/S23` | `--mode reaction`，`C1`，Gosper 残缺组件 + 默认目录（`37,840` 候选，`screen_gen = 256`，`max_gen = 1,024`） | `golx gun --backend cpu` | `T=8` + RTX 4060 |
 
 ---
 
 ## 5. 复现运行命令
 
-可直接运行自动化基准脚本或单独运行各项对照测试：
+可直接运行自动化 GPU / CPU 基准脚本或手动执行各项对照测试：
+
+```powershell
+# 在 Windows 原生环境下运行可复现 GPU 与滑翔机枪基准套件（自动检测 build_win\golx.exe，亦可通过 --golx-bin 指定）
+python scripts/run_benchmarks.py --mode gpu-bench
+# 产出文件：results/gpu_bench/gpu_benchmark_results.json 与 gpu_benchmark_summary.md
+```
 
 ```bash
-# 在本地或 Colab 云端虚拟机上运行完整自动化基准测试与独立结果验证
+# 在本地（WSL2/Linux）或 Colab 云端虚拟机上运行完整 CPU 基准测试与独立结果验证
 python3 scripts/run_benchmarks.py --mode local --threads-max 8 --b1-soups 100000
 # 或通过 WSL colab CLI 申请干净云实例运行（Gate-1 Colab 配置）：
 # python3 scripts/run_benchmarks.py --mode colab --threads-max 2 --b1-soups 200000 --b2-soups 100000 --colab-session golx_bench
@@ -81,19 +95,39 @@ python3 scripts/run_benchmarks.py --mode local --threads-max 8 --b1-soups 100000
 # 运行内置微基准（规则编译、惰性 tri_ac 构建、BatchGrid8x64 与 SparseTileGrid 吞吐量）
 ./build/golx bench --rule B3/S23 --threads 1 --soups 16384 --gens 256
 ./build/golx bench --rule B3/S2-i34q --threads 8 --soups 16384 --gens 256
-
-# 手动运行 B1 示例（T=8 下 100k 汤 golx 与 apgluxe_b3s23 对比并校验）
-./build/golx soup --rule B3/S23 -n 100000 -s bench_b1_ --sym C1 --threads 8 --json /tmp/b1_golx.json
-python3 tests/verify_results.py --mode soup --input /tmp/b1_golx.json
-./baselines/apgmera/apgluxe_b3s23 -n 100000 -s bench_b1_ -p 8 -t 1 -i 1 -L 1
-
-# 可选 CUDA Stage A 加速基准（需 GPU 与 -DGOLX_ENABLE_CUDA=ON，与 CPU 对等对比严格分开记录）
-./build/golx soup --rule B3/S23 -n 200000 -s bench_gpu_ --sym C1 --gpu --json /tmp/b1_gpu.json
 ```
 
 ---
 
-## 6. Gate-1 实测基准结果（Commit `aee53cb`）
+## 6. 实测 GPU 与滑翔机枪基准结果（`--mode gpu-bench`）
+
+以下全部数据均由 `python scripts/run_benchmarks.py --mode gpu-bench`（完整原始数据保存于 `results/gpu_bench/gpu_benchmark_results.json`）在 Windows 原生 CUDA 构建（`build_win\golx.exe`，`-DGOLX_ENABLE_CUDA=ON`，`clang++ 22.1.8` + `nvcc 12.8.93`）上实测采集，硬件为 **AMD Ryzen 7 8745H**（`threads_max=8`，AVX-512）+ **NVIDIA GeForce RTX 4060 Laptop GPU**（`8188 MiB` 显存，算力 `8.9`，驱动 `621.01`）。每项 CPU 与 GPU 配置均执行 `3` 次计时并取中位数，`--gpu-baseline` 执行 `1` 次计时。
+
+### 6.1 `golx soup`：新 GPU 管线 vs. 多线程 CPU 与旧版 CUDA 原型（`T=8`）
+
+| 基准项 | 规则与任务 | CPU（`T=8`） | 基线 CUDA（`--gpu-baseline`） | 新 GPU（`--gpu`，`T=8`） | 相对 CPU 加速 | 相对基线 CUDA 加速 | `verify_results.py` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **G1** | `B3/S23`, `C1`, `100,000` 汤（`max_gen=25000`） | `48,693.6 soups/s`（`2.054s`） | `2,011.6 soups/s`（`49.712s`） | **`49,277.3 soups/s`**（`2.029s`） | **`1.012x`** *（峰值 `52,317.1`）* | **`24.497x`** | **PASS**（CPU+GPU `50/50`，`2,830` 种灰烬；旧版基线在样本 `22` 奇相位检验失败） |
+| **G2** | `B3/S2-i34q`, `C1`, `50,000` 汤（`max_gen=25000`） | `22,171.4 soups/s`（`2.255s`） | `3,604.4 soups/s`（`13.872s`） | **`34,120.8 soups/s`**（`1.465s`） | **`1.539x`** | **`9.466x`** | **PASS**（`50/50`，`475` 种灰烬） |
+| **G3** | `B2e3-jnqr8/S234cijrty`, `C1`, `2,000` 汤（`max_gen=1000`） | `299.8 soups/s`（`6.670s`） | `51.0 soups/s`（`39.246s`） | **`347.5 soups/s`**（`5.756s`） | **`1.159x`** | **`6.818x`** | **PASS**（`33,021` 种灰烬，`2/2` 样本 1000 代重演通过） |
+
+**结果分析**：
+- 在全部三项规则（`G1`–`G3`）上，新持久化双缓冲 GPU 管线均与 CPU 达到 **100% 精确 Stage A/B 晋升一致**（`B3/S23` `30,164 / 69,836`、`B3/S2-i34q` `24,273 / 25,727`、`B2e3-jnqr8/S234cijrty` `166 / 1,834`），相对 `--gpu-baseline` 实现 **`6.8x`–`24.5x`** 提速，并修复了旧版基线原型在 `G1` 样本 `gpubench_b3s23_22` 上暴露的 `p1 == p3` 奇相位漏检缺陷。
+- 对比 8 线程 Zen 4 AVX-512 CPU，GPU 在 `B3/S2-i34q` 上加速最为显著（**`1.539x`**），因为约 `48.5%` 的汤在 Stage A 稳定且大部分晋升汤可在 `128×128` Stage B-GPU 内收敛；在 `B3/S23`（`69.8%` 晋升）和半爆炸规则 `B2e3-jnqr8/S234cijrty`（`91.7%` 晋升并产出 `155,060` 个灰烬物体）上，总耗时主要受制于 CPU Stage B/C（`FastSparseGrid24` / `FastSparseGrid48` 与灰烬提取），但异步重叠 GPU+CPU 管线仍严格超越 8 线程 CPU（**`1.012x`**–**`1.159x`**）。
+
+### 6.2 `golx gun`：CPU vs. GPU 吞吐量与精确一致性（`T=8`）
+
+| 基准项 | 规则、模式与任务 | 筛入 / 总候选数 | 发现枪数 | CPU（`T=8`） | GPU（`T=8`） | GPU vs. CPU | 一致性与 `verify_results.py` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **G4** | `B3/S2-i34q`，`--mode soup`，`D2_+1`，`32,768` 汤（`screen_gen=512`） | `9,601 / 32,768`（`29.3%`） | **`47`** | `6,316.8 cands/s`（`5.187s`） | **`10,381.2 cands/s`**（`3.157s`） | **`1.643x`** | **PASS**（47/47 完全一致） |
+| **G5** | `B3/S23`，`--mode soup`，`C1`，`32,768` 汤（`screen_gen=512`） | `20,093 / 32,768`（`61.3%`） | `0` | `2,116.1 cands/s`（`15.485s`） | **`2,274.1 cands/s`**（`14.409s`） | **`1.075x`** | **PASS**（穷举完全一致） |
+| **G6** | `B3/S23`，`--mode reaction`，`C1`，Gosper 残缺组件（`screen_gen=256`） | `32,883 / 37,840`（`86.9%`） | **`6`**（`p=30`） | `3,274.7 cands/s`（`11.555s`） | **`3,493.6 cands/s`**（`10.831s`） | **`1.067x`** | **PASS**（6/6 完全一致） |
+
+可以看出 GPU 加速比与筛除率直接相关：当 GPU Stage A/B 过滤掉 `70.7%` 平凡候选时（`G4`），端到端相对 8 线程 Zen 4 CPU 提速 **`1.643x`**；当 `61%`–`87%` 的候选进入 CPU 多线程 `extract_and_verify_gun` 精确验证时（`G5`、`G6`），GPU 仍带来稳定净提速（**`1.067x`–`1.075x`**），且验证结果 **100% 确定性一致**。
+
+---
+
+## 7. Gate-1 CPU 对等实测基准结果（Commit `aee53cb`）
 
 ### 总结与客观评估
 以下全部实测数据均基于干净提交 `aee53cb` 采集，并通过了 `bash scripts/build.sh`、`ctest`（`3/3` 通过）、`verify_results.py --self-test`（`5/5` 通过）及 `--check-repo` 双语仓库检查；全部 `golx` 输出（`B1`–`B7`、`--complete 1` 与 `--mode catalyst`）经 `tests/verify_results.py` 独立检验均达到 **100% 合法率**（`0` 失败）。
@@ -101,9 +135,9 @@ python3 tests/verify_results.py --mode soup --input /tmp/b1_golx.json
 - **本地多核环境（`WSL2 Ubuntu 22.04`）**：`AMD Ryzen 7 8745H`（Zen 4），`12` 个逻辑 CPU（`6` 核 `2` 线程 SMT），支持完整 `AVX-512` / `AVX2` / `BMI2`，`g++ 11.4.0`。
 - **客观性能结论（`B1` 与 `B2`–`B7`）**：
   - 在 **`B1`（`B3/S23 C1` 随机汤）** 上，Ryzen AVX-512 `T=8` 规模 `20k` 时 `golx` 达到 **`1.189x`**（`79,826.31` vs `67,136.62 soups/s`），`100k` 时达到近乎持平的 **`0.987x`**（`86,913.09` vs `88,014.78 soups/s`）；而在单线程 `T=1`（Colab Broadwell AVX2 为 `0.831x`，Ryzen 为 `0.854x`–`0.929x`）与 Colab 2-vCPU AVX2 `T=2`（`0.824x`）下，仍落后于 `apgluxe` 手写内联汇编 `lifelib`（`VTile28`/`VTile44`）。
-  - 在 **`B2`–`B7`** 全部项目上，`golx` 实现全面显著领先（**`1.40x`–`59.75x`**）：INT 汤普查 `7.09x`–`7.52x`（`B2`）、飞船搜索 `28.33x`–`59.75x`（`B3`–`B5`）、`B3/S23` 局部反应 `1.52x`–`10.65x`（`B6`），以及 INT 火花振荡器 `1.40x`–`3.27x`（`B7`，`--max-gen 200`）。
+  - 在 **`B2`–`B7`** 全部项目上，`golx` 实现全面显著领先（**`1.40x`–`59.75x`**）：INT 汤普查 `7.09x`–`7.52x`（`B2`）、窄/中宽度飞船搜索 `28.33x`–`59.75x`（`B3`–`B5`）、`B3/S23` 局部反应 `1.52x`–`10.65x`（`B6`），以及 INT 火花振荡器 `1.40x`–`3.27x`（`B7`，`--max-gen 200`）。
 
-### 6.1 Colab 标准 CPU 云实例受控对等对比（`B1`–`B7`，`T=1` & `T=2`）
+### 7.1 Colab 标准 CPU 云实例受控对等对比（`B1`–`B7`，`T=1` & `T=2`）
 
 #### 随机汤普查（`B1`、`B2` —— `golx soup` vs `apgluxe`）
 
@@ -140,7 +174,7 @@ python3 tests/verify_results.py --mode soup --input /tmp/b1_golx.json
 | **B7** | `B3/S23-a5` 火花（`15s`，`--max-gen 200`） | `T=2` | `15.0088s`，**`289` 唯一**（`16.21M` 节点） | `drift`：`15.0369s`，`143` printed（`856` 原始 osc，`118.77M` 步） | **`2.021x`**（唯一输出 vs `drift.printed_results`） | **PASS**（`289/289` c0） |
 | **B7（`K=20`）** | `B3/S23-a5` 寻找前 `20` 个结果 | `T=1` | **`3.2430s`**（`20` 结果，`2.85M` 节点） | `drift`：`4.5383s`（`20` 匹配） | 快 **`1.399x`** | **PASS**（`20/20` c0） |
 
-### 6.2 本地多核 Ryzen 抽样对比矩阵（`B1` 与 `B7`，`T=1` & `T=8`）
+### 7.2 本地多核 Ryzen 抽样对比矩阵（`B1` 与 `B7`，`T=1` & `T=8`）
 
 > 硬件环境：`AMD Ryzen 7 8745H`（Zen 4，AVX-512F/BW/DQ/VL/VPOPCNTDQ + AVX2 + BMI2，WSL2 Ubuntu 22.04，`g++ 11.4.0`）。
 
@@ -151,9 +185,14 @@ python3 tests/verify_results.py --mode soup --input /tmp/b1_golx.json
 | **B1（100k）** | `B3/S23`, `C1`, `100,000` 汤 | `T=1` | `8.1547s`, `12,281.76 soups/s` | `apgluxe`：`6.9504s`, `14,387.59 soups/s` | **`0.854x`** *（落后）* | **PASS**（`50/50`，`2,839` 种灰烬） |
 | **B1（100k）** | `B3/S23`, `C1`, `100,000` 汤 | `T=8` | `1.1683s`, `86,913.09 soups/s` | `apgluxe`：`1.1362s`, `88,014.78 soups/s` | **`0.987x`** *（近乎持平）* | **PASS**（`50/50`，`2,860` 种灰烬） |
 | **B7（8s）** | `B3/S23-a5` 火花（`C!`, `--max-gen 200`） | `T=1` | `8.0165s`, **`430` 唯一**（`32.66M` 节点） | `drift`：`8.0201s`, `368` printed（`2,889` 原始 osc，`150.80M` 步） | **`1.168x`**（vs `drift.printed`） | **PASS**（`430/430` c0；`16/16` c1） |
-| **B7（8s）** | `B3/S23-a5` 火花（`C!`, `--max-gen 200`） | `T=8` | `8.0271s`, **`2,666` 唯一**（`173.07M` 节点） | `drift`：`8.0208s`, `815` printed（`12,758` 原始 osc，`964.14M` 步） | **`3.271x`**（vs `drift.printed`） | **PASS**（`2,666/2,666` c0） |
+| **B7（8s）** | `B3/S23-a5` 火花（`C!`, `--max-gen 200`） | `T=8` | `8.0271s`, **`2,666` 唯一**（`173.07M` 节点） | `drift`：`8.0208s`, `815` printed（`12,758` raw osc，`964.14M` 步） | **`3.271x`**（vs `drift.printed`） | **PASS**（`2,666/2,666` c0） |
 | **B7（`K=20`）** | `B3/S23-a5` 寻找前 `20` 个结果 | `T=1` | **`0.6953s`**（`20` 结果，`2.85M` 节点） | `drift`：`1.5058s`（`20` 匹配） | 快 **`2.166x`** | **PASS**（`20/20` c0） |
 
-### 6.3 可选 CUDA GPU 加速状态（与 CPU 对等对比隔离）
+### 7.3 斜向骑士船 `(2,1)c/6` 适用范围与局部续搜验证说明
 
-上述所有 Gate-1 正式对等基准测试均严格在**纯 CPU** 环境下完成（Colab 标准 CPU 虚拟机无 CUDA 设备，本地 Ryzen 亦仅做 CPU 对 CPU 同线程对等评测）。可选 CUDA Stage-A 加速（`golx soup --gpu`，通过 `-DGOLX_ENABLE_CUDA=ON` 编译启用）仍定位为实验性附加模式，不参与 CPU 对 CPU 公平对比。
+1. **宽斜向骑士船性能客观边界**：
+   - 在窄/中等宽度的正交与对角飞船（`B3`–`B5` 中的 `c/3`、`c/4d`、`c/5`）上，`golx` 相对 `ikpx2` 可取得 `28.33x`–`59.75x` 的加速。
+   - 在斜向 `(2,1)c/6` 骑士船搜索（`B3/S23`，`T=2`，Ryzen 7 8745H WSL2）中，较窄宽度下加速依然显著（`w=6..9` 对标 `ikpx2` 逻辑宽度 `12..18`，加速比呈 `23.3x -> 11.9x -> 5.2x -> >3.7x`），但**随着宽度继续增大，领先幅度会逐步收窄**——因为在较宽的斜向剪切前沿上全局 SAT 耦合急剧增强，`ikpx2` 原生 CDCL（`kissat`/`cadical`）的竞争优势会明显放大。
+2. **斜向局部续搜与最佳局部导出验证（Commit `5391e1b`）**：
+   - `tests/test_engines.cpp` 中的永久回归测试 `#6` 与 `#7` 已完整验证基于精确 `P` 相位前向模拟的斜向局部导入：无论是完整 **Sir Robin**（`p=6 (1,2) pop=293`，在 `(-1,-2)c/6` 与 `(2,1)c/6` 下均通过），还是未完成局部 `almost.rle`（`best_partial_depth >= 65`，可正常续搜推进而不误报 `exhausted`）。
+   - 在开放宽度或限时搜索中，可通过 `--partial-out <path>` 与 `--show-partials` 输出并保存最深局部前沿，同时保证 `--json <path>` 严格只包含已完成的 `"type": "ship"` 记录以兼容 `verify_results.py --mode ship`。

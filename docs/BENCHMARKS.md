@@ -1,4 +1,4 @@
-# `golx` Controlled Benchmark Methodology & Reproduction Guide
+# `golx` Controlled Benchmark Methodology, GPU Results & Reproduction Guide
 
 **English** | [简体中文](BENCHMARKS.zh-CN.md) · [Back to README](../README.md)
 
@@ -6,24 +6,26 @@
 
 ## 1. Controlled Benchmarking Principles
 
-To guarantee objective, fair, and reproducible speed comparisons against state-of-the-art Game of Life searchers (`apgmera`/`apgluxe`, `ikpx2`, `dr`, and `drift`), all parity benchmarks follow strict controls:
+To guarantee objective, fair, and reproducible speed comparisons against state-of-the-art Game of Life searchers (`apgmera`/`apgluxe`, `ikpx2`, `dr`, and `drift`) as well as CUDA GPU vs. CPU evaluations, all benchmarks follow strict controls:
 1. **Identical Hardware & Equal CPU Threads**: Every CPU-vs-CPU comparison runs on the exact same machine and OS environment (WSL2 Ubuntu 22.04 LTS, or a dedicated clean cloud instance when local host CPU load is present) at matching thread counts (`T=1` single-thread and `T=2`/`T=8` multi-thread where supported).
 2. **Apples-to-Apples Task & Output Parity**:
    - **`soup` (`B1`–`B2`)**: Identical Catagolue `hashsoup` seeds, `C1` symmetry, and offline `apgluxe` flags (`-t <T> -i 1 -L 1`). Stage A glider peeling is disabled by default (`allow_glider_peeling = false`).
    - **`ship` (`B3`–`B5`)**: Identical velocity, symmetry (`even` / `odd` / `c1`), width range, and stopping criterion (time to first/K spaceships or full width exhaustion).
    - **`react` (`B6`–`B7`)**: Equal `max-changed`, `size`, and `symmetry` constraints. Speed parity against `dr`/`drift` (which emit partial backgrounds) uses `--complete 0`, while `--complete 1` is benchmarked and independently verified separately for full standalone validity.
-3. **Optional CUDA Separation**: Optional GPU acceleration (`golx soup --gpu`) is reported strictly in a separate section and never mixed into CPU-vs-CPU parity claims.
-4. **100% Independent Verification**: All benchmarked `golx` outputs are validated via `tests/verify_results.py`.
+3. **CUDA GPU Benchmarks Separated from CPU Parity**: GPU acceleration (`--gpu`, `--gpu-baseline`, `--backend gpu`) is benchmarked in its own `--mode gpu-bench` suite against both multi-threaded CPU (`--threads T_max`) and the legacy `soup_cuda_baseline.cu` prototype, and is never mixed into CPU-vs-CPU parity tables.
+4. **100% Independent Verification**: All benchmarked `golx` outputs (`soup`, `ship`, `react`, `gun`) are validated via `tests/verify_results.py`.
 
 ---
 
 ## 2. Target Hardware & Clean Cloud Execution
 
 ### 2.1 Local Reference Environment
-- **Host / OS**: Windows 11 + WSL2 Ubuntu 22.04.5 LTS (`6.6.87.2-microsoft-standard-WSL2`)
-- **CPU**: AMD Ryzen 7 8745H (Zen 4), 12 logical CPUs in WSL2 (AVX-512F/BW/DQ/VL/VPOPCNTDQ, AVX2, BMI2), `32 KiB` L1d/core
-- **GPU (Optional CUDA only)**: NVIDIA GeForce RTX 4060 Laptop GPU (8188 MiB VRAM, Compute Capability `8.9`, CUDA 12.8)
-- **Toolchain**: `g++ 11.4.0` (`-O3`, C++20), `cmake 3.22.1`, `ninja`, `python3 3.10.12` (native Windows verified separately with LLVM `clang++ 22.1.8` + Ninja)
+- **Host / OS**: Windows 11 (`Windows-11-10.0.26300-SP0`) + WSL2 Ubuntu 22.04.5 LTS (`6.6.87.2-microsoft-standard-WSL2`)
+- **CPU**: AMD Ryzen 7 8745H (Zen 4, AVX-512F/BW/DQ/VL/VPOPCNTDQ, AVX2, BMI2), `32 KiB` L1d/core (`16` logical CPUs / `8` benchmarked threads on Windows; `12` logical CPUs in WSL2), `15.31 GiB` RAM
+- **GPU (CUDA Mode)**: NVIDIA GeForce RTX 4060 Laptop GPU (`8188 MiB` VRAM, Compute Capability `8.9`, Driver `621.01`, CUDA Toolkit `12.8` / `nvcc V12.8.93`)
+- **Toolchains**:
+  - Windows native CUDA build (`build_win\golx.exe`): LLVM `clang++ 22.1.8` + Ninja + VS Build Tools `cl.exe` + `nvcc 12.8.93`
+  - WSL2 / Linux build (`build/golx`): `g++ 11.4.0` (`-O3`, C++20), `cmake 3.22.1`, `ninja`, `python3 3.10.12`
 
 ### 2.2 Clean Cloud Instance Workflow (Colab CLI via WSL)
 When the local host CPU is shared with background synthesis or other heavy workloads, provision a clean cloud Linux instance via the `colab` CLI inside WSL2 (or run directly on a dedicated Linux benchmark node), build `golx` and all four upstream baselines on that same clean node, and run the benchmark suite there so both `golx` and baselines experience zero local contention.
@@ -54,7 +56,7 @@ Built baseline binaries produced in `baselines/`:
 
 ---
 
-## 4. Benchmark Matrix (`B1`–`B7`)
+## 4. Benchmark Matrix (`B1`–`B7` CPU Parity & `G1`–`G6` GPU Suite)
 
 | ID | Category | Rule | Workload & Parameters | Baseline | Threads |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -65,15 +67,27 @@ Built baseline binaries produced in `baselines/`:
 | **B5** | `ship` | `B3/S2-i34q` (`tlife`) | INT `c/5` orthogonal, `c1`, `W=3..6`, `K=20` ships | `ikpx2_b3s2_i34q` | `T=2` |
 | **B6** | `react` | `B3/S23` | `stillater c6 h4 w4` (`15s`), `billiard_rot180` (`15s`), `sokwe_rot90` (exhaust), `--mode catalyst` (`glider+eater1`) (`--complete 0` parity + `--complete 1` verification) | `dr` (`T=1`), `drift` (`T=1,2`) | `T=1`, `T=2` |
 | **B7** | `react` | `B3/S23-a5` (INT) | `C!` spark (`--max-gen 200`, `15s` Colab / `8s` Ryzen, plus `K=20` first outcomes; `--complete 0` parity + `--complete 1` verification) | `drift` | `T=1,2` (Colab), `T=1,8` (Ryzen) |
+| **G1** | `soup` (GPU) | `B3/S23` | `C1` `hashsoup`, `N = 100,000`, `max_gen = 25,000` (3 timed trials median) | `golx --backend cpu`, `golx --gpu-baseline` | `T=8` + RTX 4060 |
+| **G2** | `soup` (GPU) | `B3/S2-i34q` | `C1` `hashsoup`, `N = 50,000`, `max_gen = 25,000` (3 timed trials median) | `golx --backend cpu`, `golx --gpu-baseline` | `T=8` + RTX 4060 |
+| **G3** | `soup` (GPU) | `B2e3-jnqr8/S234cijrty` | `C1` `hashsoup` (semi-explosive INT), `N = 2,000`, `max_gen = 1,000` (3 timed trials median) | `golx --backend cpu`, `golx --gpu-baseline` | `T=8` + RTX 4060 |
+| **G4** | `gun` (GPU) | `B3/S2-i34q` | `--mode soup`, `D2_+1`, `N = 32,768`, `screen_gen = 512`, `max_gen = 2,048` (`--max-solutions 0`) | `golx gun --backend cpu` | `T=8` + RTX 4060 |
+| **G5** | `gun` (GPU) | `B3/S23` | `--mode soup`, `C1`, `N = 32,768`, `screen_gen = 512`, `max_gen = 2,048` (`--max-solutions 0`) | `golx gun --backend cpu` | `T=8` + RTX 4060 |
+| **G6** | `gun` (GPU) | `B3/S23` | `--mode reaction`, `C1`, Gosper-component seed + default catalog (`37,840` cands, `screen_gen = 256`, `max_gen = 1,024`) | `golx gun --backend cpu` | `T=8` + RTX 4060 |
 
 ---
 
 ## 5. Reproduction Commands
 
-Run the automated benchmark runner or execute individual benchmarks directly:
+Run the automated benchmark suites or execute individual benchmarks directly:
+
+```powershell
+# Reproducible GPU & glider gun suite on Windows (auto-detects build_win\golx.exe or pass --golx-bin)
+python scripts/run_benchmarks.py --mode gpu-bench
+# Outputs: results/gpu_bench/gpu_benchmark_results.json and gpu_benchmark_summary.md
+```
 
 ```bash
-# Automated full benchmark & verification suite locally or on Colab VM (outputs JSON/Markdown logs)
+# Automated CPU parity benchmark & verification suite locally (WSL2/Linux) or on Colab VM
 python3 scripts/run_benchmarks.py --mode local --threads-max 8 --b1-soups 100000
 # Or provision a clean Colab cloud instance via WSL colab CLI (Gate-1 Colab config):
 # python3 scripts/run_benchmarks.py --mode colab --threads-max 2 --b1-soups 200000 --b2-soups 100000 --colab-session golx_bench
@@ -81,19 +95,39 @@ python3 scripts/run_benchmarks.py --mode local --threads-max 8 --b1-soups 100000
 # Internal micro-benchmarks (rule compilation, lazy tri_ac, BatchGrid8x64, SparseTileGrid)
 ./build/golx bench --rule B3/S23 --threads 1 --soups 16384 --gens 256
 ./build/golx bench --rule B3/S2-i34q --threads 8 --soups 16384 --gens 256
-
-# Example manual B1 parity run (golx vs apgluxe_b3s23 at T=8, 100k soups)
-./build/golx soup --rule B3/S23 -n 100000 -s bench_b1_ --sym C1 --threads 8 --json /tmp/b1_golx.json
-python3 tests/verify_results.py --mode soup --input /tmp/b1_golx.json
-./baselines/apgmera/apgluxe_b3s23 -n 100000 -s bench_b1_ -p 8 -t 1 -i 1 -L 1
-
-# Optional CUDA Stage A throughput benchmark (requires GPU + -DGOLX_ENABLE_CUDA=ON; separate from CPU parity)
-./build/golx soup --rule B3/S23 -n 200000 -s bench_gpu_ --sym C1 --gpu --json /tmp/b1_gpu.json
 ```
 
 ---
 
-## 6. Verified Gate-1 Benchmark Results (Commit `aee53cb`)
+## 6. Verified GPU & Glider Gun Benchmark Results (`--mode gpu-bench`)
+
+All measurements in this section were produced directly by `python scripts/run_benchmarks.py --mode gpu-bench` (`results/gpu_bench/gpu_benchmark_results.json`) using native Windows `build_win\golx.exe` (`-DGOLX_ENABLE_CUDA=ON`, `clang++ 22.1.8` + `nvcc 12.8.93`) on **AMD Ryzen 7 8745H** (`threads_max=8`, AVX-512) + **NVIDIA GeForce RTX 4060 Laptop GPU** (`8188 MiB`, Compute Capability `8.9`, Driver `621.01`). Every CPU and GPU configuration ran `3` timed trials (reporting median throughput and elapsed time), and `--gpu-baseline` ran `1` timed trial.
+
+### 6.1 `golx soup` GPU vs. Multi-Threaded CPU & Legacy CUDA Baseline (`T=8`)
+
+| Benchmark | Rule & Workload | CPU (`T=8`) | Baseline CUDA (`--gpu-baseline`) | New GPU (`--gpu`, `T=8`) | Speedup vs. CPU | Speedup vs. Baseline CUDA | `verify_results.py` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **G1** | `B3/S23`, `C1`, `100,000` soups (`max_gen=25000`) | `48,693.6 soups/s` (`2.054s`) | `2,011.6 soups/s` (`49.712s`) | **`49,277.3 soups/s`** (`2.029s`) | **`1.012x`** *(peak `52,317.1`)* | **`24.497x`** | **PASS** (CPU+GPU `50/50`, `2,830` codes; legacy baseline failed odd-phase parity on sample `22`) |
+| **G2** | `B3/S2-i34q`, `C1`, `50,000` soups (`max_gen=25000`) | `22,171.4 soups/s` (`2.255s`) | `3,604.4 soups/s` (`13.872s`) | **`34,120.8 soups/s`** (`1.465s`) | **`1.539x`** | **`9.466x`** | **PASS** (`50/50`, `475` codes) |
+| **G3** | `B2e3-jnqr8/S234cijrty`, `C1`, `2,000` soups (`max_gen=1000`) | `299.8 soups/s` (`6.670s`) | `51.0 soups/s` (`39.246s`) | **`347.5 soups/s`** (`5.756s`) | **`1.159x`** | **`6.818x`** | **PASS** (`33,021` codes, `2/2` 1000-gen sample re-sims) |
+
+**Analysis**:
+- Across all three rules (`G1`–`G3`), the new persistent double-buffered GPU pipeline achieves **exact Stage A/B promotion parity** with CPU (`30,164 / 69,836` on `B3/S23`, `24,273 / 25,727` on `B3/S2-i34q`, and `166 / 1,834` on `B2e3-jnqr8/S234cijrty`) and **6.8x–24.5x speedup** over `--gpu-baseline`, while fixing the legacy prototype's missing `p1 == p3` odd-phase parity check caught by `verify_results.py` on `G1` sample `gpubench_b3s23_22`.
+- Against 8-thread Zen 4 AVX-512 CPU, GPU excels most on `B3/S2-i34q` (**`1.539x`**) because ~48.5% of soups settle in Stage A and most remaining soups resolve within `128×128` Stage B-GPU. On `B3/S23` (`69.8%` promoted) and semi-explosive `B2e3-jnqr8/S234cijrty` (`91.7%` promoted with `155,060` ash objects), wall time is bounded by CPU Stage B/C (`FastSparseGrid24` / `FastSparseGrid48` + ash canonicalization), yet the overlapped async GPU+CPU pipeline still strictly outperforms 8-thread CPU (**`1.012x`**–**`1.159x`**).
+
+### 6.2 `golx gun` CPU vs. GPU Throughput & Exact Parity (`T=8`)
+
+| Benchmark | Rule, Mode & Workload | Screened / Tested | Guns Found | CPU (`T=8`) | GPU (`T=8`) | GPU vs. CPU | Parity & `verify_results.py` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **G4** | `B3/S2-i34q`, `--mode soup`, `D2_+1`, `32,768` soups (`screen_gen=512`) | `9,601 / 32,768` (`29.3%`) | **`47`** | `6,316.8 cands/s` (`5.187s`) | **`10,381.2 cands/s`** (`3.157s`) | **`1.643x`** | **PASS** (exact 47/47 `gun` match) |
+| **G5** | `B3/S23`, `--mode soup`, `C1`, `32,768` soups (`screen_gen=512`) | `20,093 / 32,768` (`61.3%`) | `0` | `2,116.1 cands/s` (`15.485s`) | **`2,274.1 cands/s`** (`14.409s`) | **`1.075x`** | **PASS** (exact exhausted parity) |
+| **G6** | `B3/S23`, `--mode reaction`, `C1`, Gosper-component (`screen_gen=256`) | `32,883 / 37,840` (`86.9%`) | **`6`** (`p=30`) | `3,274.7 cands/s` (`11.555s`) | **`3,493.6 cands/s`** (`10.831s`) | **`1.067x`** | **PASS** (exact 6/6 `gun` match) |
+
+Notice how GPU speedup tracks the screening-to-verification ratio: when `70.7%` of candidates are eliminated by GPU Stage A/B (`G4`), GPU delivers **`1.643x`** end-to-end speedup over 8-thread Zen 4 CPU; when `61%`–`87%` of candidates remain active and flow into exact multi-threaded CPU `extract_and_verify_gun` (`G5`, `G6`), GPU still improves throughput (**`1.067x`–`1.075x`**) with **100% identical verified gun sets**.
+
+---
+
+## 7. Verified Gate-1 CPU Parity Benchmark Results (Commit `aee53cb`)
 
 ### Summary & Parity Analysis
 All measurements below were recorded on clean commit `aee53cb` after full build (`bash scripts/build.sh`), `ctest` (`3/3` PASS), `verify_results.py --self-test` (`5/5` PASS), and `verify_results.py --check-repo` (PASS). Every single emitted `golx` result (`B1`–`B7`, `--complete 1`, and `--mode catalyst`) passed independent verification at **100%** (`0` failures).
@@ -101,9 +135,9 @@ All measurements below were recorded on clean commit `aee53cb` after full build 
 - **Local Multi-Core Environment (`WSL2 Ubuntu 22.04`)**: `AMD Ryzen 7 8745H` (Zen 4), `12` logical CPUs (`6 cores x 2 SMT`), `avx512f/bw/dq/vl/vpopcntdq=1 avx2=1 bmi2=1`, `g++ 11.4.0`.
 - **Honest `B1` (`B3/S23 C1`) vs `B2`–`B7` Assessment**:
   - On multi-thread `B1` with AVX-512 (`20k` soups, `T=8` Ryzen), `golx` beats `apgluxe` at **`1.189x`** (`79,826.31` vs `67,136.62 soups/s`) and reaches near-parity at `100k` `T=8` (**`0.987x`**, `86,913.09` vs `88,014.78 soups/s`). On single-thread `T=1` (`0.831x` Colab Broadwell AVX2, `0.854x`–`0.929x` Ryzen) and 2-vCPU Colab AVX2 (`0.824x` `T=2`), `golx` still trails `apgluxe`'s hand-tuned `lifelib` assembly (`VTile28`/`VTile44`).
-  - Across **`B2`–`B7`**, `golx` wins decisively (**`1.40x`–`59.75x`**): `7.09x`–`7.52x` on INT soup census (`B2`), `28.33x`–`59.75x` on spaceships (`B3`–`B5`), `1.52x`–`10.65x` on `B3/S23` drifters (`B6`), and `1.40x`–`3.27x` on INT spark oscillators (`B7`, `--max-gen 200`).
+  - Across **`B2`–`B7`**, `golx` wins decisively (**`1.40x`–`59.75x`**): `7.09x`–`7.52x` on INT soup census (`B2`), `28.33x`–`59.75x` on narrow/medium spaceships (`B3`–`B5`), `1.52x`–`10.65x` on `B3/S23` drifters (`B6`), and `1.40x`–`3.27x` on INT spark oscillators (`B7`, `--max-gen 200`).
 
-### 6.1 Colab Standard CPU VM Controlled Parity (`B1`–`B7`, `T=1` & `T=2`)
+### 7.1 Colab Standard CPU VM Controlled Parity (`B1`–`B7`, `T=1` & `T=2`)
 
 #### Soup Census (`B1`, `B2` — `golx soup` vs `apgluxe`)
 
@@ -140,7 +174,7 @@ All measurements below were recorded on clean commit `aee53cb` after full build 
 | **B7** | `B3/S23-a5` spark (`15s`, `--max-gen 200`) | `T=2` | `15.0088s`, **`289` unique** (`16.21M` nodes) | `drift`: `15.0369s`, `143` printed (`856` raw osc, `118.77M` steps) | **`2.021x`** unique vs `drift.printed_results` | **PASS** (`289/289` c0) |
 | **B7 (`K=20`)** | `B3/S23-a5` first `20` outcomes | `T=1` | **`3.2430s`** (`20` outcomes, `2.85M` nodes) | `drift`: `4.5383s` (`20` matches) | **`1.399x`** faster | **PASS** (`20/20` c0) |
 
-### 6.2 Local Multi-Core Ryzen Spot Matrix (`B1` & `B7`, `T=1` & `T=8`)
+### 7.2 Local Multi-Core Ryzen Spot Matrix (`B1` & `B7`, `T=1` & `T=8`)
 
 > Hardware: `AMD Ryzen 7 8745H` (Zen 4, AVX-512F/BW/DQ/VL/VPOPCNTDQ + AVX2 + BMI2, WSL2 Ubuntu 22.04, `g++ 11.4.0`).
 
@@ -154,6 +188,11 @@ All measurements below were recorded on clean commit `aee53cb` after full build 
 | **B7 (8s)** | `B3/S23-a5` spark (`C!`, `--max-gen 200`) | `T=8` | `8.0271s`, **`2,666` unique** (`173.07M` nodes) | `drift`: `8.0208s`, `815` printed (`12,758` raw osc, `964.14M` steps) | **`3.271x`** unique vs `drift.printed` | **PASS** (`2,666/2,666` c0) |
 | **B7 (`K=20`)** | `B3/S23-a5` first `20` outcomes | `T=1` | **`0.6953s`** (`20` outcomes, `2.85M` nodes) | `drift`: `1.5058s` (`20` matches) | **`2.166x`** faster | **PASS** (`20/20` c0) |
 
-### 6.3 Optional CUDA Acceleration Status (Separated from CPU Parity)
+### 7.3 Oblique Knightship `(2,1)c/6` Scope & Partial-Resume Verification
 
-All official Gate-1 parity runs documented above were executed strictly on **CPU-only** environments (`Google Colab Standard CPU VM` without a CUDA GPU device, and `WSL2` Ryzen CPU-vs-CPU parity). Optional CUDA Stage-A acceleration (`golx soup --gpu`, enabled via `-DGOLX_ENABLE_CUDA=ON`) remains an experimental extra mode and is intentionally excluded from CPU-vs-CPU parity tables.
+1. **Realistic Wide-Knightship Scaling**:
+   - On narrow/medium orthogonal and diagonal searches (`c/3`, `c/4d`, `c/5` in `B3`–`B5`), `golx` achieves `28.33x`–`59.75x` speedup over `ikpx2`.
+   - On oblique `(2,1)c/6` knightships (`B3/S23`, `T=2`, Ryzen 7 8745H WSL2), speedup over `ikpx2` is substantial at narrow widths (`w=6..9` vs `ikpx2` logical width `12..18`, showing `23.3x -> 11.9x -> 5.2x -> >3.7x`) and **narrows as width grows**, because wide oblique sheared fronts generate deep global SAT coupling where `ikpx2`'s native CDCL (`kissat`/`cadical`) remains highly competitive.
+2. **Oblique Partial Resume & Best-Partial Verification (Commit `5391e1b`)**:
+   - Regression tests `#6` and `#7` in `tests/test_engines.cpp` permanently verify `P`-phase oblique seeding on both complete **Sir Robin** (`p=6 (1,2) pop=293`, tested under both `(-1,-2)c/6` and `(2,1)c/6`) and unfinished `almost.rle` (`best_partial_depth >= 65`, resuming search without false exhaustion).
+   - Use `--partial-out <path>` and `--show-partials` to export/inspect the deepest partial frontier in open-width or time-limited runs while keeping `--json <path>` strictly compatible with `verify_results.py --mode ship`.

@@ -13,11 +13,15 @@ option(GOLX_ENABLE_CUDA "Enable optional CUDA soup acceleration" OFF)
 option(GOLX_ENABLE_JIT "Enable optional guarded x86-64 JIT for Tier-2 rules" OFF)
 
 if(MSVC)
-    add_compile_options(/W3)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/W3>)
 else()
-    add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+    add_compile_options(
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall>
+        $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
+        $<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-parameter>
+    )
     if(CMAKE_BUILD_TYPE STREQUAL "Release")
-        add_compile_options(-O3)
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-O3>)
     endif()
 endif()
 
@@ -38,6 +42,8 @@ set(GOLX_CANDIDATE_SOURCES
     src/engines/soup_engine.cpp
     src/engines/ship_engine.cpp
     src/engines/react_engine.cpp
+    src/engines/gun_engine.cpp
+    src/cuda/gpu_rule_plan.cpp
 )
 
 set(GOLX_LIB_SOURCES)
@@ -67,19 +73,60 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/rules/rule_kernels_avx2.cpp")
     endif()
 endif()
 
-if(GOLX_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/soup_cuda.cu")
+set(GOLX_CUDA_SOURCES)
+if(GOLX_ENABLE_CUDA)
+    foreach(cu_file
+            src/cuda/soup_cuda.cu
+            src/cuda/soup_cuda_baseline.cu
+            src/cuda/catalyst_cuda.cu
+            src/cuda/gun_cuda.cu)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${cu_file}")
+            list(APPEND GOLX_CUDA_SOURCES "${cu_file}")
+        endif()
+    endforeach()
+endif()
+
+set(_golx_win_gnu_driver FALSE)
+if(WIN32 AND NOT MSVC)
+    set(_golx_win_gnu_driver TRUE)
+endif()
+
+if(GOLX_ENABLE_CUDA AND GOLX_CUDA_SOURCES)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+        set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89" CACHE STRING "CUDA architectures" FORCE)
+    endif()
+    if(_golx_win_gnu_driver AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
+        set(CMAKE_CUDA_RUNTIME_LIBRARY "None" CACHE STRING "CUDA runtime library" FORCE)
+    endif()
     enable_language(CUDA)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-    list(APPEND GOLX_LIB_SOURCES src/cuda/soup_cuda.cu)
+    set(CMAKE_CUDA_EXTENSIONS OFF)
+    if(_golx_win_gnu_driver)
+        find_package(CUDAToolkit REQUIRED)
+    endif()
+    add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-O3>)
+    if(MSVC OR (WIN32 AND NOT MINGW))
+        add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/O2>)
+    else()
+        add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-O3>)
+    endif()
+    list(APPEND GOLX_LIB_SOURCES ${GOLX_CUDA_SOURCES})
 endif()
 
 add_library(golx_lib STATIC ${GOLX_LIB_SOURCES})
 target_include_directories(golx_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(golx_lib PUBLIC Threads::Threads)
 
-if(GOLX_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/soup_cuda.cu")
+if(GOLX_ENABLE_CUDA AND GOLX_CUDA_SOURCES)
     target_compile_definitions(golx_lib PUBLIC GOLX_HAS_CUDA=1)
+    if(_golx_win_gnu_driver)
+        find_library(GOLX_CUDART_STATIC_LIB
+            NAMES cudart_static
+            HINTS "${CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES}" "${CUDAToolkit_LIBRARY_DIR}"
+            REQUIRED)
+        target_link_libraries(golx_lib PUBLIC "${GOLX_CUDART_STATIC_LIB}")
+    endif()
 endif()
 
 if(GOLX_ENABLE_JIT)
@@ -94,7 +141,7 @@ endif()
 enable_testing()
 
 set(GOLX_REGISTERED_TESTS)
-foreach(test_name test_rules test_core_solver test_engines)
+foreach(test_name test_rules test_core_solver test_engines test_cuda_and_gun)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${test_name}.cpp")
         add_executable(${test_name} "tests/${test_name}.cpp")
         target_link_libraries(${test_name} PRIVATE golx_lib Threads::Threads)

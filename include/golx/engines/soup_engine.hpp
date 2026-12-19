@@ -22,6 +22,7 @@ struct SoupConfig {
     bool use_hashsoup = true;
     bool allow_glider_peeling = false;
     bool use_gpu = false;
+    bool use_baseline_cuda = false;
     size_t sample_count = 100;
 };
 

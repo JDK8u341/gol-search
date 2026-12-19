@@ -32,6 +32,7 @@ struct ReactConfig {
     uint64_t seed = 1;
     size_t max_outcomes = 64;  // 0 = exhaust
     double max_time_sec = 0.0;
+    bool use_gpu = false;
 };
 
 struct ReactResult {
