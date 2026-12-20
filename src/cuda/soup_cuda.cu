@@ -15,8 +15,11 @@
 namespace golx::cuda {
 namespace {
 
+__constant__ GpuRulePlan c_soup_plan;
+__constant__ GpuShipPeelTable c_soup_ships;
+
 // =============================================================================
-// Device Helpers & Kernels
+// Device Data Structures & Helpers
 // =============================================================================
 
 struct alignas(8) StageBMeta {
@@ -24,39 +27,67 @@ struct alignas(8) StageBMeta {
     int32_t gen;
 };
 
-struct alignas(8) StageAHostHeader {
-    uint32_t local_idx;
-    uint32_t flags;
-    int32_t gen;
-    int32_t min_y;
-    int32_t max_y;
-    uint32_t u2_off;
-};
-
-struct alignas(8) StageBHostHeader {
-    uint32_t local_idx;
-    uint32_t flags;
-    int32_t gen;
-    int32_t min_y;
-    int32_t max_y;
-    uint32_t u4_off;
-};
-
 struct alignas(16) BatchCounters {
     uint32_t empty_stage_a;
+    uint32_t empty_maxgen_a;
     uint32_t empty_stage_b;
     uint32_t n_a_items;
-    uint32_t n_a_u2;
+    uint32_t n_a_u64;
     uint32_t n_b_in;
     uint32_t n_b_items;
-    uint32_t n_b_u4;
-    uint32_t pad;
+    uint32_t n_b_u128;
+    uint32_t n_b2_in;
+    uint32_t n_b2_items;
+    uint32_t n_b2_u256;
+    uint32_t n_b3_in;
+    uint32_t n_b3_items;
+    uint32_t n_b3_u512;
+    uint32_t n_peeled_out;
+    uint32_t next_b;
+    uint32_t next_b2;
+    uint32_t next_b3;
+    uint32_t ash_counts[GpuAshStripPlan::kNumShapes];
+    uint32_t ship_counts[GpuShipPeelTable::kMaxClasses];
 };
+
+static constexpr uint32_t kMaxPeeledShips = 24u;
+static constexpr uint32_t kMaxCandShips = 8u;
+static constexpr uint32_t kMaxB3WorkBlocks = 128u;
 
 struct GpuSeedOut {
     int32_t width;
     int32_t height;
     uint32_t rows[32];
+};
+
+struct PeeledSoupShip {
+    int16_t x0;
+    int16_t y0;
+    int8_t dx;
+    int8_t dy;
+    uint8_t w;
+    uint8_t h;
+    uint8_t period;
+    uint8_t ship_class;
+    int32_t gen_peeled;
+};
+
+struct alignas(8) B2PeeledCarry {
+    uint32_t orig_b_idx;
+    uint32_t n_peeled;
+    PeeledSoupShip ships[kMaxPeeledShips];
+};
+
+struct CandSoupShip {
+    int16_t x0;
+    int16_t y0;
+    int8_t dx;
+    int8_t dy;
+    uint8_t w;
+    uint8_t h;
+    uint8_t period;
+    uint8_t ship_class;
+    uint32_t rows6[6];
 };
 
 __device__ __forceinline__ uint32_t eval_fast_word(const GpuRulePlan& plan,
@@ -92,71 +123,147 @@ __device__ __forceinline__ uint2 eval_fast_row64(const GpuRulePlan& plan,
     return out;
 }
 
-__device__ __forceinline__ uint4 eval_fast_row128(const GpuRulePlan& plan,
-                                                  uint4 rn, uint4 rc, uint4 rs) {
-    uint4 out;
-    out.x = eval_fast_word(
-        plan,
-        __funnelshift_r(rs.x, rs.y, 1), rs.x, rs.x << 1,
-        __funnelshift_r(rc.x, rc.y, 1), rc.x << 1,
-        __funnelshift_r(rn.x, rn.y, 1), rn.x, rn.x << 1,
-        rc.x);
-    out.y = eval_fast_word(
-        plan,
-        __funnelshift_r(rs.y, rs.z, 1), rs.y, __funnelshift_l(rs.x, rs.y, 1),
-        __funnelshift_r(rc.y, rc.z, 1), __funnelshift_l(rc.x, rc.y, 1),
-        __funnelshift_r(rn.y, rn.z, 1), rn.y, __funnelshift_l(rn.x, rn.y, 1),
-        rc.y);
-    out.z = eval_fast_word(
-        plan,
-        __funnelshift_r(rs.z, rs.w, 1), rs.z, __funnelshift_l(rs.y, rs.z, 1),
-        __funnelshift_r(rc.z, rc.w, 1), __funnelshift_l(rc.y, rc.z, 1),
-        __funnelshift_r(rn.z, rn.w, 1), rn.z, __funnelshift_l(rn.y, rn.z, 1),
-        rc.z);
-    out.w = eval_fast_word(
-        plan,
-        rs.w >> 1, rs.w, __funnelshift_l(rs.z, rs.w, 1),
-        rc.w >> 1, __funnelshift_l(rc.z, rc.w, 1),
-        rn.w >> 1, rn.w, __funnelshift_l(rn.z, rn.w, 1),
-        rc.w);
-    return out;
+__device__ __forceinline__ uint64_t soup_hash_mix64(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
 }
 
-__device__ __forceinline__ bool is_pop_periodic_dev(const int64_t pop_hist[32], int pop_count) {
-    if (pop_count >= 4) {
-        const int64_t p_last = pop_hist[(pop_count - 1) & 31];
-        bool same = true;
-        for (int k = 2; k <= 4; ++k) {
-            if (pop_hist[(pop_count - k) & 31] != p_last) {
-                same = false;
-                break;
-            }
-        }
-        if (same) return true;
+__device__ __forceinline__ uint64_t warp_xor_u64(uint64_t v) {
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        v ^= __shfl_xor_sync(0xFFFFFFFFu, v, off);
     }
-    if (pop_count >= 14) {
-        for (int pb = 2; pb <= 8; ++pb) {
-            bool ok = true;
-            for (int k = 1; k <= 6; ++k) {
-                if (pop_hist[(pop_count - k) & 31] != pop_hist[(pop_count - k - pb) & 31]) {
-                    ok = false;
-                    break;
-                }
-            }
-            if (ok) return true;
-        }
+    return v;
+}
+
+template <int W_WORDS>
+__device__ __forceinline__ bool soup_row_has_bits(const uint32_t row[W_WORDS], int x_lo, int x_hi) {
+    constexpr int W_BITS = W_WORDS * 32;
+    if (x_lo > x_hi || x_hi < 0 || x_lo >= W_BITS) return false;
+    if (x_lo < 0) x_lo = 0;
+    if (x_hi >= W_BITS) x_hi = W_BITS - 1;
+    const int w0 = x_lo >> 5;
+    const int w1 = x_hi >> 5;
+    const uint32_t m0 = 0xFFFFFFFFu << (x_lo & 31);
+    const uint32_t m1 = 0xFFFFFFFFu >> (31 - (x_hi & 31));
+    if (w0 == w1) return (row[w0] & (m0 & m1)) != 0u;
+    if ((row[w0] & m0) != 0u) return true;
+    for (int w = w0 + 1; w < w1; ++w) {
+        if (row[w] != 0u) return true;
     }
-    if (pop_count >= 21) {
-        bool ok15 = true;
-        for (int k = 1; k <= 6; ++k) {
-            if (pop_hist[(pop_count - k) & 31] != pop_hist[(pop_count - k - 15) & 31]) {
-                ok15 = false;
-                break;
-            }
+    return (row[w1] & m1) != 0u;
+}
+
+// Speed-of-light strict soundness check (kSep = 10, verified every 4 gens -> 10 - 4 - 1 = 5 > 2):
+// returns true if ANY live cell in `row` (outside the candidate ship's own [x0..x1] x [y0..y1] box)
+// violates the 10-cell forward ray separation invariant.
+template <int W_WORDS>
+__device__ __forceinline__ bool soup_ship_sep_violated(int y, const uint32_t row[W_WORDS], const CandSoupShip& sh) {
+    constexpr int W_BITS = W_WORDS * 32;
+    constexpr int kSep = 10;
+    const int x0 = sh.x0;
+    const int y0 = sh.y0;
+    const int x1 = x0 + static_cast<int>(sh.w) - 1;
+    const int y1 = y0 + static_cast<int>(sh.h) - 1;
+
+    if (sh.dx != 0 && sh.dy != 0) {
+        const bool y_bad = (sh.dy > 0) ? (y > y0 - kSep) : (y < y1 + kSep);
+        if (!y_bad) return false;
+        const int bx_lo = (sh.dx > 0) ? (x0 - (kSep - 1)) : 0;
+        const int bx_hi = (sh.dx > 0) ? (W_BITS - 1) : (x1 + (kSep - 1));
+        if (y >= y0 && y <= y1) {
+            if (soup_row_has_bits<W_WORDS>(row, bx_lo, x0 - 1)) return true;
+            if (soup_row_has_bits<W_WORDS>(row, x1 + 1, bx_hi)) return true;
+            return false;
         }
-        if (ok15) return true;
+        return soup_row_has_bits<W_WORDS>(row, bx_lo, bx_hi);
+    } else if (sh.dx != 0) {
+        const int bx_lo = (sh.dx > 0) ? (x0 - (kSep - 1)) : 0;
+        const int bx_hi = (sh.dx > 0) ? (W_BITS - 1) : (x1 + (kSep - 1));
+        if (y >= y0 && y <= y1) {
+            if (soup_row_has_bits<W_WORDS>(row, bx_lo, x0 - 1)) return true;
+            if (soup_row_has_bits<W_WORDS>(row, x1 + 1, bx_hi)) return true;
+            return false;
+        }
+        return soup_row_has_bits<W_WORDS>(row, bx_lo, bx_hi);
+    } else {
+        const bool y_bad = (sh.dy > 0) ? (y > y0 - kSep) : (y < y1 + kSep);
+        if (!y_bad) return false;
+        if (y >= y0 && y <= y1) {
+            if (soup_row_has_bits<W_WORDS>(row, 0, x0 - 1)) return true;
+            if (soup_row_has_bits<W_WORDS>(row, x1 + 1, W_BITS - 1)) return true;
+            return false;
+        }
+        uint32_t any = 0u;
+        #pragma unroll
+        for (int w = 0; w < W_WORDS; ++w) any |= row[w];
+        return any != 0u;
     }
-    return false;
+}
+
+template <int W_WORDS>
+__device__ __forceinline__ bool soup_peeled_quadrant_violated(int y,
+                                                              const uint32_t row[W_WORDS],
+                                                              const PeeledSoupShip& p,
+                                                              int cur_gen) {
+    constexpr int W_BITS = W_WORDS * 32;
+    constexpr int kSep = 10;
+    const int steps = (cur_gen - p.gen_peeled) / static_cast<int>(p.period);
+    const int px0 = static_cast<int>(p.x0) + steps * static_cast<int>(p.dx);
+    const int py0 = static_cast<int>(p.y0) + steps * static_cast<int>(p.dy);
+    const int px1 = px0 + static_cast<int>(p.w) - 1;
+    const int py1 = py0 + static_cast<int>(p.h) - 1;
+
+    if (p.dx != 0 && p.dy != 0) {
+        const bool y_bad = (p.dy > 0) ? (y > py0 - kSep) : (y < py1 + kSep);
+        if (!y_bad) return false;
+        const int bx_lo = (p.dx > 0) ? (px0 - (kSep - 1)) : 0;
+        const int bx_hi = (p.dx > 0) ? (W_BITS - 1) : (px1 + (kSep - 1));
+        return soup_row_has_bits<W_WORDS>(row, bx_lo, bx_hi);
+    } else if (p.dx != 0) {
+        const int bx_lo = (p.dx > 0) ? (px0 - (kSep - 1)) : 0;
+        const int bx_hi = (p.dx > 0) ? (W_BITS - 1) : (px1 + (kSep - 1));
+        return soup_row_has_bits<W_WORDS>(row, bx_lo, bx_hi);
+    } else {
+        const bool y_bad = (p.dy > 0) ? (y > py0 - kSep) : (y < py1 + kSep);
+        if (!y_bad) return false;
+        uint32_t any = 0u;
+        #pragma unroll
+        for (int w = 0; w < W_WORDS; ++w) any |= row[w];
+        return any != 0u;
+    }
+}
+
+__device__ __forceinline__ bool soup_ships_pairwise_clear(const CandSoupShip& cand,
+                                                          const PeeledSoupShip& p,
+                                                          int cur_gen) {
+    constexpr int kSep = 10;
+    const int steps = (cur_gen - p.gen_peeled) / static_cast<int>(p.period);
+    const int px0 = static_cast<int>(p.x0) + steps * static_cast<int>(p.dx);
+    const int py0 = static_cast<int>(p.y0) + steps * static_cast<int>(p.dy);
+    const int px1 = px0 + static_cast<int>(p.w) - 1;
+    const int py1 = py0 + static_cast<int>(p.h) - 1;
+    const int cx0 = cand.x0;
+    const int cy0 = cand.y0;
+    const int cx1 = cx0 + static_cast<int>(cand.w) - 1;
+    const int cy1 = cy0 + static_cast<int>(cand.h) - 1;
+
+    const int gx = (cx0 > px1) ? (cx0 - px1) : ((px0 > cx1) ? (px0 - cx1) : 0);
+    const int gy = (cy0 > py1) ? (cy0 - py1) : ((py0 > cy1) ? (py0 - cy1) : 0);
+    if (gx < kSep && gy < kSep) return false;
+
+    const int rdx = static_cast<int>(cand.dx) * static_cast<int>(p.period) -
+                    static_cast<int>(p.dx) * static_cast<int>(cand.period);
+    const int rdy = static_cast<int>(cand.dy) * static_cast<int>(p.period) -
+                    static_cast<int>(p.dy) * static_cast<int>(cand.period);
+    if (rdx == 0 && rdy == 0) return true;
+    return (rdx > 0 && cx0 > px1 + 7) ||
+           (rdx < 0 && cx1 < px0 - 7) ||
+           (rdy > 0 && cy0 > py1 + 7) ||
+           (rdy < 0 && cy1 < py0 - 7);
 }
 
 // -----------------------------------------------------------------------------
@@ -341,27 +448,31 @@ __global__ void stage_a_compat_kernel(const GpuRulePlan* __restrict__ d_plan,
 }
 
 // -----------------------------------------------------------------------------
-// Stage A: High-Throughput Warp-Per-Soup 64x64 Kernel (4 warps/block)
+// Stage A: Warp-Per-Soup 64x64 + Warp-Local Exact 8-Shape GPU Ash Stripping
 // -----------------------------------------------------------------------------
 
-template <bool UseShmemRegs>
-__global__ void stage_a_pipeline_kernel(const GpuRulePlan* __restrict__ d_plan,
-                                        const uint64_t* __restrict__ d_init_64,
+template <GpuRuleTier Tier>
+__global__ void stage_a_pipeline_kernel(const uint64_t* __restrict__ d_init_64,
                                         uint32_t cnt,
                                         uint64_t base_soup_idx,
                                         uint64_t sample_count,
                                         int eff_stage_a_max,
                                         int max_gen,
+                                        uint32_t ash_enable_mask,
                                         BatchCounters* __restrict__ d_counts,
-                                        StageAHostHeader* __restrict__ d_a_headers,
-                                        uint2* __restrict__ d_a_payload,
+                                        GpuSoupCompactHeader* __restrict__ d_a_headers,
+                                        uint64_t* __restrict__ d_a_payload,
                                         uint64_t* __restrict__ d_b_in_cur,
                                         uint64_t* __restrict__ d_b_in_prev,
                                         StageBMeta* __restrict__ d_b_in_meta) {
-    [[maybe_unused]] __shared__ uint32_t s_regs[UseShmemRegs ? GpuRulePlan::kMaxGpuRegs : 1][128];
+    extern __shared__ uint32_t s_dyn_regs[];
+    __shared__ uint32_t s_a_grid[4][66][2];
+    __shared__ uint32_t s_a_d5[4][66][2];
 
-    const uint32_t soup_local_idx = static_cast<uint32_t>((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
-    const int lane = threadIdx.x & 31;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp_in_blk = tid >> 5;
+    const int lane = static_cast<int>(tid & 31u);
+    const uint32_t soup_local_idx = blockIdx.x * 4u + warp_in_blk;
     if (soup_local_idx >= cnt) return;
 
     const uint2* src = reinterpret_cast<const uint2*>(
@@ -370,34 +481,75 @@ __global__ void stage_a_pipeline_kernel(const GpuRulePlan* __restrict__ d_plan,
     uint2 cur_b = src[lane + 32];
     uint2 p1_t = make_uint2(0u, 0u);
     uint2 p1_b = make_uint2(0u, 0u);
+    constexpr unsigned mask = 0xFFFFFFFFu;
 
     auto step_pair = [&](uint2 in_t, uint2 in_b, uint2& out_t, uint2& out_b) {
-        constexpr unsigned mask = 0xFFFFFFFFu;
-        const uint32_t up_tx = __shfl_up_sync(mask, in_t.x, 1);
-        const uint32_t up_ty = __shfl_up_sync(mask, in_t.y, 1);
-        const uint32_t dn_tx = __shfl_down_sync(mask, in_t.x, 1);
-        const uint32_t dn_ty = __shfl_down_sync(mask, in_t.y, 1);
-        const uint32_t up_bx = __shfl_up_sync(mask, in_b.x, 1);
-        const uint32_t up_by = __shfl_up_sync(mask, in_b.y, 1);
-        const uint32_t dn_bx = __shfl_down_sync(mask, in_b.x, 1);
-        const uint32_t dn_by = __shfl_down_sync(mask, in_b.y, 1);
+        if constexpr (Tier == GpuRuleTier::B3S23Fast) {
+            uint2 hst, hct, hsb, hcb;
+            detail::row64_hshc(in_t, hst, hct);
+            detail::row64_hshc(in_b, hsb, hcb);
 
-        const uint32_t b0x = __shfl_sync(mask, in_b.x, 0);
-        const uint32_t b0y = __shfl_sync(mask, in_b.y, 0);
-        const uint32_t t31x = __shfl_sync(mask, in_t.x, 31);
-        const uint32_t t31y = __shfl_sync(mask, in_t.y, 31);
+            const uint32_t up_hstx = __shfl_up_sync(mask, hst.x, 1);
+            const uint32_t up_hsty = __shfl_up_sync(mask, hst.y, 1);
+            const uint32_t dn_hstx = __shfl_down_sync(mask, hst.x, 1);
+            const uint32_t dn_hsty = __shfl_down_sync(mask, hst.y, 1);
+            const uint32_t up_hctx = __shfl_up_sync(mask, hct.x, 1);
+            const uint32_t up_hcty = __shfl_up_sync(mask, hct.y, 1);
+            const uint32_t dn_hctx = __shfl_down_sync(mask, hct.x, 1);
+            const uint32_t dn_hcty = __shfl_down_sync(mask, hct.y, 1);
 
-        const uint2 tn = (lane == 0) ? make_uint2(0u, 0u) : make_uint2(up_tx, up_ty);
-        const uint2 ts = (lane == 31) ? make_uint2(b0x, b0y) : make_uint2(dn_tx, dn_ty);
-        const uint2 bn = (lane == 0) ? make_uint2(t31x, t31y) : make_uint2(up_bx, up_by);
-        const uint2 bs = (lane == 31) ? make_uint2(0u, 0u) : make_uint2(dn_bx, dn_by);
+            const uint32_t up_hsbx = __shfl_up_sync(mask, hsb.x, 1);
+            const uint32_t up_hsby = __shfl_up_sync(mask, hsb.y, 1);
+            const uint32_t dn_hsbx = __shfl_down_sync(mask, hsb.x, 1);
+            const uint32_t dn_hsby = __shfl_down_sync(mask, hsb.y, 1);
+            const uint32_t up_hcbx = __shfl_up_sync(mask, hcb.x, 1);
+            const uint32_t up_hcby = __shfl_up_sync(mask, hcb.y, 1);
+            const uint32_t dn_hcbx = __shfl_down_sync(mask, hcb.x, 1);
+            const uint32_t dn_hcby = __shfl_down_sync(mask, hcb.y, 1);
 
-        if constexpr (UseShmemRegs) {
-            out_t = detail::eval_rule_row64(*d_plan, s_regs, threadIdx.x, tn, in_t, ts);
-            out_b = detail::eval_rule_row64(*d_plan, s_regs, threadIdx.x, bn, in_b, bs);
+            const uint32_t b0_hsx = __shfl_sync(mask, hsb.x, 0);
+            const uint32_t b0_hsy = __shfl_sync(mask, hsb.y, 0);
+            const uint32_t b0_hcx = __shfl_sync(mask, hcb.x, 0);
+            const uint32_t b0_hcy = __shfl_sync(mask, hcb.y, 0);
+            const uint32_t t31_hsx = __shfl_sync(mask, hst.x, 31);
+            const uint32_t t31_hsy = __shfl_sync(mask, hst.y, 31);
+            const uint32_t t31_hcx = __shfl_sync(mask, hct.x, 31);
+            const uint32_t t31_hcy = __shfl_sync(mask, hct.y, 31);
+
+            const uint2 thsn = (lane == 0) ? make_uint2(0u, 0u) : make_uint2(up_hstx, up_hsty);
+            const uint2 thcn = (lane == 0) ? make_uint2(0u, 0u) : make_uint2(up_hctx, up_hcty);
+            const uint2 thss = (lane == 31) ? make_uint2(b0_hsx, b0_hsy) : make_uint2(dn_hstx, dn_hsty);
+            const uint2 thcs = (lane == 31) ? make_uint2(b0_hcx, b0_hcy) : make_uint2(dn_hctx, dn_hcty);
+
+            const uint2 bhsn = (lane == 0) ? make_uint2(t31_hsx, t31_hsy) : make_uint2(up_hsbx, up_hsby);
+            const uint2 bhcn = (lane == 0) ? make_uint2(t31_hcx, t31_hcy) : make_uint2(up_hcbx, up_hcby);
+            const uint2 bhss = (lane == 31) ? make_uint2(0u, 0u) : make_uint2(dn_hsbx, dn_hsby);
+            const uint2 bhcs = (lane == 31) ? make_uint2(0u, 0u) : make_uint2(dn_hcbx, dn_hcby);
+
+            out_t = detail::eval_b3s23_row64_from_hshc(in_t, thsn, hst, thss, thcn, hct, thcs);
+            out_b = detail::eval_b3s23_row64_from_hshc(in_b, bhsn, hsb, bhss, bhcn, hcb, bhcs);
         } else {
-            out_t = eval_fast_row64(*d_plan, tn, in_t, ts);
-            out_b = eval_fast_row64(*d_plan, bn, in_b, bs);
+            const uint32_t up_tx = __shfl_up_sync(mask, in_t.x, 1);
+            const uint32_t up_ty = __shfl_up_sync(mask, in_t.y, 1);
+            const uint32_t dn_tx = __shfl_down_sync(mask, in_t.x, 1);
+            const uint32_t dn_ty = __shfl_down_sync(mask, in_t.y, 1);
+            const uint32_t up_bx = __shfl_up_sync(mask, in_b.x, 1);
+            const uint32_t up_by = __shfl_up_sync(mask, in_b.y, 1);
+            const uint32_t dn_bx = __shfl_down_sync(mask, in_b.x, 1);
+            const uint32_t dn_by = __shfl_down_sync(mask, in_b.y, 1);
+
+            const uint32_t b0x = __shfl_sync(mask, in_b.x, 0);
+            const uint32_t b0y = __shfl_sync(mask, in_b.y, 0);
+            const uint32_t t31x = __shfl_sync(mask, in_t.x, 31);
+            const uint32_t t31y = __shfl_sync(mask, in_t.y, 31);
+
+            const uint2 tn = (lane == 0) ? make_uint2(0u, 0u) : make_uint2(up_tx, up_ty);
+            const uint2 ts = (lane == 31) ? make_uint2(b0x, b0y) : make_uint2(dn_tx, dn_ty);
+            const uint2 bn = (lane == 0) ? make_uint2(t31x, t31y) : make_uint2(up_bx, up_by);
+            const uint2 bs = (lane == 31) ? make_uint2(0u, 0u) : make_uint2(dn_bx, dn_by);
+
+            out_t = detail::eval_rule_row64_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid, tn, in_t, ts);
+            out_b = detail::eval_rule_row64_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid, bn, in_b, bs);
         }
     };
 
@@ -425,7 +577,7 @@ __global__ void stage_a_pipeline_kernel(const GpuRulePlan* __restrict__ d_plan,
             (lane <= 1 && (both_tx | both_ty) != 0u) ||
             (lane >= 30 && (both_bx | both_by) != 0u);
 
-        if (__any_sync(0xFFFFFFFFu, lane_border)) {
+        if (__any_sync(mask, lane_border)) {
             border = true;
             cur_t = cur_new_t;
             cur_b = cur_new_b;
@@ -438,13 +590,13 @@ __global__ void stage_a_pipeline_kernel(const GpuRulePlan* __restrict__ d_plan,
             (cur_new_t.x != cur_t.x) || (cur_new_t.y != cur_t.y) ||
             (cur_new_b.x != cur_b.x) || (cur_new_b.y != cur_b.y);
 
-        if (!__any_sync(0xFFFFFFFFu, lane_diff)) {
+        if (!__any_sync(mask, lane_diff)) {
             p2_eq = true;
             if (gen >= 4) {
                 const bool lane_diff_odd =
                     (p1_new_t.x != p1_t.x) || (p1_new_t.y != p1_t.y) ||
                     (p1_new_b.x != p1_b.x) || (p1_new_b.y != p1_b.y);
-                if (!__any_sync(0xFFFFFFFFu, lane_diff_odd)) {
+                if (!__any_sync(mask, lane_diff_odd)) {
                     odd_phase = true;
                 }
             }
@@ -463,7 +615,7 @@ __global__ void stage_a_pipeline_kernel(const GpuRulePlan* __restrict__ d_plan,
 
     const bool empty_ok =
         p2_eq && !border &&
-        !__any_sync(0xFFFFFFFFu,
+        !__any_sync(mask,
                     (cur_t.x | cur_t.y | cur_b.x | cur_b.y |
                      p1_t.x | p1_t.y | p1_b.x | p1_b.y) != 0u);
 
@@ -475,7 +627,7 @@ __global__ void stage_a_pipeline_kernel(const GpuRulePlan* __restrict__ d_plan,
                 atomicAdd(&d_counts->empty_stage_a, 1u);
             } else {
                 const uint32_t slot = atomicAdd(&d_counts->n_a_items, 1u);
-                d_a_headers[slot] = StageAHostHeader{
+                d_a_headers[slot] = GpuSoupCompactHeader{
                     soup_local_idx, GPU_SOUP_EMPTY_64, gen, 0, -1, 0u};
             }
         }
@@ -483,10 +635,94 @@ __global__ void stage_a_pipeline_kernel(const GpuRulePlan* __restrict__ d_plan,
     }
 
     if ((p2_eq && !border) || (gen >= max_gen)) {
-        const uint2 out_t = (p2_eq && !border && odd_phase) ? p1_t : cur_t;
-        const uint2 out_b = (p2_eq && !border && odd_phase) ? p1_b : cur_b;
-        const unsigned mask_t = __ballot_sync(0xFFFFFFFFu, (out_t.x | out_t.y) != 0u);
-        const unsigned mask_b = __ballot_sync(0xFFFFFFFFu, (out_b.x | out_b.y) != 0u);
+        uint2 out_t = (p2_eq && !border && odd_phase) ? p1_t : cur_t;
+        uint2 out_b = (p2_eq && !border && odd_phase) ? p1_b : cur_b;
+
+        // GPU-side exact 8-shape ash stripping for non-sample soups!
+        if (!is_sample && ash_enable_mask != 0u) {
+            if (lane == 0) {
+                s_a_grid[warp_in_blk][0][0] = s_a_grid[warp_in_blk][0][1] = 0u;
+                s_a_grid[warp_in_blk][65][0] = s_a_grid[warp_in_blk][65][1] = 0u;
+                s_a_d5[warp_in_blk][0][0] = s_a_d5[warp_in_blk][0][1] = 0u;
+                s_a_d5[warp_in_blk][65][0] = s_a_d5[warp_in_blk][65][1] = 0u;
+            }
+            s_a_grid[warp_in_blk][lane + 1][0] = out_t.x;
+            s_a_grid[warp_in_blk][lane + 1][1] = out_t.y;
+            s_a_grid[warp_in_blk][lane + 33][0] = out_b.x;
+            s_a_grid[warp_in_blk][lane + 33][1] = out_b.y;
+            const uint32_t rt[2] = {out_t.x, out_t.y};
+            const uint32_t rb[2] = {out_b.x, out_b.y};
+            detail::dilate5_row<2>(rt, s_a_d5[warp_in_blk][lane + 1]);
+            detail::dilate5_row<2>(rb, s_a_d5[warp_in_blk][lane + 33]);
+            __syncwarp();
+
+            uint32_t local_ash[GpuAshStripPlan::kNumShapes]{};
+            auto scan_row64 = [&](int ry, uint2 rv) {
+                if ((rv.x | rv.y) == 0u) return;
+                const uint32_t* d5_m1 = (ry >= 1) ? s_a_d5[warp_in_blk][ry] : s_a_d5[warp_in_blk][0];
+                const uint32_t* d5_m2 = (ry >= 2) ? s_a_d5[warp_in_blk][ry - 1] : s_a_d5[warp_in_blk][0];
+                const uint32_t r_arr[2] = {rv.x, rv.y};
+                #pragma unroll
+                for (int w = 0; w < 2; ++w) {
+                    const uint32_t v = r_arr[w];
+                    if (v == 0u) continue;
+                    const uint32_t l1 = (w > 0) ? __funnelshift_l(r_arr[0], v, 1) : (v << 1);
+                    const uint32_t l2 = (w > 0) ? __funnelshift_l(r_arr[0], v, 2) : (v << 2);
+                    uint32_t cand = v & ~d5_m1[w] & ~d5_m2[w] & ~l1 & ~l2;
+                    while (cand != 0u) {
+                        const int bit = __ffs(static_cast<int>(cand)) - 1;
+                        cand &= (cand - 1u);
+                        const int sx = (w << 5) + bit;
+                        int ax0 = 0, ay0 = 0;
+                        uint32_t arows[4]{};
+                        const int sid = detail::try_match_isolated_ash4<64, 2>(
+                            s_a_grid[warp_in_blk], sx, ry, ash_enable_mask, ax0, ay0, arows);
+                        if (sid >= 0) {
+                            ++local_ash[sid];
+                            #pragma unroll
+                            for (int r = 0; r < 4; ++r) {
+                                if (arows[r] != 0u && (ay0 + r) < 64) {
+                                    detail::clear_row_bits_atomic<2>(
+                                        s_a_grid[warp_in_blk][ay0 + r + 1], ax0, arows[r]);
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            scan_row64(lane, out_t);
+            scan_row64(lane + 32, out_b);
+            __syncwarp();
+
+            #pragma unroll
+            for (int s = 0; s < GpuAshStripPlan::kNumShapes; ++s) {
+                uint32_t c = local_ash[s];
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) {
+                    c += __shfl_xor_sync(mask, c, off);
+                }
+                if (lane == 0 && c != 0u) {
+                    atomicAdd(&d_counts->ash_counts[s], c);
+                }
+            }
+
+            out_t = make_uint2(s_a_grid[warp_in_blk][lane + 1][0], s_a_grid[warp_in_blk][lane + 1][1]);
+            out_b = make_uint2(s_a_grid[warp_in_blk][lane + 33][0], s_a_grid[warp_in_blk][lane + 33][1]);
+
+            if (!__any_sync(mask, (out_t.x | out_t.y | out_b.x | out_b.y) != 0u)) {
+                if (lane == 0) {
+                    if (p2_eq && !border) {
+                        atomicAdd(&d_counts->empty_stage_a, 1u);
+                    } else {
+                        atomicAdd(&d_counts->empty_maxgen_a, 1u);
+                    }
+                }
+                return;
+            }
+        }
+
+        const unsigned mask_t = __ballot_sync(mask, (out_t.x | out_t.y) != 0u);
+        const unsigned mask_b = __ballot_sync(mask, (out_b.x | out_b.y) != 0u);
 
         int min_y = 0;
         int max_y = -1;
@@ -502,35 +738,37 @@ __global__ void stage_a_pipeline_kernel(const GpuRulePlan* __restrict__ d_plan,
         }
 
         const uint32_t nrows = (max_y >= min_y) ? static_cast<uint32_t>(max_y - min_y + 1) : 0u;
-        uint32_t u2_off = 0u;
+        uint32_t off64 = 0u;
         if (lane == 0) {
             const uint32_t slot = atomicAdd(&d_counts->n_a_items, 1u);
-            u2_off = (nrows > 0u) ? atomicAdd(&d_counts->n_a_u2, nrows) : 0u;
-            uint32_t flags = (p2_eq && !border)
+            off64 = (nrows > 0u) ? atomicAdd(&d_counts->n_a_u64, nrows) : 0u;
+            const uint32_t flags = (p2_eq && !border)
                 ? (GPU_SOUP_STABLE_64 | (odd_phase ? GPU_SOUP_ODD_PHASE : 0u))
                 : GPU_SOUP_MAXGEN_64;
-            d_a_headers[slot] = StageAHostHeader{
-                soup_local_idx, flags, gen, min_y, max_y, u2_off};
+            d_a_headers[slot] = GpuSoupCompactHeader{
+                soup_local_idx, flags, gen, min_y, max_y, off64};
         }
-        u2_off = __shfl_sync(0xFFFFFFFFu, u2_off, 0);
+        off64 = __shfl_sync(mask, off64, 0);
         if (max_y >= min_y) {
             if (lane >= min_y && lane <= max_y) {
-                d_a_payload[u2_off + static_cast<uint32_t>(lane - min_y)] = out_t;
+                d_a_payload[off64 + static_cast<uint32_t>(lane - min_y)] =
+                    (static_cast<uint64_t>(out_t.y) << 32) | out_t.x;
             }
             if ((lane + 32) >= min_y && (lane + 32) <= max_y) {
-                d_a_payload[u2_off + static_cast<uint32_t>(lane + 32 - min_y)] = out_b;
+                d_a_payload[off64 + static_cast<uint32_t>(lane + 32 - min_y)] =
+                    (static_cast<uint64_t>(out_b.y) << 32) | out_b.x;
             }
         }
         return;
     }
 
-    // Promote to Stage B-GPU
+    // Promote to Stage B-GPU (128x128)
     uint32_t b_slot = 0u;
     if (lane == 0) {
         b_slot = atomicAdd(&d_counts->n_b_in, 1u);
         d_b_in_meta[b_slot] = StageBMeta{soup_local_idx, gen};
     }
-    b_slot = __shfl_sync(0xFFFFFFFFu, b_slot, 0);
+    b_slot = __shfl_sync(mask, b_slot, 0);
     uint2* dst_cur = reinterpret_cast<uint2*>(d_b_in_cur + static_cast<size_t>(b_slot) * 64);
     uint2* dst_prv = reinterpret_cast<uint2*>(d_b_in_prev + static_cast<size_t>(b_slot) * 64);
     dst_cur[lane] = cur_t;
@@ -540,12 +778,16 @@ __global__ void stage_a_pipeline_kernel(const GpuRulePlan* __restrict__ d_plan,
 }
 
 // -----------------------------------------------------------------------------
-// Stage B-GPU: Block-Per-Soup 128x128 Continuation Kernel (128 threads/block)
+// Stage B-GPU: Persistent Grid-Stride 128x128 Continuation (128 threads/block)
+//   - Double-buffered s_plane[2][130][4] (~4.16 KiB shmem)
+//   - Sound Rim Ship Peeling (verified ships <= 6x6 with exact ray-clear check!)
+//   - Exact 8-shape GPU Ash Stripping on stabilized & max_gen soups!
+//   - Clean Stage B2 (256x256) promotion on border_128 (or exact Stage-A fallback
+//     if a peeled-ship soup ever aborts!)
 // -----------------------------------------------------------------------------
 
-template <bool UseShmemRegs>
-__global__ void stage_b_128_kernel(const GpuRulePlan* __restrict__ d_plan,
-                                   const uint64_t* __restrict__ d_init_64,
+template <GpuRuleTier Tier>
+__global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __restrict__ d_init_64,
                                    const uint64_t* __restrict__ d_b_in_cur,
                                    const uint64_t* __restrict__ d_b_in_prev,
                                    const StageBMeta* __restrict__ d_b_in_meta,
@@ -555,266 +797,2138 @@ __global__ void stage_b_128_kernel(const GpuRulePlan* __restrict__ d_plan,
                                    uint64_t sample_count,
                                    int max_gen,
                                    int limit_gen,
+                                   uint32_t ash_enable_mask,
+                                   bool allow_odd_phase,
+                                   bool enable_stage_b2,
+                                   uint32_t b2_cap,
                                    BatchCounters* __restrict__ d_counts,
-                                   StageBHostHeader* __restrict__ d_b_headers,
-                                   uint4* __restrict__ d_b_payload) {
-    const uint32_t b_idx = blockIdx.x;
-    if (bypass_stage_a) {
-        if (b_idx >= cnt) return;
-    } else {
-        if (b_idx >= d_counts->n_b_in) return;
-    }
-
-    [[maybe_unused]] __shared__ uint32_t s_regs[UseShmemRegs ? GpuRulePlan::kMaxGpuRegs : 1][128];
-    __shared__ uint4 s_plane[130];
+                                   GpuSoupCompactHeader* __restrict__ d_a_headers,
+                                   uint64_t* __restrict__ d_a_payload,
+                                   GpuSoupCompactHeader* __restrict__ d_b_headers,
+                                   uint4* __restrict__ d_b_payload,
+                                   uint4* __restrict__ d_b2_in_cur,
+                                   uint4* __restrict__ d_b2_in_prev,
+                                   StageBMeta* __restrict__ d_b2_in_meta,
+                                   B2PeeledCarry* __restrict__ d_b2_in_peeled,
+                                   GpuExportedShip* __restrict__ d_peeled_out,
+                                   uint32_t peeled_cap) {
+    extern __shared__ uint32_t s_dyn_regs[];
+    __shared__ uint32_t s_plane[130][4];
+    __shared__ uint4 s_halo[2][8];
     __shared__ uint32_t s_warp_red[4];
+    __shared__ uint32_t s_loop_flags[2];
+    __shared__ uint32_t s_work_idx;
     __shared__ uint32_t s_block_flag;
-    __shared__ int64_t s_pop_hist[32];
+    __shared__ uint64_t s_hash0[32];
+    __shared__ uint64_t s_hash1[32];
+    __shared__ uint32_t s_hpop[32];
+    __shared__ uint64_t s_w_h0[4];
+    __shared__ uint64_t s_w_h1[4];
+    __shared__ uint32_t s_w_pop[4];
     __shared__ int s_min_y;
     __shared__ int s_max_y;
     __shared__ uint32_t s_item_slot;
-    __shared__ uint32_t s_u4_off;
+    __shared__ uint32_t s_payload_off;
+    __shared__ uint32_t s_peeled_off;
+    __shared__ uint32_t s_peeled_cnt;
+    __shared__ CandSoupShip s_cands[kMaxCandShips];
+    __shared__ uint32_t s_ncands;
+    __shared__ uint32_t s_cand_blocked[kMaxCandShips];
+    __shared__ PeeledSoupShip s_peeled[kMaxPeeledShips];
+    __shared__ uint32_t s_npeeled;
+    __shared__ uint32_t s_peel_aborted;
+    __shared__ uint32_t s_seek_target;
+    __shared__ int s_seek_rem;
+    __shared__ uint32_t s_ash_tot[GpuAshStripPlan::kNumShapes];
 
     const uint32_t tid = threadIdx.x;  // 0..127
     const int warp_id = static_cast<int>(tid >> 5);
     const int lane = static_cast<int>(tid & 31u);
+    const int y = static_cast<int>(tid);
 
-    if (tid == 0u) {
-        s_plane[0] = make_uint4(0u, 0u, 0u, 0u);
-        s_plane[129] = make_uint4(0u, 0u, 0u, 0u);
-    }
+    const uint32_t total_b = bypass_stage_a ? cnt : d_counts->n_b_in;
+    const bool has_ships = (c_soup_ships.num_entries > 0u);
 
-    uint32_t soup_local_idx = 0u;
-    int gen = 0;
-    uint4 cur = make_uint4(0u, 0u, 0u, 0u);
-    uint4 p1 = make_uint4(0u, 0u, 0u, 0u);
-
-    if (bypass_stage_a) {
-        soup_local_idx = b_idx;
-        gen = 0;
-        if (tid >= 32u && tid < 96u) {
-            const uint2 r = reinterpret_cast<const uint2*>(
-                d_init_64 + static_cast<size_t>(b_idx) * 64)[tid - 32u];
-            cur = make_uint4(0u, r.x, r.y, 0u);
+    auto load_row = [&](int row_slot) -> uint4 {
+        return make_uint4(s_plane[row_slot][0], s_plane[row_slot][1],
+                          s_plane[row_slot][2], s_plane[row_slot][3]);
+    };
+    auto store_row = [&](int row_slot, uint4 v) {
+        s_plane[row_slot][0] = v.x;
+        s_plane[row_slot][1] = v.y;
+        s_plane[row_slot][2] = v.z;
+        s_plane[row_slot][3] = v.w;
+    };
+    auto eval_row_128_from_halo = [&](uint4 in_row, int hslot) -> uint4 {
+        uint4 rn = make_uint4(
+            __shfl_up_sync(0xFFFFFFFFu, in_row.x, 1),
+            __shfl_up_sync(0xFFFFFFFFu, in_row.y, 1),
+            __shfl_up_sync(0xFFFFFFFFu, in_row.z, 1),
+            __shfl_up_sync(0xFFFFFFFFu, in_row.w, 1));
+        if (lane == 0) {
+            rn = (warp_id > 0) ? s_halo[hslot][(warp_id - 1) * 2 + 1] : make_uint4(0u, 0u, 0u, 0u);
         }
-    } else {
-        const StageBMeta meta = d_b_in_meta[b_idx];
-        soup_local_idx = meta.local_idx;
-        gen = meta.gen;
-        if (tid >= 32u && tid < 96u) {
-            const uint2 r = reinterpret_cast<const uint2*>(
-                d_b_in_cur + static_cast<size_t>(b_idx) * 64)[tid - 32u];
-            const uint2 pr = reinterpret_cast<const uint2*>(
-                d_b_in_prev + static_cast<size_t>(b_idx) * 64)[tid - 32u];
-            cur = make_uint4(0u, r.x, r.y, 0u);
-            p1 = make_uint4(0u, pr.x, pr.y, 0u);
+        uint4 rs = make_uint4(
+            __shfl_down_sync(0xFFFFFFFFu, in_row.x, 1),
+            __shfl_down_sync(0xFFFFFFFFu, in_row.y, 1),
+            __shfl_down_sync(0xFFFFFFFFu, in_row.z, 1),
+            __shfl_down_sync(0xFFFFFFFFu, in_row.w, 1));
+        if (lane == 31) {
+            rs = (warp_id < 3) ? s_halo[hslot][(warp_id + 1) * 2 + 0] : make_uint4(0u, 0u, 0u, 0u);
         }
-    }
-
-    __syncthreads();
-
-    auto step_128 = [&](uint4 in_row) -> uint4 {
-        s_plane[tid + 1] = in_row;
+        return detail::eval_rule_row128_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid, rn, in_row, rs);
+    };
+    auto step_row_128 = [&](uint4 in_row, int hslot) -> uint4 {
+        if (lane == 0)  s_halo[hslot][warp_id * 2 + 0] = in_row;
+        if (lane == 31) s_halo[hslot][warp_id * 2 + 1] = in_row;
         __syncthreads();
-        const uint4 rn = s_plane[tid];
-        const uint4 rs = s_plane[tid + 2];
-        uint4 out;
-        if constexpr (UseShmemRegs) {
-            out = detail::eval_rule_row128(*d_plan, s_regs, tid, rn, in_row, rs);
-        } else {
-            out = eval_fast_row128(*d_plan, rn, in_row, rs);
-        }
-        __syncthreads();
-        return out;
+        return eval_row_128_from_halo(in_row, hslot);
     };
 
-    bool p2_eq = false;
-    bool border_128 = false;
-    bool empty_128 = false;
-    bool odd_phase = false;
-    bool pop_periodic = false;
-    int steps_in_b = 0;
-    int pop_count = 0;
+    while (true) {
+        if (tid == 0u) s_work_idx = atomicAdd(&d_counts->next_b, 1u);
+        __syncthreads();
+        const uint32_t b_idx = s_work_idx;
+        if (b_idx >= total_b) break;
 
+        if (tid == 0u) {
+            for (int w = 0; w < 4; ++w) {
+                s_plane[0][w] = 0u;
+                s_plane[129][w] = 0u;
+            }
+            s_npeeled = 0u;
+            s_peel_aborted = 0u;
+            s_seek_rem = 0;
+            s_seek_target = 0u;
+            s_loop_flags[0] = 0u;
+            s_loop_flags[1] = 0u;
+        }
+
+        uint32_t soup_local_idx = 0u;
+        int gen = 0;
+        uint4 cur = make_uint4(0u, 0u, 0u, 0u);
+        uint4 p1 = make_uint4(0u, 0u, 0u, 0u);
+
+        if (bypass_stage_a) {
+            soup_local_idx = b_idx;
+            gen = 0;
+            if (tid >= 32u && tid < 96u) {
+                const uint2 r = reinterpret_cast<const uint2*>(
+                    d_init_64 + static_cast<size_t>(b_idx) * 64)[tid - 32u];
+                cur = make_uint4(0u, r.x, r.y, 0u);
+            }
+        } else {
+            const StageBMeta meta = d_b_in_meta[b_idx];
+            soup_local_idx = meta.local_idx;
+            gen = meta.gen;
+            if (tid >= 32u && tid < 96u) {
+                const uint2 r = reinterpret_cast<const uint2*>(
+                    d_b_in_cur + static_cast<size_t>(b_idx) * 64)[tid - 32u];
+                const uint2 pr = reinterpret_cast<const uint2*>(
+                    d_b_in_prev + static_cast<size_t>(b_idx) * 64)[tid - 32u];
+                cur = make_uint4(0u, r.x, r.y, 0u);
+                p1 = make_uint4(0u, pr.x, pr.y, 0u);
+            }
+        }
+
+        if (lane == 0)  s_halo[0][warp_id * 2 + 0] = cur;
+        if (lane == 31) s_halo[0][warp_id * 2 + 1] = cur;
+        __syncthreads();
+
+        const bool is_sample = (base_soup_idx + static_cast<uint64_t>(soup_local_idx)) < sample_count;
+        const bool can_peel = has_ships && !is_sample && !bypass_stage_a;
+        const bool enable_hash_period = !is_sample && (max_gen >= 2048);
+
+        bool p2_eq = false;
+        bool border_128 = false;
+        bool empty_128 = false;
+        bool odd_phase = false;
+        bool hash_periodic = false;
+        bool hash_use_p1 = false;
+        int steps_in_b = 0;
+        int steps_since_peel = 1000000;
+        int hash_cnt = 0;
+        int cand_period_slots = 0;
+
+        constexpr uint32_t kColBorderLo = 0x00000003u;
+        constexpr uint32_t kColBorderHi = 0xC0000000u;
+
+        auto verify_all_peeled_rays = [&](uint4 cur_row, int cur_g) -> bool {
+            const uint32_t r4[4] = {cur_row.x, cur_row.y, cur_row.z, cur_row.w};
+            bool bad = false;
+            const uint32_t np = s_npeeled;
+            for (uint32_t pi = 0u; pi < np; ++pi) {
+                if (soup_peeled_quadrant_violated<4>(y, r4, s_peeled[pi], cur_g)) {
+                    bad = true;
+                    break;
+                }
+            }
+            return !__syncthreads_or(bad);
+        };
+
+        while (gen + 2 <= limit_gen) {
+            const uint4 p1_new = eval_row_128_from_halo(cur, 0);
+            if (lane == 0)  s_halo[1][warp_id * 2 + 0] = p1_new;
+            if (lane == 31) s_halo[1][warp_id * 2 + 1] = p1_new;
+            __syncthreads();
+            const uint4 cur_new = eval_row_128_from_halo(p1_new, 1);
+
+            const int fslot = (steps_in_b >> 1) & 1;
+            gen += 2;
+            steps_in_b += 2;
+            steps_since_peel += 2;
+
+            const uint32_t both_x = cur_new.x | p1_new.x;
+            const uint32_t both_y = cur_new.y | p1_new.y;
+            const uint32_t both_z = cur_new.z | p1_new.z;
+            const uint32_t both_w = cur_new.w | p1_new.w;
+
+            const bool lane_border =
+                ((both_x & kColBorderLo) != 0u) ||
+                ((both_w & kColBorderHi) != 0u) ||
+                ((tid <= 1u || tid >= 126u) && ((both_x | both_y | both_z | both_w) != 0u));
+            const bool lane_p2_diff =
+                (cur_new.x != cur.x) || (cur_new.y != cur.y) ||
+                (cur_new.z != cur.z) || (cur_new.w != cur.w);
+            const bool lane_nonempty = ((both_x | both_y | both_z | both_w) != 0u);
+            const bool lane_diff_odd =
+                (p1_new.x != p1.x) || (p1_new.y != p1.y) ||
+                (p1_new.z != p1.z) || (p1_new.w != p1.w);
+
+            uint32_t warp_bits = 0u;
+            if (__any_sync(0xFFFFFFFFu, lane_border)) warp_bits |= 1u;
+            if (__any_sync(0xFFFFFFFFu, lane_p2_diff)) warp_bits |= 2u;
+            if (__any_sync(0xFFFFFFFFu, lane_nonempty)) warp_bits |= 4u;
+            if (__any_sync(0xFFFFFFFFu, lane_diff_odd)) warp_bits |= 8u;
+            if (lane == 0)  s_halo[0][warp_id * 2 + 0] = cur_new;
+            if (lane == 31) s_halo[0][warp_id * 2 + 1] = cur_new;
+            if (tid == 0u)  s_loop_flags[fslot ^ 1] = 0u;
+            if (lane == 0 && warp_bits != 0u) atomicOr(&s_loop_flags[fslot], warp_bits);
+            __syncthreads();
+
+            const uint32_t bflags = s_loop_flags[fslot];
+            border_128 = (bflags & 1u) != 0u;
+            p2_eq = (steps_since_peel >= 4) && ((bflags & 2u) == 0u);
+            empty_128 = ((bflags & 4u) == 0u) && !border_128;
+            odd_phase = p2_eq && !border_128 &&
+                        allow_odd_phase && (s_npeeled == 0u) &&
+                        (gen >= 4) && ((bflags & 8u) == 0u);
+
+            const uint4 prev2 = cur;
+            cur = cur_new;
+            p1 = p1_new;
+
+            if (border_128 || p2_eq || empty_128) {
+                if (s_npeeled > 0u) {
+                    const uint4 both_row = make_uint4(cur.x | p1.x, cur.y | p1.y, cur.z | p1.z, cur.w | p1.w);
+                    if (!verify_all_peeled_rays(both_row, gen)) {
+                        if (tid == 0u) s_peel_aborted = 1u;
+                        __syncthreads();
+                    }
+                }
+                break;
+            }
+
+            // Speed-of-light strict ray verification every 4 gens (kSep = 10 -> 10 - 4 - 1 = 5 > 2)
+            if (s_npeeled > 0u && ((steps_in_b & 3) == 0)) {
+                if (!verify_all_peeled_rays(cur, gen)) {
+                    if (tid == 0u) s_peel_aborted = 1u;
+                    __syncthreads();
+                    break;
+                }
+            }
+
+            // Deterministic Multi-Ship Sound Rim Peeling every 8 gens when ACTIVE (diff2!=0) cells enter outer band
+            if (can_peel && ((gen & 7) == 0)) {
+                const uint32_t dx_r = cur.x ^ prev2.x;
+                const uint32_t dy_r = cur.y ^ prev2.y;
+                const uint32_t dz_r = cur.z ^ prev2.z;
+                const uint32_t dw_r = cur.w ^ prev2.w;
+                const bool rim_row =
+                    ((dx_r & 0x00FFFFF0u) != 0u) ||
+                    ((dw_r & 0x0FFFFF00u) != 0u) ||
+                    ((y >= 4 && y <= 23) && ((dx_r | dy_r | dz_r | dw_r) != 0u)) ||
+                    ((y >= 104 && y <= 123) && ((dx_r | dy_r | dz_r | dw_r) != 0u));
+
+                if (__syncthreads_or(rim_row)) {
+                    store_row(y + 1, cur);
+                    const uint4 d5 = detail::dilate5_u4(cur);
+                    if (lane == 30) s_halo[1][warp_id * 2 + 0] = d5;
+                    if (lane == 31) s_halo[1][warp_id * 2 + 1] = d5;
+                    if (tid == 0u) s_ncands = 0u;
+                    __syncthreads();
+
+                    uint4 dm1 = make_uint4(
+                        __shfl_up_sync(0xFFFFFFFFu, d5.x, 1), __shfl_up_sync(0xFFFFFFFFu, d5.y, 1),
+                        __shfl_up_sync(0xFFFFFFFFu, d5.z, 1), __shfl_up_sync(0xFFFFFFFFu, d5.w, 1));
+                    uint4 dm2 = make_uint4(
+                        __shfl_up_sync(0xFFFFFFFFu, d5.x, 2), __shfl_up_sync(0xFFFFFFFFu, d5.y, 2),
+                        __shfl_up_sync(0xFFFFFFFFu, d5.z, 2), __shfl_up_sync(0xFFFFFFFFu, d5.w, 2));
+                    if (lane == 0) {
+                        dm1 = (warp_id > 0) ? s_halo[1][(warp_id - 1) * 2 + 1] : make_uint4(0u, 0u, 0u, 0u);
+                        dm2 = (warp_id > 0) ? s_halo[1][(warp_id - 1) * 2 + 0] : make_uint4(0u, 0u, 0u, 0u);
+                    } else if (lane == 1) {
+                        dm2 = (warp_id > 0) ? s_halo[1][(warp_id - 1) * 2 + 1] : make_uint4(0u, 0u, 0u, 0u);
+                    }
+                    const uint32_t r4[4] = {cur.x, cur.y, cur.z, cur.w};
+                    const uint32_t d5_m1[4] = {dm1.x, dm1.y, dm1.z, dm1.w};
+                    const uint32_t d5_m2[4] = {dm2.x, dm2.y, dm2.z, dm2.w};
+
+                    if (y >= 4 && y <= 123) {
+                        const bool full_row_rim = (y <= 23 || y >= 104);
+                        #pragma unroll
+                        for (int w = 0; w < 4; ++w) {
+                            if (!full_row_rim && w != 0 && w != 3) continue;
+                            const uint32_t rv = r4[w];
+                            if (rv == 0u) continue;
+                            const uint32_t l1 = (w > 0) ? __funnelshift_l(r4[w - 1], rv, 1) : (rv << 1);
+                            const uint32_t l2 = (w > 0) ? __funnelshift_l(r4[w - 1], rv, 2) : (rv << 2);
+                            uint32_t cand = rv & ~d5_m1[w] & ~d5_m2[w] & ~l1 & ~l2;
+                            if (!full_row_rim) {
+                                cand &= (w == 0) ? 0x00FFFFF0u : 0x0FFFFF00u;
+                            } else if (w == 0) {
+                                cand &= 0xFFFFFFF0u;
+                            } else if (w == 3) {
+                                cand &= 0x0FFFFFFFu;
+                            }
+                            while (cand != 0u) {
+                                const int bit = __ffs(static_cast<int>(cand)) - 1;
+                                cand &= (cand - 1u);
+                                const int sx = (w << 5) + bit;
+                                int sx0 = 0, sy0 = 0;
+                                uint8_t sw = 0, sh = 0;
+                                uint32_t srows[6]{};
+                                const int eidx = detail::try_match_isolated_ship6<128, 4>(
+                                    s_plane, c_soup_ships, sx, y, sx0, sy0, sw, sh, srows);
+                                if (eidx >= 0) {
+                                    const GpuShipEntry& se = c_soup_ships.entries[eidx];
+                                    const bool near_outward =
+                                        (se.dx > 0 && sx0 >= 100) ||
+                                        (se.dx < 0 && sx0 + static_cast<int>(sw) <= 28) ||
+                                        (se.dy > 0 && sy0 >= 100) ||
+                                        (se.dy < 0 && sy0 + static_cast<int>(sh) <= 28);
+                                    if (near_outward) {
+                                        const uint32_t slot = atomicAdd(&s_ncands, 1u);
+                                        if (slot < kMaxCandShips) {
+                                            CandSoupShip cs{};
+                                            cs.x0 = static_cast<int16_t>(sx0);
+                                            cs.y0 = static_cast<int16_t>(sy0);
+                                            cs.dx = se.dx;
+                                            cs.dy = se.dy;
+                                            cs.w = sw;
+                                            cs.h = sh;
+                                            cs.period = se.period;
+                                            cs.ship_class = se.ship_class;
+                                            for (int k = 0; k < 6; ++k) cs.rows6[k] = srows[k];
+                                            s_cands[slot] = cs;
+                                            s_cand_blocked[slot] = 0u;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    __syncthreads();
+
+                    const uint32_t nc = (s_ncands > kMaxCandShips) ? kMaxCandShips : s_ncands;
+                    if (nc > 0u) {
+                        for (uint32_t k = 0u; k < nc; ++k) {
+                            if (soup_ship_sep_violated<4>(y, r4, s_cands[k])) {
+                                atomicOr(&s_cand_blocked[k], 1u);
+                            }
+                        }
+                        __syncthreads();
+
+                        if (tid == 0u) {
+                            uint32_t order[kMaxCandShips];
+                            for (uint32_t i = 0u; i < nc; ++i) order[i] = i;
+                            for (uint32_t i = 1u; i < nc; ++i) {
+                                const uint32_t key = order[i];
+                                const int ky = s_cands[key].y0;
+                                const int kx = s_cands[key].x0;
+                                uint32_t j = i;
+                                while (j > 0u) {
+                                    const uint32_t prev = order[j - 1u];
+                                    if (s_cands[prev].y0 < ky || (s_cands[prev].y0 == ky && s_cands[prev].x0 <= kx)) break;
+                                    order[j] = prev;
+                                    --j;
+                                }
+                                order[j] = key;
+                            }
+                            uint32_t peeled_now = 0u;
+                            for (uint32_t oi = 0u; oi < nc; ++oi) {
+                                const uint32_t k = order[oi];
+                                if (s_cand_blocked[k] != 0u) continue;
+                                if (s_npeeled >= kMaxPeeledShips) break;
+                                bool ok_prev = true;
+                                for (uint32_t pi = 0u; pi < s_npeeled; ++pi) {
+                                    if (!soup_ships_pairwise_clear(s_cands[k], s_peeled[pi], gen)) {
+                                        ok_prev = false;
+                                        break;
+                                    }
+                                }
+                                if (ok_prev) {
+                                    const CandSoupShip& cs = s_cands[k];
+                                    s_peeled[s_npeeled++] = PeeledSoupShip{
+                                        cs.x0, cs.y0, cs.dx, cs.dy, cs.w, cs.h, cs.period, cs.ship_class, gen};
+                                    for (int r = 0; r < static_cast<int>(cs.h); ++r) {
+                                        detail::clear_row_bits_atomic<4>(s_plane[cs.y0 + r + 1], cs.x0, cs.rows6[r]);
+                                    }
+                                    ++peeled_now;
+                                }
+                            }
+                            s_block_flag = peeled_now;
+                        }
+                        __syncthreads();
+
+                        if (s_block_flag > 0u) {
+                            cur = load_row(y + 1);
+                            steps_since_peel = 0;
+                            hash_cnt = 0;
+                            cand_period_slots = 0;
+                            if (!__syncthreads_or((cur.x | cur.y | cur.z | cur.w) != 0u)) {
+                                empty_128 = true;
+                                break;
+                            }
+                            if (lane == 0)  s_halo[0][warp_id * 2 + 0] = cur;
+                            if (lane == 31) s_halo[0][warp_id * 2 + 1] = cur;
+                            __syncthreads();
+                        }
+                    }
+                }
+            }
+
+            // If periodic cycle detected, seek the minimum-population phase over one period
+            if (enable_hash_period && s_seek_rem > 0) {
+                uint32_t pc = static_cast<uint32_t>(__popc(cur.x) + __popc(cur.y) + __popc(cur.z) + __popc(cur.w));
+                uint32_t pp = static_cast<uint32_t>(__popc(p1.x) + __popc(p1.y) + __popc(p1.z) + __popc(p1.w));
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) {
+                    pc += __shfl_xor_sync(0xFFFFFFFFu, pc, off);
+                    pp += __shfl_xor_sync(0xFFFFFFFFu, pp, off);
+                }
+                if (lane == 0) {
+                    s_w_pop[warp_id] = pc;
+                    s_warp_red[warp_id] = pp;
+                }
+                __syncthreads();
+                if (tid == 0u) {
+                    const uint32_t tot_c = s_w_pop[0] + s_w_pop[1] + s_w_pop[2] + s_w_pop[3];
+                    const uint32_t tot_p = s_warp_red[0] + s_warp_red[1] + s_warp_red[2] + s_warp_red[3];
+                    s_seek_rem -= 2;
+                    if (tot_p <= s_seek_target) {
+                        s_block_flag = 2u;  // use p1
+                    } else if (tot_c <= s_seek_target || s_seek_rem <= 0) {
+                        s_block_flag = 1u;  // use cur
+                    } else {
+                        s_block_flag = 0u;
+                    }
+                }
+                __syncthreads();
+                if (s_block_flag != 0u) {
+                    hash_periodic = true;
+                    hash_use_p1 = (s_block_flag == 2u);
+                    if (s_npeeled > 0u) {
+                        const uint4 both_row = make_uint4(cur.x | p1.x, cur.y | p1.y, cur.z | p1.z, cur.w | p1.w);
+                        if (!verify_all_peeled_rays(both_row, gen)) {
+                            if (tid == 0u) s_peel_aborted = 1u;
+                            __syncthreads();
+                        }
+                    }
+                    break;
+                }
+            }
+
+            // Fast 32-slot 8-gen-stride 128-bit grid-hash periodicity detection starting at gen >= 256
+            // (covers all p with lcm(p,8)<=256: p=3,4,5,6,8,10,12,14,15,16,20,24,30,32,40,48,60,64,80,120,160,256)
+            if (enable_hash_period && s_seek_rem <= 0 && (gen >= 256) && ((gen & 7) == 0) && (steps_since_peel >= 8)) {
+                const uint64_t rlo = (static_cast<uint64_t>(cur.y) << 32) | cur.x;
+                const uint64_t rhi = (static_cast<uint64_t>(cur.w) << 32) | cur.z;
+                const uint64_t y_tag = static_cast<uint64_t>(y + 1) * 0x9e3779b97f4a7c15ULL;
+                uint64_t lh0 = ((rlo | rhi) != 0ULL)
+                    ? soup_hash_mix64(rlo ^ y_tag ^ (rhi * 0x517cc1b727220a95ULL)) : 0ULL;
+                uint64_t lh1 = ((rlo | rhi) != 0ULL)
+                    ? soup_hash_mix64(rhi ^ (y_tag * 3ULL) ^ (rlo * 0x94d049bb133111ebULL)) : 0ULL;
+                uint32_t lpop = static_cast<uint32_t>(
+                    __popc(cur.x) + __popc(cur.y) + __popc(cur.z) + __popc(cur.w));
+                lh0 = warp_xor_u64(lh0);
+                lh1 = warp_xor_u64(lh1);
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) {
+                    lpop += __shfl_xor_sync(0xFFFFFFFFu, lpop, off);
+                }
+                if (lane == 0) {
+                    s_w_h0[warp_id] = lh0;
+                    s_w_h1[warp_id] = lh1;
+                    s_w_pop[warp_id] = lpop;
+                }
+                __syncthreads();
+                if (tid == 0u) {
+                    const uint64_t h0 = s_w_h0[0] ^ s_w_h0[1] ^ s_w_h0[2] ^ s_w_h0[3];
+                    const uint64_t h1 = s_w_h1[0] ^ s_w_h1[1] ^ s_w_h1[2] ^ s_w_h1[3];
+                    const uint32_t pop = s_w_pop[0] + s_w_pop[1] + s_w_pop[2] + s_w_pop[3];
+                    uint32_t found = 0u;
+                    const int max_d = (hash_cnt < 32) ? hash_cnt : 32;
+                    if (cand_period_slots > 0 && cand_period_slots <= max_d) {
+                        const int ps = (hash_cnt - cand_period_slots) & 31;
+                        if (s_hash0[ps] == h0 && s_hash1[ps] == h1 && s_hpop[ps] == pop) {
+                            found = 1u;
+                        }
+                    }
+                    if (found == 0u) {
+                        int new_cand = 0;
+                        for (int d = 1; d <= max_d; ++d) {
+                            const int ps = (hash_cnt - d) & 31;
+                            if (s_hash0[ps] == h0 && s_hash1[ps] == h1 && s_hpop[ps] == pop) {
+                                new_cand = d;
+                                break;
+                            }
+                        }
+                        cand_period_slots = new_cand;
+                    }
+                    const int cur_slot = hash_cnt & 31;
+                    s_hash0[cur_slot] = h0;
+                    s_hash1[cur_slot] = h1;
+                    s_hpop[cur_slot] = pop;
+                    ++hash_cnt;
+                    if (found != 0u) {
+                        uint32_t mpop = pop;
+                        for (int d = 1; d <= cand_period_slots; ++d) {
+                            const uint32_t sp = s_hpop[(hash_cnt - 1 - d) & 31];
+                            if (sp < mpop) mpop = sp;
+                        }
+                        if (pop <= mpop) {
+                            s_block_flag = 1u;
+                        } else {
+                            s_seek_target = mpop;
+                            s_seek_rem = cand_period_slots * 8 + 8;
+                            s_block_flag = 0u;
+                        }
+                    } else {
+                        s_block_flag = 0u;
+                    }
+                }
+                __syncthreads();
+                if (s_block_flag != 0u) {
+                    hash_periodic = true;
+                    if (s_npeeled > 0u) {
+                        const uint4 both_row = make_uint4(cur.x | p1.x, cur.y | p1.y, cur.z | p1.z, cur.w | p1.w);
+                        if (!verify_all_peeled_rays(both_row, gen)) {
+                            if (tid == 0u) s_peel_aborted = 1u;
+                            __syncthreads();
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Verify peeled ship rays if loop ended via limit_gen
+        if (!border_128 && !p2_eq && !empty_128 && !hash_periodic &&
+            s_peel_aborted == 0u && s_npeeled > 0u) {
+            const uint4 both_row = make_uint4(cur.x | p1.x, cur.y | p1.y, cur.z | p1.z, cur.w | p1.w);
+            if (!verify_all_peeled_rays(both_row, gen)) {
+                if (tid == 0u) s_peel_aborted = 1u;
+                __syncthreads();
+            }
+        }
+
+        // Odd max_gen final single-gen step (only if no ships peeled)
+        if (!border_128 && !p2_eq && !empty_128 && !hash_periodic && s_peel_aborted == 0u &&
+            s_npeeled == 0u && limit_gen == max_gen && (limit_gen - gen) == 1) {
+            const uint4 cur_new = step_row_128(cur, 0);
+            p1 = cur;
+            cur = cur_new;
+            gen += 1;
+            __syncthreads();
+
+            const uint32_t both_x = cur.x | p1.x;
+            const uint32_t both_y = cur.y | p1.y;
+            const uint32_t both_z = cur.z | p1.z;
+            const uint32_t both_w = cur.w | p1.w;
+            const bool lane_border =
+                ((both_x & kColBorderLo) != 0u) ||
+                ((both_w & kColBorderHi) != 0u) ||
+                ((tid <= 1u || tid >= 126u) && ((both_x | both_y | both_z | both_w) != 0u));
+            const bool lane_nonempty = ((cur.x | cur.y | cur.z | cur.w) != 0u);
+            border_128 = __syncthreads_or(lane_border) != 0;
+            empty_128 = (!__syncthreads_or(lane_nonempty)) && !border_128;
+        }
+
+        const bool stabilized_clean = (p2_eq || empty_128 || hash_periodic) && !border_128 && (s_peel_aborted == 0u);
+        const bool maxgen_clean = (gen >= max_gen) && !border_128 && (s_peel_aborted == 0u);
+
+        // Promote border_128 overflow to Stage B2 (256x256) carrying any cleanly peeled ships!
+        if (!stabilized_clean && !maxgen_clean && enable_stage_b2 && border_128 &&
+            (s_peel_aborted == 0u) && gen < max_gen) {
+            if (tid == 0u) {
+                const uint32_t slot2 = atomicAdd(&d_counts->n_b2_in, 1u);
+                s_item_slot = slot2;
+                if (slot2 < b2_cap) {
+                    d_b2_in_meta[slot2] = StageBMeta{soup_local_idx, gen};
+                    B2PeeledCarry& carry = d_b2_in_peeled[slot2];
+                    carry.orig_b_idx = bypass_stage_a ? 0xFFFFFFFFu : b_idx;
+                    carry.n_peeled = s_npeeled;
+                    for (uint32_t pi = 0u; pi < s_npeeled; ++pi) {
+                        PeeledSoupShip ps = s_peeled[pi];
+                        ps.x0 = static_cast<int16_t>(ps.x0 + 64);
+                        ps.y0 = static_cast<int16_t>(ps.y0 + 64);
+                        carry.ships[pi] = ps;
+                    }
+                }
+            }
+            __syncthreads();
+            if (s_item_slot < b2_cap) {
+                const size_t base2 = static_cast<size_t>(s_item_slot) * 128u;
+                d_b2_in_cur[base2 + tid] = cur;
+                d_b2_in_prev[base2 + tid] = p1;
+                __syncthreads();
+                continue;
+            }
+        }
+
+        // Export clean peeled diagonal gliders directly into FastSparseGrid24 on CPU when B3/S23 exits cleanly
+        if (tid == 0u) { s_peeled_off = 0u; s_peeled_cnt = 0u; s_block_flag = 0u; }
+        if (!stabilized_clean && !maxgen_clean && s_peel_aborted == 0u && s_npeeled > 0u &&
+            allow_odd_phase && d_peeled_out != nullptr) {
+            if (tid == 0u) {
+                bool all_gliders = true;
+                for (uint32_t pi = 0u; pi < s_npeeled; ++pi) {
+                    const PeeledSoupShip& ps = s_peeled[pi];
+                    if (ps.period != 4u || ps.dx == 0 || ps.dy == 0) {
+                        all_gliders = false;
+                        break;
+                    }
+                }
+                if (all_gliders) {
+                    const uint32_t poff = atomicAdd(&d_counts->n_peeled_out, s_npeeled);
+                    if (poff + s_npeeled <= peeled_cap) {
+                        for (uint32_t pi = 0u; pi < s_npeeled; ++pi) {
+                            const PeeledSoupShip& ps = s_peeled[pi];
+                            d_peeled_out[poff + pi] = GpuExportedShip{
+                                ps.x0, ps.y0, ps.dx, ps.dy, ps.period, ps.ship_class, ps.gen_peeled};
+                        }
+                        s_peeled_off = poff;
+                        s_peeled_cnt = s_npeeled;
+                        s_block_flag = 1u;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        const bool exported_peeled = (s_block_flag != 0u);
+
+        // If peel aborted in 128x128, promote the exact unpeeled Stage-A exit state (n_peeled=0) to 256x256
+        // where the rim is 2x further from the active center! Zero approximation!
+        if (!stabilized_clean && !maxgen_clean && !exported_peeled &&
+            s_peel_aborted != 0u && enable_stage_b2 && !bypass_stage_a) {
+            const StageBMeta meta = d_b_in_meta[b_idx];
+            if (tid == 0u) {
+                const uint32_t slot2 = atomicAdd(&d_counts->n_b2_in, 1u);
+                s_item_slot = slot2;
+                if (slot2 < b2_cap) {
+                    d_b2_in_meta[slot2] = meta;
+                    B2PeeledCarry& carry = d_b2_in_peeled[slot2];
+                    carry.orig_b_idx = b_idx;
+                    carry.n_peeled = 0u;
+                }
+            }
+            __syncthreads();
+            if (s_item_slot < b2_cap) {
+                uint4 oc = make_uint4(0u, 0u, 0u, 0u);
+                uint4 op = make_uint4(0u, 0u, 0u, 0u);
+                if (tid >= 32u && tid < 96u) {
+                    const uint2 r = reinterpret_cast<const uint2*>(
+                        d_b_in_cur + static_cast<size_t>(b_idx) * 64)[tid - 32u];
+                    const uint2 pr = reinterpret_cast<const uint2*>(
+                        d_b_in_prev + static_cast<size_t>(b_idx) * 64)[tid - 32u];
+                    oc = make_uint4(0u, r.x, r.y, 0u);
+                    op = make_uint4(0u, pr.x, pr.y, 0u);
+                }
+                const size_t base2 = static_cast<size_t>(s_item_slot) * 128u;
+                d_b2_in_cur[base2 + tid] = oc;
+                d_b2_in_prev[base2 + tid] = op;
+                __syncthreads();
+                continue;
+            }
+        }
+
+        // If ships were peeled AND the soup did NOT cleanly finish (and wasn't promoted to B2 or exported cleanly),
+        // fall back cleanly to CPU using the exact unpeeled Stage-A exit state! Zero approximation!
+        if (!stabilized_clean && !maxgen_clean && !exported_peeled && (s_npeeled > 0u || s_peel_aborted != 0u)) {
+            const StageBMeta meta = d_b_in_meta[b_idx];
+            uint64_t orig_c = 0ULL;
+            uint64_t orig_p = 0ULL;
+            if (tid < 64u) {
+                orig_c = d_b_in_cur[static_cast<size_t>(b_idx) * 64 + tid];
+                orig_p = d_b_in_prev[static_cast<size_t>(b_idx) * 64 + tid];
+            }
+            if (tid == 0u) {
+                s_item_slot = atomicAdd(&d_counts->n_a_items, 1u);
+                s_payload_off = atomicAdd(&d_counts->n_a_u64, 128u);
+                d_a_headers[s_item_slot] = GpuSoupCompactHeader{
+                    soup_local_idx, GPU_SOUP_PROMOTE_CPU_64, meta.gen, 0, 63, s_payload_off, 0u, 0u};
+            }
+            __syncthreads();
+            if (tid < 64u) {
+                d_a_payload[s_payload_off + tid] = orig_c;
+                d_a_payload[s_payload_off + 64u + tid] = orig_p;
+            }
+            __syncthreads();
+            continue;
+        }
+
+        // Record cleanly peeled ships for stabilized or max_gen soups!
+        if ((stabilized_clean || maxgen_clean) && s_npeeled > 0u) {
+            if (tid == 0u) {
+                for (uint32_t pi = 0u; pi < s_npeeled; ++pi) {
+                    atomicAdd(&d_counts->ship_counts[s_peeled[pi].ship_class], 1u);
+                }
+            }
+        }
+
+        if (empty_128 && (stabilized_clean || maxgen_clean)) {
+            if (!is_sample) {
+                if (tid == 0u) atomicAdd(&d_counts->empty_stage_b, 1u);
+                __syncthreads();
+                continue;
+            }
+        }
+
+        uint32_t out_flags = 0u;
+        if (stabilized_clean) {
+            out_flags = GPU_SOUP_STABLE_128
+                      | ((odd_phase && !hash_periodic) ? GPU_SOUP_ODD_PHASE : 0u)
+                      | (hash_periodic ? GPU_SOUP_PERIODIC_GT2 : 0u);
+        } else if (maxgen_clean) {
+            out_flags = GPU_SOUP_MAXGEN_128;
+        } else {
+            out_flags = GPU_SOUP_PROMOTE_CPU_128;
+        }
+
+        uint4 out_cur = (stabilized_clean && ((odd_phase && !hash_periodic) || hash_use_p1)) ? p1 : cur;
+
+        // GPU-side exact 8-shape ash stripping on stabilized/maxgen non-sample 128x128 soups (skip on hash_periodic)!
+        if ((stabilized_clean || maxgen_clean) && !hash_periodic && !is_sample && ash_enable_mask != 0u) {
+            store_row(y + 1, out_cur);
+            const uint4 d5 = detail::dilate5_u4(out_cur);
+            if (lane == 30) s_halo[0][warp_id * 2 + 0] = d5;
+            if (lane == 31) s_halo[0][warp_id * 2 + 1] = d5;
+            if (tid < GpuAshStripPlan::kNumShapes) s_ash_tot[tid] = 0u;
+            __syncthreads();
+
+            uint4 dm1 = make_uint4(
+                __shfl_up_sync(0xFFFFFFFFu, d5.x, 1), __shfl_up_sync(0xFFFFFFFFu, d5.y, 1),
+                __shfl_up_sync(0xFFFFFFFFu, d5.z, 1), __shfl_up_sync(0xFFFFFFFFu, d5.w, 1));
+            uint4 dm2 = make_uint4(
+                __shfl_up_sync(0xFFFFFFFFu, d5.x, 2), __shfl_up_sync(0xFFFFFFFFu, d5.y, 2),
+                __shfl_up_sync(0xFFFFFFFFu, d5.z, 2), __shfl_up_sync(0xFFFFFFFFu, d5.w, 2));
+            if (lane == 0) {
+                dm1 = (warp_id > 0) ? s_halo[0][(warp_id - 1) * 2 + 1] : make_uint4(0u, 0u, 0u, 0u);
+                dm2 = (warp_id > 0) ? s_halo[0][(warp_id - 1) * 2 + 0] : make_uint4(0u, 0u, 0u, 0u);
+            } else if (lane == 1) {
+                dm2 = (warp_id > 0) ? s_halo[0][(warp_id - 1) * 2 + 1] : make_uint4(0u, 0u, 0u, 0u);
+            }
+            const uint32_t r4[4] = {out_cur.x, out_cur.y, out_cur.z, out_cur.w};
+            const uint32_t d5_m1[4] = {dm1.x, dm1.y, dm1.z, dm1.w};
+            const uint32_t d5_m2[4] = {dm2.x, dm2.y, dm2.z, dm2.w};
+            uint32_t local_ash[GpuAshStripPlan::kNumShapes]{};
+
+            if ((out_cur.x | out_cur.y | out_cur.z | out_cur.w) != 0u) {
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const uint32_t rv = r4[w];
+                    if (rv == 0u) continue;
+                    const uint32_t l1 = (w > 0) ? __funnelshift_l(r4[w - 1], rv, 1) : (rv << 1);
+                    const uint32_t l2 = (w > 0) ? __funnelshift_l(r4[w - 1], rv, 2) : (rv << 2);
+                    uint32_t cand = rv & ~d5_m1[w] & ~d5_m2[w] & ~l1 & ~l2;
+                    while (cand != 0u) {
+                        const int bit = __ffs(static_cast<int>(cand)) - 1;
+                        cand &= (cand - 1u);
+                        const int sx = (w << 5) + bit;
+                        int ax0 = 0, ay0 = 0;
+                        uint32_t arows[4]{};
+                        const int sid = detail::try_match_isolated_ash4<128, 4>(
+                            s_plane, sx, y, ash_enable_mask, ax0, ay0, arows);
+                        if (sid >= 0) {
+                            ++local_ash[sid];
+                            #pragma unroll
+                            for (int r = 0; r < 4; ++r) {
+                                if (arows[r] != 0u && (ay0 + r) < 128) {
+                                    detail::clear_row_bits_atomic<4>(
+                                        s_plane[ay0 + r + 1], ax0, arows[r]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (int s = 0; s < GpuAshStripPlan::kNumShapes; ++s) {
+                uint32_t c = local_ash[s];
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) {
+                    c += __shfl_xor_sync(0xFFFFFFFFu, c, off);
+                }
+                if (lane == 0 && c != 0u) {
+                    atomicAdd(&s_ash_tot[s], c);
+                }
+            }
+            __syncthreads();
+            if (tid < GpuAshStripPlan::kNumShapes && s_ash_tot[tid] != 0u) {
+                atomicAdd(&d_counts->ash_counts[tid], s_ash_tot[tid]);
+            }
+            out_cur = load_row(y + 1);
+            if (!__syncthreads_or((out_cur.x | out_cur.y | out_cur.z | out_cur.w) != 0u)) {
+                if (tid == 0u) atomicAdd(&d_counts->empty_stage_b, 1u);
+                __syncthreads();
+                continue;
+            }
+        }
+
+        const bool need_prev = (out_flags & GPU_SOUP_PROMOTE_CPU_128) != 0u;
+        const bool row_nz = need_prev
+            ? (((out_cur.x | out_cur.y | out_cur.z | out_cur.w | p1.x | p1.y | p1.z | p1.w) != 0u))
+            : (((out_cur.x | out_cur.y | out_cur.z | out_cur.w) != 0u));
+
+        const unsigned nz_mask = __ballot_sync(0xFFFFFFFFu, row_nz);
+        if (lane == 0) s_warp_red[warp_id] = nz_mask;
+        __syncthreads();
+
+        if (tid == 0u) {
+            int mn = 128;
+            int mx = -1;
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t m = s_warp_red[w];
+                if (m != 0u) {
+                    mn = min(mn, w * 32 + (__ffs(static_cast<int>(m)) - 1));
+                    mx = max(mx, w * 32 + (31 - __clz(static_cast<int>(m))));
+                }
+            }
+            if (mx < mn) {
+                mn = 0;
+                mx = -1;
+            }
+            s_min_y = mn;
+            s_max_y = mx;
+            const uint32_t nrows = (mx >= mn) ? static_cast<uint32_t>(mx - mn + 1) : 0u;
+            const uint32_t mult = need_prev ? 2u : 1u;
+            s_item_slot = atomicAdd(&d_counts->n_b_items, 1u);
+            s_payload_off = (nrows > 0u) ? atomicAdd(&d_counts->n_b_u128, nrows * mult) : 0u;
+            d_b_headers[s_item_slot] = GpuSoupCompactHeader{
+                soup_local_idx, out_flags, gen, mn, mx, s_payload_off, s_peeled_off, s_peeled_cnt};
+        }
+        __syncthreads();
+
+        const int mn = s_min_y;
+        const int mx = s_max_y;
+        if (mx >= mn && y >= mn && y <= mx) {
+            const uint32_t nrows = static_cast<uint32_t>(mx - mn + 1);
+            const uint32_t row_idx = static_cast<uint32_t>(y - mn);
+            d_b_payload[s_payload_off + row_idx] = out_cur;
+            if (need_prev) {
+                d_b_payload[s_payload_off + nrows + row_idx] = p1;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Stage B2-GPU: Warp-Shuffle Register-Resident 256x256 (256 threads/block, 1 row/thread)
+//   - Entire 256x256 cur & p1 live in registers (uint4 lo, hi); hot loop uses
+//     warp shuffles + 1 KiB ping-pong s_halo (zero s_plane traffic in hot loop!)
+//   - Single 8.25 KiB s_plane touched ONLY during rare rim-peel / ash-strip
+//   - Carries peeled ships seamlessly from Stage B (128x128), full rim peeling
+//   - 32-slot 8-gen-stride 128-bit grid-hash periodicity with min-pop phase seek
+//   - Exact 8-shape GPU ash stripping & clean promotion to Stage B3 (512x512)
+// -----------------------------------------------------------------------------
+
+template <GpuRuleTier Tier>
+__global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __restrict__ d_b_in_cur,
+                                    const uint64_t* __restrict__ d_b_in_prev,
+                                    const StageBMeta* __restrict__ d_b_in_meta,
+                                    const uint4* __restrict__ d_b2_in_cur,
+                                    const uint4* __restrict__ d_b2_in_prev,
+                                    const StageBMeta* __restrict__ d_b2_in_meta,
+                                    const B2PeeledCarry* __restrict__ d_b2_in_peeled,
+                                    uint32_t b2_cap,
+                                    uint64_t base_soup_idx,
+                                    uint64_t sample_count,
+                                    int max_gen,
+                                    int limit_gen,
+                                    uint32_t ash_enable_mask,
+                                    bool allow_odd_phase,
+                                    bool enable_stage_b3,
+                                    uint32_t b3_cap,
+                                    BatchCounters* __restrict__ d_counts,
+                                    GpuSoupCompactHeader* __restrict__ d_a_headers,
+                                    uint64_t* __restrict__ d_a_payload,
+                                    GpuSoupCompactHeader* __restrict__ d_b2_headers,
+                                    uint4* __restrict__ d_b2_payload,
+                                    uint4* __restrict__ d_b3_in_cur,
+                                    uint4* __restrict__ d_b3_in_prev,
+                                    StageBMeta* __restrict__ d_b3_in_meta,
+                                    GpuExportedShip* __restrict__ d_peeled_out,
+                                    uint32_t peeled_cap) {
+    extern __shared__ uint32_t s_dyn_regs[];
+    __shared__ uint32_t s_plane[258][8];
+    __shared__ uint4 s_halo[2][16][2];
+    __shared__ uint32_t s_warp_red[8];
+    __shared__ uint32_t s_loop_flags[2];
+    __shared__ uint32_t s_work_idx;
+    __shared__ uint32_t s_block_flag;
+    __shared__ uint64_t s_hash0[32];
+    __shared__ uint64_t s_hash1[32];
+    __shared__ uint32_t s_hpop[32];
+    __shared__ uint64_t s_w_h0[8];
+    __shared__ uint64_t s_w_h1[8];
+    __shared__ uint32_t s_w_pop[8];
+    __shared__ int s_min_y;
+    __shared__ int s_max_y;
+    __shared__ uint32_t s_item_slot;
+    __shared__ uint32_t s_payload_off;
+    __shared__ uint32_t s_peeled_off;
+    __shared__ uint32_t s_peeled_cnt;
+    __shared__ CandSoupShip s_cands[kMaxCandShips];
+    __shared__ uint32_t s_ncands;
+    __shared__ uint32_t s_cand_blocked[kMaxCandShips];
+    __shared__ PeeledSoupShip s_peeled[kMaxPeeledShips];
+    __shared__ uint32_t s_npeeled;
+    __shared__ uint32_t s_orig_b_idx;
+    __shared__ uint32_t s_peel_aborted;
+    __shared__ uint32_t s_seek_target;
+    __shared__ int s_seek_rem;
+    __shared__ uint32_t s_ash_tot[GpuAshStripPlan::kNumShapes];
+
+    const uint32_t tid = threadIdx.x;  // 0..255 -> 1 row per thread!
+    const int warp_id = static_cast<int>(tid >> 5);
+    const int lane = static_cast<int>(tid & 31u);
+    const int y = static_cast<int>(tid);
+
+    const uint32_t raw_in = d_counts->n_b2_in;
+    const uint32_t total_b2 = (raw_in < b2_cap) ? raw_in : b2_cap;
+    if (total_b2 == 0u) return;
+
+    const bool has_ships = (c_soup_ships.num_entries > 0u);
     constexpr uint32_t kColBorderLo = 0x00000003u;
     constexpr uint32_t kColBorderHi = 0xC0000000u;
 
-    while (gen + 2 <= limit_gen) {
-        const uint4 p1_new = step_128(cur);
-        const uint4 cur_new = step_128(p1_new);
-        gen += 2;
-        steps_in_b += 2;
+    auto store_plane_row = [&](int row_slot, uint4 lo, uint4 hi) {
+        s_plane[row_slot][0] = lo.x; s_plane[row_slot][1] = lo.y;
+        s_plane[row_slot][2] = lo.z; s_plane[row_slot][3] = lo.w;
+        s_plane[row_slot][4] = hi.x; s_plane[row_slot][5] = hi.y;
+        s_plane[row_slot][6] = hi.z; s_plane[row_slot][7] = hi.w;
+    };
+    auto load_plane_row = [&](int row_slot, uint4& lo, uint4& hi) {
+        lo = make_uint4(s_plane[row_slot][0], s_plane[row_slot][1], s_plane[row_slot][2], s_plane[row_slot][3]);
+        hi = make_uint4(s_plane[row_slot][4], s_plane[row_slot][5], s_plane[row_slot][6], s_plane[row_slot][7]);
+    };
 
-        const uint32_t both_x = cur_new.x | p1_new.x;
-        const uint32_t both_y = cur_new.y | p1_new.y;
-        const uint32_t both_z = cur_new.z | p1_new.z;
-        const uint32_t both_w = cur_new.w | p1_new.w;
-
-        const bool lane_border =
-            ((both_x & kColBorderLo) != 0u) ||
-            ((both_w & kColBorderHi) != 0u) ||
-            ((tid <= 1u || tid >= 126u) && ((both_x | both_y | both_z | both_w) != 0u));
-
-        const bool lane_p2_diff =
-            (cur_new.x != cur.x) || (cur_new.y != cur.y) ||
-            (cur_new.z != cur.z) || (cur_new.w != cur.w);
-
-        const bool lane_nonempty =
-            ((both_x | both_y | both_z | both_w) != 0u);
-
-        const bool lane_diff_odd =
-            (p1_new.x != p1.x) || (p1_new.y != p1.y) ||
-            (p1_new.z != p1.z) || (p1_new.w != p1.w);
-
-        uint32_t warp_bits = 0u;
-        if (__any_sync(0xFFFFFFFFu, lane_border)) warp_bits |= 1u;
-        if (__any_sync(0xFFFFFFFFu, lane_p2_diff)) warp_bits |= 2u;
-        if (__any_sync(0xFFFFFFFFu, lane_nonempty)) warp_bits |= 4u;
-        if (__any_sync(0xFFFFFFFFu, lane_diff_odd)) warp_bits |= 8u;
-        if (lane == 0) s_warp_red[warp_id] = warp_bits;
+    auto eval_row_256_from_halo = [&](uint4 in_lo, uint4 in_hi, int hslot, uint4& out_lo, uint4& out_hi) {
+        uint4 rn_lo = make_uint4(
+            __shfl_up_sync(0xFFFFFFFFu, in_lo.x, 1), __shfl_up_sync(0xFFFFFFFFu, in_lo.y, 1),
+            __shfl_up_sync(0xFFFFFFFFu, in_lo.z, 1), __shfl_up_sync(0xFFFFFFFFu, in_lo.w, 1));
+        uint4 rn_hi = make_uint4(
+            __shfl_up_sync(0xFFFFFFFFu, in_hi.x, 1), __shfl_up_sync(0xFFFFFFFFu, in_hi.y, 1),
+            __shfl_up_sync(0xFFFFFFFFu, in_hi.z, 1), __shfl_up_sync(0xFFFFFFFFu, in_hi.w, 1));
+        if (lane == 0) {
+            rn_lo = (warp_id > 0) ? s_halo[hslot][(warp_id - 1) * 2 + 1][0] : make_uint4(0u, 0u, 0u, 0u);
+            rn_hi = (warp_id > 0) ? s_halo[hslot][(warp_id - 1) * 2 + 1][1] : make_uint4(0u, 0u, 0u, 0u);
+        }
+        uint4 rs_lo = make_uint4(
+            __shfl_down_sync(0xFFFFFFFFu, in_lo.x, 1), __shfl_down_sync(0xFFFFFFFFu, in_lo.y, 1),
+            __shfl_down_sync(0xFFFFFFFFu, in_lo.z, 1), __shfl_down_sync(0xFFFFFFFFu, in_lo.w, 1));
+        uint4 rs_hi = make_uint4(
+            __shfl_down_sync(0xFFFFFFFFu, in_hi.x, 1), __shfl_down_sync(0xFFFFFFFFu, in_hi.y, 1),
+            __shfl_down_sync(0xFFFFFFFFu, in_hi.z, 1), __shfl_down_sync(0xFFFFFFFFu, in_hi.w, 1));
+        if (lane == 31) {
+            rs_lo = (warp_id < 7) ? s_halo[hslot][(warp_id + 1) * 2 + 0][0] : make_uint4(0u, 0u, 0u, 0u);
+            rs_hi = (warp_id < 7) ? s_halo[hslot][(warp_id + 1) * 2 + 0][1] : make_uint4(0u, 0u, 0u, 0u);
+        }
+        detail::eval_rule_row256_regs_tier<Tier>(
+            c_soup_plan, s_dyn_regs, 256u, tid,
+            rn_lo, rn_hi, in_lo, in_hi, rs_lo, rs_hi, out_lo, out_hi);
+    };
+    auto step_row_256 = [&](uint4 in_lo, uint4 in_hi, int hslot, uint4& out_lo, uint4& out_hi) {
+        if (lane == 0) {
+            s_halo[hslot][warp_id * 2 + 0][0] = in_lo;
+            s_halo[hslot][warp_id * 2 + 0][1] = in_hi;
+        }
+        if (lane == 31) {
+            s_halo[hslot][warp_id * 2 + 1][0] = in_lo;
+            s_halo[hslot][warp_id * 2 + 1][1] = in_hi;
+        }
         __syncthreads();
+        eval_row_256_from_halo(in_lo, in_hi, hslot, out_lo, out_hi);
+    };
+
+    while (true) {
+        if (tid == 0u) s_work_idx = atomicAdd(&d_counts->next_b2, 1u);
+        __syncthreads();
+        const uint32_t b2_idx = s_work_idx;
+        if (b2_idx >= total_b2) break;
+
         if (tid == 0u) {
-            s_block_flag = s_warp_red[0] | s_warp_red[1] | s_warp_red[2] | s_warp_red[3];
+            for (int w = 0; w < 8; ++w) {
+                s_plane[0][w] = 0u;
+                s_plane[257][w] = 0u;
+            }
+            const B2PeeledCarry& carry = d_b2_in_peeled[b2_idx];
+            s_orig_b_idx = carry.orig_b_idx;
+            const uint32_t np = (carry.n_peeled <= kMaxPeeledShips) ? carry.n_peeled : kMaxPeeledShips;
+            s_npeeled = np;
+            for (uint32_t pi = 0u; pi < np; ++pi) {
+                s_peeled[pi] = carry.ships[pi];
+            }
+            s_peel_aborted = 0u;
+            s_seek_rem = 0;
+            s_seek_target = 0u;
+            s_loop_flags[0] = 0u;
+            s_loop_flags[1] = 0u;
+        }
+
+        const StageBMeta meta = d_b2_in_meta[b2_idx];
+        const uint32_t soup_local_idx = meta.local_idx;
+        int gen = meta.gen;
+
+        uint4 cur_lo = make_uint4(0u, 0u, 0u, 0u);
+        uint4 cur_hi = make_uint4(0u, 0u, 0u, 0u);
+        uint4 p1_lo = make_uint4(0u, 0u, 0u, 0u);
+        uint4 p1_hi = make_uint4(0u, 0u, 0u, 0u);
+        if (y >= 64 && y < 192) {
+            const uint4 c = d_b2_in_cur[static_cast<size_t>(b2_idx) * 128u + static_cast<size_t>(y - 64)];
+            const uint4 pr = d_b2_in_prev[static_cast<size_t>(b2_idx) * 128u + static_cast<size_t>(y - 64)];
+            cur_lo = make_uint4(0u, 0u, c.x, c.y);
+            cur_hi = make_uint4(c.z, c.w, 0u, 0u);
+            p1_lo = make_uint4(0u, 0u, pr.x, pr.y);
+            p1_hi = make_uint4(pr.z, pr.w, 0u, 0u);
+        }
+        if (lane == 0) {
+            s_halo[0][warp_id * 2 + 0][0] = cur_lo;
+            s_halo[0][warp_id * 2 + 0][1] = cur_hi;
+        }
+        if (lane == 31) {
+            s_halo[0][warp_id * 2 + 1][0] = cur_lo;
+            s_halo[0][warp_id * 2 + 1][1] = cur_hi;
         }
         __syncthreads();
 
-        const uint32_t bflags = s_block_flag;
-        border_128 = (bflags & 1u) != 0u;
-        p2_eq = (bflags & 2u) == 0u;
-        empty_128 = p2_eq && !border_128 && ((bflags & 4u) == 0u);
-        odd_phase = p2_eq && !border_128 &&
-                    (d_plan->tier == GpuRuleTier::B3S23Fast) &&
-                    (gen >= 4) && ((bflags & 8u) == 0u);
+        const bool is_sample = (base_soup_idx + static_cast<uint64_t>(soup_local_idx)) < sample_count;
+        const bool can_peel = has_ships && !is_sample && (s_orig_b_idx != 0xFFFFFFFFu);
+        const bool enable_hash_period = !is_sample && (max_gen >= 2048);
 
-        cur = cur_new;
-        p1 = p1_new;
+        bool p2_eq = false;
+        bool border_256 = false;
+        bool empty_256 = false;
+        bool odd_phase = false;
+        bool hash_periodic = false;
+        bool hash_use_p1 = false;
+        int steps_in_b2 = 0;
+        int steps_since_peel = (s_npeeled > 0u) ? 0 : 1000000;
+        int hash_cnt = 0;
+        int cand_period_slots = 0;
 
-        if (border_128 || p2_eq) {
-            break;
-        }
-
-        if ((steps_in_b & 7) == 0) {
-            uint32_t row_pop = static_cast<uint32_t>(
-                __popc(cur.x) + __popc(cur.y) + __popc(cur.z) + __popc(cur.w));
-            for (int off = 16; off > 0; off >>= 1) {
-                row_pop += __shfl_down_sync(0xFFFFFFFFu, row_pop, off);
-            }
-            if (lane == 0) s_warp_red[warp_id] = row_pop;
-            __syncthreads();
-            if (tid == 0u) {
-                const int64_t total_pop = static_cast<int64_t>(
-                    s_warp_red[0] + s_warp_red[1] + s_warp_red[2] + s_warp_red[3]);
-                s_pop_hist[pop_count & 31] = total_pop;
-                ++pop_count;
-                uint32_t pp = 0u;
-                if (gen < max_gen && steps_in_b >= 256 && (steps_in_b & 63) == 0) {
-                    pp = is_pop_periodic_dev(s_pop_hist, pop_count) ? 1u : 0u;
+        auto verify_all_peeled_rays_256 = [&](uint4 rlo, uint4 rhi, int cur_g) -> bool {
+            const uint32_t r8[8] = {rlo.x, rlo.y, rlo.z, rlo.w, rhi.x, rhi.y, rhi.z, rhi.w};
+            bool bad = false;
+            const uint32_t np = s_npeeled;
+            for (uint32_t pi = 0u; pi < np; ++pi) {
+                if (soup_peeled_quadrant_violated<8>(y, r8, s_peeled[pi], cur_g)) {
+                    bad = true;
+                    break;
                 }
-                s_block_flag = pp;
-            } else {
-                ++pop_count;
+            }
+            return !__syncthreads_or(bad);
+        };
+
+        while (gen + 2 <= limit_gen) {
+            uint4 p1_new_lo, p1_new_hi, cur_new_lo, cur_new_hi;
+            eval_row_256_from_halo(cur_lo, cur_hi, 0, p1_new_lo, p1_new_hi);
+            if (lane == 0) {
+                s_halo[1][warp_id * 2 + 0][0] = p1_new_lo;
+                s_halo[1][warp_id * 2 + 0][1] = p1_new_hi;
+            }
+            if (lane == 31) {
+                s_halo[1][warp_id * 2 + 1][0] = p1_new_lo;
+                s_halo[1][warp_id * 2 + 1][1] = p1_new_hi;
             }
             __syncthreads();
-            if (s_block_flag != 0u) {
-                pop_periodic = true;
+            eval_row_256_from_halo(p1_new_lo, p1_new_hi, 1, cur_new_lo, cur_new_hi);
+
+            const int fslot = (steps_in_b2 >> 1) & 1;
+            gen += 2;
+            steps_in_b2 += 2;
+            steps_since_peel += 2;
+
+            const uint32_t b_lo_x = cur_new_lo.x | p1_new_lo.x;
+            const uint32_t b_hi_w = cur_new_hi.w | p1_new_hi.w;
+            const uint32_t both_or =
+                b_lo_x | cur_new_lo.y | p1_new_lo.y | cur_new_lo.z | p1_new_lo.z | cur_new_lo.w | p1_new_lo.w |
+                cur_new_hi.x | p1_new_hi.x | cur_new_hi.y | p1_new_hi.y | cur_new_hi.z | p1_new_hi.z | b_hi_w;
+
+            const bool lane_border =
+                ((b_lo_x & kColBorderLo) != 0u) ||
+                ((b_hi_w & kColBorderHi) != 0u) ||
+                ((y <= 1 || y >= 254) && (both_or != 0u));
+            const uint32_t d_lo_x = cur_new_lo.x ^ cur_lo.x;
+            const uint32_t d_hi_w = cur_new_hi.w ^ cur_hi.w;
+            const uint32_t diff2 =
+                d_lo_x | (cur_new_lo.y ^ cur_lo.y) | (cur_new_lo.z ^ cur_lo.z) | (cur_new_lo.w ^ cur_lo.w) |
+                (cur_new_hi.x ^ cur_hi.x) | (cur_new_hi.y ^ cur_hi.y) | (cur_new_hi.z ^ cur_hi.z) | d_hi_w;
+            const uint32_t diff_odd =
+                (p1_new_lo.x ^ p1_lo.x) | (p1_new_lo.y ^ p1_lo.y) | (p1_new_lo.z ^ p1_lo.z) | (p1_new_lo.w ^ p1_lo.w) |
+                (p1_new_hi.x ^ p1_hi.x) | (p1_new_hi.y ^ p1_hi.y) | (p1_new_hi.z ^ p1_hi.z) | (p1_new_hi.w ^ p1_hi.w);
+
+            uint32_t warp_bits = 0u;
+            if (__any_sync(0xFFFFFFFFu, lane_border)) warp_bits |= 1u;
+            if (__any_sync(0xFFFFFFFFu, diff2 != 0u)) warp_bits |= 2u;
+            if (__any_sync(0xFFFFFFFFu, both_or != 0u)) warp_bits |= 4u;
+            if (__any_sync(0xFFFFFFFFu, diff_odd != 0u)) warp_bits |= 8u;
+            if (lane == 0) {
+                s_halo[0][warp_id * 2 + 0][0] = cur_new_lo;
+                s_halo[0][warp_id * 2 + 0][1] = cur_new_hi;
+            }
+            if (lane == 31) {
+                s_halo[0][warp_id * 2 + 1][0] = cur_new_lo;
+                s_halo[0][warp_id * 2 + 1][1] = cur_new_hi;
+            }
+            if (tid == 0u) s_loop_flags[fslot ^ 1] = 0u;
+            if (lane == 0 && warp_bits != 0u) atomicOr(&s_loop_flags[fslot], warp_bits);
+            __syncthreads();
+
+            const uint32_t bflags = s_loop_flags[fslot];
+            border_256 = (bflags & 1u) != 0u;
+            p2_eq = (steps_since_peel >= 4) && ((bflags & 2u) == 0u);
+            empty_256 = ((bflags & 4u) == 0u) && !border_256;
+            odd_phase = p2_eq && !border_256 &&
+                        allow_odd_phase && (s_npeeled == 0u) &&
+                        (gen >= 4) && ((bflags & 8u) == 0u);
+
+            cur_lo = cur_new_lo; cur_hi = cur_new_hi;
+            p1_lo = p1_new_lo;   p1_hi = p1_new_hi;
+
+            if (border_256 || p2_eq || empty_256) {
+                if (s_npeeled > 0u) {
+                    const uint4 blo = make_uint4(cur_lo.x | p1_lo.x, cur_lo.y | p1_lo.y,
+                                                 cur_lo.z | p1_lo.z, cur_lo.w | p1_lo.w);
+                    const uint4 bhi = make_uint4(cur_hi.x | p1_hi.x, cur_hi.y | p1_hi.y,
+                                                 cur_hi.z | p1_hi.z, cur_hi.w | p1_hi.w);
+                    if (!verify_all_peeled_rays_256(blo, bhi, gen)) {
+                        if (tid == 0u) s_peel_aborted = 1u;
+                        __syncthreads();
+                    }
+                }
                 break;
             }
-        }
-    }
 
-    // Odd max_gen final single-gen step
-    if (!border_128 && !p2_eq && !pop_periodic && limit_gen == max_gen && (limit_gen - gen) == 1) {
-        const uint4 cur_new = step_128(cur);
-        p1 = cur;
-        cur = cur_new;
-        gen += 1;
+            // Speed-of-light strict ray verification every 4 gens
+            if (s_npeeled > 0u && ((steps_in_b2 & 3) == 0)) {
+                if (!verify_all_peeled_rays_256(cur_lo, cur_hi, gen)) {
+                    if (tid == 0u) s_peel_aborted = 1u;
+                    __syncthreads();
+                    break;
+                }
+            }
 
-        const uint32_t both_x = cur.x | p1.x;
-        const uint32_t both_y = cur.y | p1.y;
-        const uint32_t both_z = cur.z | p1.z;
-        const uint32_t both_w = cur.w | p1.w;
+            // Deterministic Multi-Ship Sound Rim Peeling every 8 gens when ACTIVE (diff2!=0) cells enter band [4..27]/[228..251]
+            if (can_peel && ((gen & 7) == 0)) {
+                const bool rim_row =
+                    (((d_lo_x | d_hi_w) & 0x0FFFFFF0u) != 0u) ||
+                    ((y >= 4 && y <= 27) && (diff2 != 0u)) ||
+                    ((y >= 228 && y <= 251) && (diff2 != 0u));
 
-        const bool lane_border =
-            ((both_x & kColBorderLo) != 0u) ||
-            ((both_w & kColBorderHi) != 0u) ||
-            ((tid <= 1u || tid >= 126u) && ((both_x | both_y | both_z | both_w) != 0u));
-        const bool lane_nonempty = ((cur.x | cur.y | cur.z | cur.w) != 0u);
+                if (__syncthreads_or(rim_row)) {
+                    store_plane_row(y + 1, cur_lo, cur_hi);
+                    uint4 d5_lo, d5_hi;
+                    detail::dilate5_u4_pair(cur_lo, cur_hi, d5_lo, d5_hi);
+                    if (lane == 30) {
+                        s_halo[1][warp_id * 2 + 0][0] = d5_lo;
+                        s_halo[1][warp_id * 2 + 0][1] = d5_hi;
+                    }
+                    if (lane == 31) {
+                        s_halo[1][warp_id * 2 + 1][0] = d5_lo;
+                        s_halo[1][warp_id * 2 + 1][1] = d5_hi;
+                    }
+                    if (tid == 0u) s_ncands = 0u;
+                    __syncthreads();
 
-        uint32_t warp_bits = 0u;
-        if (__any_sync(0xFFFFFFFFu, lane_border)) warp_bits |= 1u;
-        if (__any_sync(0xFFFFFFFFu, lane_nonempty)) warp_bits |= 4u;
-        if (lane == 0) s_warp_red[warp_id] = warp_bits;
-        __syncthreads();
-        if (tid == 0u) {
-            s_block_flag = s_warp_red[0] | s_warp_red[1] | s_warp_red[2] | s_warp_red[3];
-        }
-        __syncthreads();
-        border_128 = (s_block_flag & 1u) != 0u;
-        empty_128 = ((s_block_flag & 4u) == 0u) && !border_128;
-    }
+                    uint4 dm1_lo = make_uint4(
+                        __shfl_up_sync(0xFFFFFFFFu, d5_lo.x, 1), __shfl_up_sync(0xFFFFFFFFu, d5_lo.y, 1),
+                        __shfl_up_sync(0xFFFFFFFFu, d5_lo.z, 1), __shfl_up_sync(0xFFFFFFFFu, d5_lo.w, 1));
+                    uint4 dm1_hi = make_uint4(
+                        __shfl_up_sync(0xFFFFFFFFu, d5_hi.x, 1), __shfl_up_sync(0xFFFFFFFFu, d5_hi.y, 1),
+                        __shfl_up_sync(0xFFFFFFFFu, d5_hi.z, 1), __shfl_up_sync(0xFFFFFFFFu, d5_hi.w, 1));
+                    uint4 dm2_lo = make_uint4(
+                        __shfl_up_sync(0xFFFFFFFFu, d5_lo.x, 2), __shfl_up_sync(0xFFFFFFFFu, d5_lo.y, 2),
+                        __shfl_up_sync(0xFFFFFFFFu, d5_lo.z, 2), __shfl_up_sync(0xFFFFFFFFu, d5_lo.w, 2));
+                    uint4 dm2_hi = make_uint4(
+                        __shfl_up_sync(0xFFFFFFFFu, d5_hi.x, 2), __shfl_up_sync(0xFFFFFFFFu, d5_hi.y, 2),
+                        __shfl_up_sync(0xFFFFFFFFu, d5_hi.z, 2), __shfl_up_sync(0xFFFFFFFFu, d5_hi.w, 2));
+                    if (lane == 0) {
+                        dm1_lo = (warp_id > 0) ? s_halo[1][(warp_id - 1) * 2 + 1][0] : make_uint4(0u, 0u, 0u, 0u);
+                        dm1_hi = (warp_id > 0) ? s_halo[1][(warp_id - 1) * 2 + 1][1] : make_uint4(0u, 0u, 0u, 0u);
+                        dm2_lo = (warp_id > 0) ? s_halo[1][(warp_id - 1) * 2 + 0][0] : make_uint4(0u, 0u, 0u, 0u);
+                        dm2_hi = (warp_id > 0) ? s_halo[1][(warp_id - 1) * 2 + 0][1] : make_uint4(0u, 0u, 0u, 0u);
+                    } else if (lane == 1) {
+                        dm2_lo = (warp_id > 0) ? s_halo[1][(warp_id - 1) * 2 + 1][0] : make_uint4(0u, 0u, 0u, 0u);
+                        dm2_hi = (warp_id > 0) ? s_halo[1][(warp_id - 1) * 2 + 1][1] : make_uint4(0u, 0u, 0u, 0u);
+                    }
+                    const uint32_t r8[8] = {cur_lo.x, cur_lo.y, cur_lo.z, cur_lo.w, cur_hi.x, cur_hi.y, cur_hi.z, cur_hi.w};
+                    const uint32_t d5_m1[8] = {dm1_lo.x, dm1_lo.y, dm1_lo.z, dm1_lo.w, dm1_hi.x, dm1_hi.y, dm1_hi.z, dm1_hi.w};
+                    const uint32_t d5_m2[8] = {dm2_lo.x, dm2_lo.y, dm2_lo.z, dm2_lo.w, dm2_hi.x, dm2_hi.y, dm2_hi.z, dm2_hi.w};
 
-    const bool is_sample = (base_soup_idx + static_cast<uint64_t>(soup_local_idx)) < sample_count;
+                    if (y >= 4 && y <= 251) {
+                        const bool full_row_rim = (y <= 27 || y >= 228);
+                        for (int w = 0; w < 8; ++w) {
+                            if (!full_row_rim && w != 0 && w != 7) continue;
+                            const uint32_t rv = r8[w];
+                            if (rv == 0u) continue;
+                            const uint32_t l1 = (w > 0) ? __funnelshift_l(r8[w - 1], rv, 1) : (rv << 1);
+                            const uint32_t l2 = (w > 0) ? __funnelshift_l(r8[w - 1], rv, 2) : (rv << 2);
+                            uint32_t cand = rv & ~d5_m1[w] & ~d5_m2[w] & ~l1 & ~l2;
+                            if (!full_row_rim) {
+                                cand &= 0x0FFFFFF0u;
+                            } else if (w == 0) {
+                                cand &= 0xFFFFFFF0u;
+                            } else if (w == 7) {
+                                cand &= 0x0FFFFFFFu;
+                            }
+                            while (cand != 0u) {
+                                const int bit = __ffs(static_cast<int>(cand)) - 1;
+                                cand &= (cand - 1u);
+                                const int sx = (w << 5) + bit;
+                                int sx0 = 0, sy0 = 0;
+                                uint8_t sw = 0, sh = 0;
+                                uint32_t srows[6]{};
+                                const int eidx = detail::try_match_isolated_ship6<256, 8>(
+                                    s_plane, c_soup_ships, sx, y, sx0, sy0, sw, sh, srows);
+                                if (eidx >= 0) {
+                                    const GpuShipEntry& se = c_soup_ships.entries[eidx];
+                                    const bool near_outward =
+                                        (se.dx > 0 && sx0 >= 224) ||
+                                        (se.dx < 0 && sx0 + static_cast<int>(sw) <= 32) ||
+                                        (se.dy > 0 && sy0 >= 224) ||
+                                        (se.dy < 0 && sy0 + static_cast<int>(sh) <= 32);
+                                    if (near_outward) {
+                                        const uint32_t slot = atomicAdd(&s_ncands, 1u);
+                                        if (slot < kMaxCandShips) {
+                                            CandSoupShip cs{};
+                                            cs.x0 = static_cast<int16_t>(sx0);
+                                            cs.y0 = static_cast<int16_t>(sy0);
+                                            cs.dx = se.dx;
+                                            cs.dy = se.dy;
+                                            cs.w = sw;
+                                            cs.h = sh;
+                                            cs.period = se.period;
+                                            cs.ship_class = se.ship_class;
+                                            for (int k = 0; k < 6; ++k) cs.rows6[k] = srows[k];
+                                            s_cands[slot] = cs;
+                                            s_cand_blocked[slot] = 0u;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    __syncthreads();
 
-    if (empty_128 && (p2_eq || gen >= max_gen)) {
-        if (!is_sample) {
-            if (tid == 0u) atomicAdd(&d_counts->empty_stage_b, 1u);
-            return;
-        }
-    }
+                    const uint32_t nc = (s_ncands > kMaxCandShips) ? kMaxCandShips : s_ncands;
+                    if (nc > 0u) {
+                        for (uint32_t k = 0u; k < nc; ++k) {
+                            if (soup_ship_sep_violated<8>(y, r8, s_cands[k])) {
+                                atomicOr(&s_cand_blocked[k], 1u);
+                            }
+                        }
+                        __syncthreads();
 
-    uint32_t out_flags = 0u;
-    if (p2_eq && !border_128) {
-        out_flags = GPU_SOUP_STABLE_128 | (odd_phase ? GPU_SOUP_ODD_PHASE : 0u);
-    } else if (gen >= max_gen) {
-        out_flags = GPU_SOUP_MAXGEN_128;
-    } else {
-        out_flags = GPU_SOUP_PROMOTE_CPU_128;
-    }
+                        if (tid == 0u) {
+                            uint32_t order[kMaxCandShips];
+                            for (uint32_t i = 0u; i < nc; ++i) order[i] = i;
+                            for (uint32_t i = 1u; i < nc; ++i) {
+                                const uint32_t key = order[i];
+                                const int ky = s_cands[key].y0;
+                                const int kx = s_cands[key].x0;
+                                uint32_t j = i;
+                                while (j > 0u) {
+                                    const uint32_t prev = order[j - 1u];
+                                    if (s_cands[prev].y0 < ky || (s_cands[prev].y0 == ky && s_cands[prev].x0 <= kx)) break;
+                                    order[j] = prev;
+                                    --j;
+                                }
+                                order[j] = key;
+                            }
+                            uint32_t peeled_now = 0u;
+                            for (uint32_t oi = 0u; oi < nc; ++oi) {
+                                const uint32_t k = order[oi];
+                                if (s_cand_blocked[k] != 0u) continue;
+                                if (s_npeeled >= kMaxPeeledShips) break;
+                                bool ok_prev = true;
+                                for (uint32_t pi = 0u; pi < s_npeeled; ++pi) {
+                                    if (!soup_ships_pairwise_clear(s_cands[k], s_peeled[pi], gen)) {
+                                        ok_prev = false;
+                                        break;
+                                    }
+                                }
+                                if (ok_prev) {
+                                    const CandSoupShip& cs = s_cands[k];
+                                    s_peeled[s_npeeled++] = PeeledSoupShip{
+                                        cs.x0, cs.y0, cs.dx, cs.dy, cs.w, cs.h, cs.period, cs.ship_class, gen};
+                                    for (int r = 0; r < static_cast<int>(cs.h); ++r) {
+                                        detail::clear_row_bits_atomic<8>(s_plane[cs.y0 + r + 1], cs.x0, cs.rows6[r]);
+                                    }
+                                    ++peeled_now;
+                                }
+                            }
+                            s_block_flag = peeled_now;
+                        }
+                        __syncthreads();
 
-    const uint4 out_cur = (p2_eq && !border_128 && odd_phase) ? p1 : cur;
-    const bool need_prev = (out_flags & GPU_SOUP_PROMOTE_CPU_128) != 0u;
-    const bool row_nz = need_prev
-        ? (((out_cur.x | out_cur.y | out_cur.z | out_cur.w | p1.x | p1.y | p1.z | p1.w) != 0u))
-        : (((out_cur.x | out_cur.y | out_cur.z | out_cur.w) != 0u));
+                        if (s_block_flag > 0u) {
+                            load_plane_row(y + 1, cur_lo, cur_hi);
+                            const uint32_t rem_nz = cur_lo.x | cur_lo.y | cur_lo.z | cur_lo.w |
+                                                    cur_hi.x | cur_hi.y | cur_hi.z | cur_hi.w;
+                            steps_since_peel = 0;
+                            hash_cnt = 0;
+                            cand_period_slots = 0;
+                            if (!__syncthreads_or(rem_nz != 0u)) {
+                                empty_256 = true;
+                                break;
+                            }
+                            if (lane == 0) {
+                                s_halo[0][warp_id * 2 + 0][0] = cur_lo;
+                                s_halo[0][warp_id * 2 + 0][1] = cur_hi;
+                            }
+                            if (lane == 31) {
+                                s_halo[0][warp_id * 2 + 1][0] = cur_lo;
+                                s_halo[0][warp_id * 2 + 1][1] = cur_hi;
+                            }
+                            __syncthreads();
+                        }
+                    }
+                }
+            }
 
-    const unsigned nz_mask = __ballot_sync(0xFFFFFFFFu, row_nz);
-    if (lane == 0) s_warp_red[warp_id] = nz_mask;
-    __syncthreads();
+            // If periodic cycle detected, seek the minimum-population phase over one period
+            if (enable_hash_period && s_seek_rem > 0) {
+                uint32_t pc = static_cast<uint32_t>(
+                    __popc(cur_lo.x) + __popc(cur_lo.y) + __popc(cur_lo.z) + __popc(cur_lo.w) +
+                    __popc(cur_hi.x) + __popc(cur_hi.y) + __popc(cur_hi.z) + __popc(cur_hi.w));
+                uint32_t pp = static_cast<uint32_t>(
+                    __popc(p1_lo.x) + __popc(p1_lo.y) + __popc(p1_lo.z) + __popc(p1_lo.w) +
+                    __popc(p1_hi.x) + __popc(p1_hi.y) + __popc(p1_hi.z) + __popc(p1_hi.w));
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) {
+                    pc += __shfl_xor_sync(0xFFFFFFFFu, pc, off);
+                    pp += __shfl_xor_sync(0xFFFFFFFFu, pp, off);
+                }
+                if (lane == 0) {
+                    s_w_pop[warp_id] = pc;
+                    s_warp_red[warp_id] = pp;
+                }
+                __syncthreads();
+                if (tid == 0u) {
+                    uint32_t tot_c = 0u, tot_p = 0u;
+                    #pragma unroll
+                    for (int wp = 0; wp < 8; ++wp) { tot_c += s_w_pop[wp]; tot_p += s_warp_red[wp]; }
+                    s_seek_rem -= 2;
+                    if (tot_p <= s_seek_target) {
+                        s_block_flag = 2u;
+                    } else if (tot_c <= s_seek_target || s_seek_rem <= 0) {
+                        s_block_flag = 1u;
+                    } else {
+                        s_block_flag = 0u;
+                    }
+                }
+                __syncthreads();
+                if (s_block_flag != 0u) {
+                    hash_periodic = true;
+                    hash_use_p1 = (s_block_flag == 2u);
+                    if (s_npeeled > 0u) {
+                        const uint4 blo = make_uint4(cur_lo.x | p1_lo.x, cur_lo.y | p1_lo.y,
+                                                     cur_lo.z | p1_lo.z, cur_lo.w | p1_lo.w);
+                        const uint4 bhi = make_uint4(cur_hi.x | p1_hi.x, cur_hi.y | p1_hi.y,
+                                                     cur_hi.z | p1_hi.z, cur_hi.w | p1_hi.w);
+                        if (!verify_all_peeled_rays_256(blo, bhi, gen)) {
+                            if (tid == 0u) s_peel_aborted = 1u;
+                            __syncthreads();
+                        }
+                    }
+                    break;
+                }
+            }
 
-    if (tid == 0u) {
-        int mn = 128;
-        int mx = -1;
-        for (int w = 0; w < 4; ++w) {
-            const uint32_t m = s_warp_red[w];
-            if (m != 0u) {
-                mn = min(mn, w * 32 + (__ffs(m) - 1));
-                mx = max(mx, w * 32 + (31 - __clz(m)));
+            // Fast 32-slot 8-gen-stride 128-bit grid-hash periodicity detection starting at gen >= 256
+            if (enable_hash_period && s_seek_rem <= 0 && (gen >= 256) && ((gen & 7) == 0) && (steps_since_peel >= 8)) {
+                const uint64_t q0 = (static_cast<uint64_t>(cur_lo.y) << 32) | cur_lo.x;
+                const uint64_t q1 = (static_cast<uint64_t>(cur_lo.w) << 32) | cur_lo.z;
+                const uint64_t q2 = (static_cast<uint64_t>(cur_hi.y) << 32) | cur_hi.x;
+                const uint64_t q3 = (static_cast<uint64_t>(cur_hi.w) << 32) | cur_hi.z;
+                uint64_t lh0 = 0ULL, lh1 = 0ULL;
+                uint32_t lpop = 0u;
+                if ((q0 | q1 | q2 | q3) != 0ULL) {
+                    const uint64_t y_tag = static_cast<uint64_t>(y + 1) * 0x9e3779b97f4a7c15ULL;
+                    lh0 = soup_hash_mix64(q0 ^ y_tag ^ (q1 * 0x517cc1b727220a95ULL) ^
+                                          (q2 * 0xbf58476d1ce4e5b9ULL) ^ (q3 * 0x94d049bb133111ebULL));
+                    lh1 = soup_hash_mix64(q3 ^ (y_tag * 3ULL) ^ (q2 * 0x517cc1b727220a95ULL) ^
+                                          (q1 * 0x94d049bb133111ebULL) ^ (q0 * 0xbf58476d1ce4e5b9ULL));
+                    lpop = static_cast<uint32_t>(
+                        __popc(cur_lo.x) + __popc(cur_lo.y) + __popc(cur_lo.z) + __popc(cur_lo.w) +
+                        __popc(cur_hi.x) + __popc(cur_hi.y) + __popc(cur_hi.z) + __popc(cur_hi.w));
+                }
+                lh0 = warp_xor_u64(lh0);
+                lh1 = warp_xor_u64(lh1);
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) lpop += __shfl_xor_sync(0xFFFFFFFFu, lpop, off);
+                if (lane == 0) {
+                    s_w_h0[warp_id] = lh0;
+                    s_w_h1[warp_id] = lh1;
+                    s_w_pop[warp_id] = lpop;
+                }
+                __syncthreads();
+                if (tid == 0u) {
+                    uint64_t h0 = 0ULL, h1 = 0ULL;
+                    uint32_t pop = 0u;
+                    #pragma unroll
+                    for (int wp = 0; wp < 8; ++wp) {
+                        h0 ^= s_w_h0[wp];
+                        h1 ^= s_w_h1[wp];
+                        pop += s_w_pop[wp];
+                    }
+                    uint32_t found = 0u;
+                    const int max_d = (hash_cnt < 32) ? hash_cnt : 32;
+                    if (cand_period_slots > 0 && cand_period_slots <= max_d) {
+                        const int ps = (hash_cnt - cand_period_slots) & 31;
+                        if (s_hash0[ps] == h0 && s_hash1[ps] == h1 && s_hpop[ps] == pop) found = 1u;
+                    }
+                    if (found == 0u) {
+                        int new_cand = 0;
+                        for (int d = 1; d <= max_d; ++d) {
+                            const int ps = (hash_cnt - d) & 31;
+                            if (s_hash0[ps] == h0 && s_hash1[ps] == h1 && s_hpop[ps] == pop) {
+                                new_cand = d;
+                                break;
+                            }
+                        }
+                        cand_period_slots = new_cand;
+                    }
+                    const int cur_slot = hash_cnt & 31;
+                    s_hash0[cur_slot] = h0;
+                    s_hash1[cur_slot] = h1;
+                    s_hpop[cur_slot] = pop;
+                    ++hash_cnt;
+                    if (found != 0u) {
+                        uint32_t mpop = pop;
+                        for (int d = 1; d <= cand_period_slots; ++d) {
+                            const uint32_t sp = s_hpop[(hash_cnt - 1 - d) & 31];
+                            if (sp < mpop) mpop = sp;
+                        }
+                        if (pop <= mpop) {
+                            s_block_flag = 1u;
+                        } else {
+                            s_seek_target = mpop;
+                            s_seek_rem = cand_period_slots * 8 + 8;
+                            s_block_flag = 0u;
+                        }
+                    } else {
+                        s_block_flag = 0u;
+                    }
+                }
+                __syncthreads();
+                if (s_block_flag != 0u) {
+                    hash_periodic = true;
+                    if (s_npeeled > 0u) {
+                        const uint4 blo = make_uint4(cur_lo.x | p1_lo.x, cur_lo.y | p1_lo.y,
+                                                     cur_lo.z | p1_lo.z, cur_lo.w | p1_lo.w);
+                        const uint4 bhi = make_uint4(cur_hi.x | p1_hi.x, cur_hi.y | p1_hi.y,
+                                                     cur_hi.z | p1_hi.z, cur_hi.w | p1_hi.w);
+                        if (!verify_all_peeled_rays_256(blo, bhi, gen)) {
+                            if (tid == 0u) s_peel_aborted = 1u;
+                            __syncthreads();
+                        }
+                    }
+                    break;
+                }
             }
         }
-        if (mx < mn) {
-            mn = 0;
-            mx = -1;
-        }
-        s_min_y = mn;
-        s_max_y = mx;
-        const uint32_t nrows = (mx >= mn) ? static_cast<uint32_t>(mx - mn + 1) : 0u;
-        const uint32_t mult = need_prev ? 2u : 1u;
-        s_item_slot = atomicAdd(&d_counts->n_b_items, 1u);
-        s_u4_off = (nrows > 0u) ? atomicAdd(&d_counts->n_b_u4, nrows * mult) : 0u;
-        d_b_headers[s_item_slot] = StageBHostHeader{
-            soup_local_idx, out_flags, gen, mn, mx, s_u4_off};
-    }
-    __syncthreads();
 
-    const int mn = s_min_y;
-    const int mx = s_max_y;
-    if (mx >= mn && static_cast<int>(tid) >= mn && static_cast<int>(tid) <= mx) {
-        const uint32_t nrows = static_cast<uint32_t>(mx - mn + 1);
-        const uint32_t row_idx = static_cast<uint32_t>(static_cast<int>(tid) - mn);
-        d_b_payload[s_u4_off + row_idx] = out_cur;
-        if (need_prev) {
-            d_b_payload[s_u4_off + nrows + row_idx] = p1;
+        // Verify peeled ship rays if loop ended via limit_gen
+        if (!border_256 && !p2_eq && !empty_256 && !hash_periodic &&
+            s_peel_aborted == 0u && s_npeeled > 0u) {
+            const uint4 blo = make_uint4(cur_lo.x | p1_lo.x, cur_lo.y | p1_lo.y,
+                                         cur_lo.z | p1_lo.z, cur_lo.w | p1_lo.w);
+            const uint4 bhi = make_uint4(cur_hi.x | p1_hi.x, cur_hi.y | p1_hi.y,
+                                         cur_hi.z | p1_hi.z, cur_hi.w | p1_hi.w);
+            if (!verify_all_peeled_rays_256(blo, bhi, gen)) {
+                if (tid == 0u) s_peel_aborted = 1u;
+                __syncthreads();
+            }
         }
+
+        // Odd max_gen final step (only if no ships peeled)
+        if (!border_256 && !p2_eq && !empty_256 && !hash_periodic && s_peel_aborted == 0u &&
+            s_npeeled == 0u && limit_gen == max_gen && (limit_gen - gen) == 1) {
+            uint4 nxt_lo, nxt_hi;
+            step_row_256(cur_lo, cur_hi, 0, nxt_lo, nxt_hi);
+            p1_lo = cur_lo; p1_hi = cur_hi;
+            cur_lo = nxt_lo; cur_hi = nxt_hi;
+            gen += 1;
+            __syncthreads();
+            const uint32_t cur_or = cur_lo.x | cur_lo.y | cur_lo.z | cur_lo.w |
+                                    cur_hi.x | cur_hi.y | cur_hi.z | cur_hi.w;
+            const bool lane_border =
+                ((cur_lo.x & kColBorderLo) != 0u) ||
+                ((cur_hi.w & kColBorderHi) != 0u) ||
+                ((y <= 1 || y >= 254) && (cur_or != 0u));
+            border_256 = __syncthreads_or(lane_border) != 0;
+            empty_256 = (!__syncthreads_or(cur_or != 0u)) && !border_256;
+        }
+
+        const bool stabilized_clean = (p2_eq || empty_256 || hash_periodic) && !border_256 && (s_peel_aborted == 0u);
+        const bool maxgen_clean = (gen >= max_gen) && !border_256 && (s_peel_aborted == 0u);
+
+        // Export clean peeled diagonal gliders directly into FastSparseGrid24 on CPU when B3/S23 exits cleanly
+        if (tid == 0u) { s_peeled_off = 0u; s_peeled_cnt = 0u; s_block_flag = 0u; }
+        if (!stabilized_clean && !maxgen_clean && s_peel_aborted == 0u && s_npeeled > 0u &&
+            allow_odd_phase && d_peeled_out != nullptr) {
+            if (tid == 0u) {
+                bool all_gliders = true;
+                for (uint32_t pi = 0u; pi < s_npeeled; ++pi) {
+                    const PeeledSoupShip& ps = s_peeled[pi];
+                    if (ps.period != 4u || ps.dx == 0 || ps.dy == 0) {
+                        all_gliders = false;
+                        break;
+                    }
+                }
+                if (all_gliders) {
+                    const uint32_t poff = atomicAdd(&d_counts->n_peeled_out, s_npeeled);
+                    if (poff + s_npeeled <= peeled_cap) {
+                        for (uint32_t pi = 0u; pi < s_npeeled; ++pi) {
+                            const PeeledSoupShip& ps = s_peeled[pi];
+                            d_peeled_out[poff + pi] = GpuExportedShip{
+                                ps.x0, ps.y0, ps.dx, ps.dy, ps.period, ps.ship_class, ps.gen_peeled};
+                        }
+                        s_peeled_off = poff;
+                        s_peeled_cnt = s_npeeled;
+                        s_block_flag = 1u;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        const bool exported_peeled = (s_block_flag != 0u);
+
+        // If ships were peeled AND the soup did NOT cleanly finish (and wasn't exported cleanly),
+        // fall back cleanly to CPU using exact unpeeled Stage-A snapshot! Zero approximation!
+        if (!stabilized_clean && !maxgen_clean && !exported_peeled && (s_npeeled > 0u || s_peel_aborted != 0u)) {
+            const uint32_t ob = s_orig_b_idx;
+            const StageBMeta orig_meta = d_b_in_meta[ob];
+            uint64_t orig_c = 0ULL;
+            uint64_t orig_p = 0ULL;
+            if (tid < 64u) {
+                orig_c = d_b_in_cur[static_cast<size_t>(ob) * 64 + tid];
+                orig_p = d_b_in_prev[static_cast<size_t>(ob) * 64 + tid];
+            }
+            if (tid == 0u) {
+                s_item_slot = atomicAdd(&d_counts->n_a_items, 1u);
+                s_payload_off = atomicAdd(&d_counts->n_a_u64, 128u);
+                d_a_headers[s_item_slot] = GpuSoupCompactHeader{
+                    soup_local_idx, GPU_SOUP_PROMOTE_CPU_64, orig_meta.gen, 0, 63, s_payload_off, 0u, 0u};
+            }
+            __syncthreads();
+            if (tid < 64u) {
+                d_a_payload[s_payload_off + tid] = orig_c;
+                d_a_payload[s_payload_off + 64u + tid] = orig_p;
+            }
+            __syncthreads();
+            continue;
+        }
+
+        // Record cleanly peeled ships for stabilized or max_gen soups!
+        if ((stabilized_clean || maxgen_clean) && s_npeeled > 0u) {
+            if (tid == 0u) {
+                for (uint32_t pi = 0u; pi < s_npeeled; ++pi) {
+                    atomicAdd(&d_counts->ship_counts[s_peeled[pi].ship_class], 1u);
+                }
+            }
+        }
+
+        if (empty_256 && (stabilized_clean || maxgen_clean)) {
+            if (!is_sample) {
+                if (tid == 0u) atomicAdd(&d_counts->empty_stage_b, 1u);
+                __syncthreads();
+                continue;
+            }
+        }
+
+        // Promote clean border_256 overflow to Stage B3 (512x512) if enabled and capacity permits!
+        if (!stabilized_clean && !maxgen_clean && enable_stage_b3 && border_256 &&
+            s_npeeled == 0u && s_peel_aborted == 0u && gen < max_gen) {
+            if (tid == 0u) {
+                const uint32_t slot3 = atomicAdd(&d_counts->n_b3_in, 1u);
+                s_item_slot = slot3;
+                if (slot3 < b3_cap) {
+                    d_b3_in_meta[slot3] = StageBMeta{soup_local_idx, gen};
+                }
+            }
+            __syncthreads();
+            if (s_item_slot < b3_cap) {
+                const size_t base3 = static_cast<size_t>(s_item_slot) * 512u;
+                d_b3_in_cur[base3 + static_cast<size_t>(y) * 2u + 0u] = cur_lo;
+                d_b3_in_cur[base3 + static_cast<size_t>(y) * 2u + 1u] = cur_hi;
+                d_b3_in_prev[base3 + static_cast<size_t>(y) * 2u + 0u] = p1_lo;
+                d_b3_in_prev[base3 + static_cast<size_t>(y) * 2u + 1u] = p1_hi;
+                __syncthreads();
+                continue;
+            }
+        }
+
+        uint32_t out_flags = 0u;
+        if (stabilized_clean) {
+            out_flags = GPU_SOUP_STABLE_256
+                      | ((odd_phase && !hash_periodic) ? GPU_SOUP_ODD_PHASE : 0u)
+                      | (hash_periodic ? GPU_SOUP_PERIODIC_GT2 : 0u);
+        } else if (maxgen_clean) {
+            out_flags = GPU_SOUP_MAXGEN_256;
+        } else {
+            out_flags = GPU_SOUP_PROMOTE_CPU_256;
+        }
+
+        const bool pick_p1 = (stabilized_clean && ((odd_phase && !hash_periodic) || hash_use_p1));
+        uint4 out_lo = pick_p1 ? p1_lo : cur_lo;
+        uint4 out_hi = pick_p1 ? p1_hi : cur_hi;
+
+        // GPU-side exact 8-shape ash stripping on 256x256 stabilized/maxgen non-sample soups (skip on hash_periodic)!
+        if ((stabilized_clean || maxgen_clean) && !hash_periodic && !is_sample && ash_enable_mask != 0u) {
+            store_plane_row(y + 1, out_lo, out_hi);
+            uint4 d5_lo, d5_hi;
+            detail::dilate5_u4_pair(out_lo, out_hi, d5_lo, d5_hi);
+            if (lane == 30) {
+                s_halo[0][warp_id * 2 + 0][0] = d5_lo;
+                s_halo[0][warp_id * 2 + 0][1] = d5_hi;
+            }
+            if (lane == 31) {
+                s_halo[0][warp_id * 2 + 1][0] = d5_lo;
+                s_halo[0][warp_id * 2 + 1][1] = d5_hi;
+            }
+            if (tid < GpuAshStripPlan::kNumShapes) s_ash_tot[tid] = 0u;
+            __syncthreads();
+
+            uint4 dm1_lo = make_uint4(
+                __shfl_up_sync(0xFFFFFFFFu, d5_lo.x, 1), __shfl_up_sync(0xFFFFFFFFu, d5_lo.y, 1),
+                __shfl_up_sync(0xFFFFFFFFu, d5_lo.z, 1), __shfl_up_sync(0xFFFFFFFFu, d5_lo.w, 1));
+            uint4 dm1_hi = make_uint4(
+                __shfl_up_sync(0xFFFFFFFFu, d5_hi.x, 1), __shfl_up_sync(0xFFFFFFFFu, d5_hi.y, 1),
+                __shfl_up_sync(0xFFFFFFFFu, d5_hi.z, 1), __shfl_up_sync(0xFFFFFFFFu, d5_hi.w, 1));
+            uint4 dm2_lo = make_uint4(
+                __shfl_up_sync(0xFFFFFFFFu, d5_lo.x, 2), __shfl_up_sync(0xFFFFFFFFu, d5_lo.y, 2),
+                __shfl_up_sync(0xFFFFFFFFu, d5_lo.z, 2), __shfl_up_sync(0xFFFFFFFFu, d5_lo.w, 2));
+            uint4 dm2_hi = make_uint4(
+                __shfl_up_sync(0xFFFFFFFFu, d5_hi.x, 2), __shfl_up_sync(0xFFFFFFFFu, d5_hi.y, 2),
+                __shfl_up_sync(0xFFFFFFFFu, d5_hi.z, 2), __shfl_up_sync(0xFFFFFFFFu, d5_hi.w, 2));
+            if (lane == 0) {
+                dm1_lo = (warp_id > 0) ? s_halo[0][(warp_id - 1) * 2 + 1][0] : make_uint4(0u, 0u, 0u, 0u);
+                dm1_hi = (warp_id > 0) ? s_halo[0][(warp_id - 1) * 2 + 1][1] : make_uint4(0u, 0u, 0u, 0u);
+                dm2_lo = (warp_id > 0) ? s_halo[0][(warp_id - 1) * 2 + 0][0] : make_uint4(0u, 0u, 0u, 0u);
+                dm2_hi = (warp_id > 0) ? s_halo[0][(warp_id - 1) * 2 + 0][1] : make_uint4(0u, 0u, 0u, 0u);
+            } else if (lane == 1) {
+                dm2_lo = (warp_id > 0) ? s_halo[0][(warp_id - 1) * 2 + 1][0] : make_uint4(0u, 0u, 0u, 0u);
+                dm2_hi = (warp_id > 0) ? s_halo[0][(warp_id - 1) * 2 + 1][1] : make_uint4(0u, 0u, 0u, 0u);
+            }
+
+            uint32_t local_ash[GpuAshStripPlan::kNumShapes]{};
+            const uint32_t r8[8] = {out_lo.x, out_lo.y, out_lo.z, out_lo.w, out_hi.x, out_hi.y, out_hi.z, out_hi.w};
+            if ((out_lo.x | out_lo.y | out_lo.z | out_lo.w | out_hi.x | out_hi.y | out_hi.z | out_hi.w) != 0u) {
+                const uint32_t d5_m1[8] = {dm1_lo.x, dm1_lo.y, dm1_lo.z, dm1_lo.w, dm1_hi.x, dm1_hi.y, dm1_hi.z, dm1_hi.w};
+                const uint32_t d5_m2[8] = {dm2_lo.x, dm2_lo.y, dm2_lo.z, dm2_lo.w, dm2_hi.x, dm2_hi.y, dm2_hi.z, dm2_hi.w};
+                for (int w = 0; w < 8; ++w) {
+                    const uint32_t rv = r8[w];
+                    if (rv == 0u) continue;
+                    const uint32_t l1 = (w > 0) ? __funnelshift_l(r8[w - 1], rv, 1) : (rv << 1);
+                    const uint32_t l2 = (w > 0) ? __funnelshift_l(r8[w - 1], rv, 2) : (rv << 2);
+                    uint32_t cand = rv & ~d5_m1[w] & ~d5_m2[w] & ~l1 & ~l2;
+                    while (cand != 0u) {
+                        const int bit = __ffs(static_cast<int>(cand)) - 1;
+                        cand &= (cand - 1u);
+                        const int sx = (w << 5) + bit;
+                        int ax0 = 0, ay0 = 0;
+                        uint32_t arows[4]{};
+                        const int sid = detail::try_match_isolated_ash4<256, 8>(
+                            s_plane, sx, y, ash_enable_mask, ax0, ay0, arows);
+                        if (sid >= 0) {
+                            ++local_ash[sid];
+                            #pragma unroll
+                            for (int rr = 0; rr < 4; ++rr) {
+                                if (arows[rr] != 0u && (ay0 + rr) < 256) {
+                                    detail::clear_row_bits_atomic<8>(
+                                        s_plane[ay0 + rr + 1], ax0, arows[rr]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (int s = 0; s < GpuAshStripPlan::kNumShapes; ++s) {
+                uint32_t c = local_ash[s];
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) {
+                    c += __shfl_xor_sync(0xFFFFFFFFu, c, off);
+                }
+                if (lane == 0 && c != 0u) atomicAdd(&s_ash_tot[s], c);
+            }
+            __syncthreads();
+            if (tid < GpuAshStripPlan::kNumShapes && s_ash_tot[tid] != 0u) {
+                atomicAdd(&d_counts->ash_counts[tid], s_ash_tot[tid]);
+            }
+            load_plane_row(y + 1, out_lo, out_hi);
+            const uint32_t rem_nz = out_lo.x | out_lo.y | out_lo.z | out_lo.w |
+                                    out_hi.x | out_hi.y | out_hi.z | out_hi.w;
+            if (!__syncthreads_or(rem_nz != 0u)) {
+                if (tid == 0u) atomicAdd(&d_counts->empty_stage_b, 1u);
+                __syncthreads();
+                continue;
+            }
+        }
+
+        const bool need_prev = (out_flags & GPU_SOUP_PROMOTE_CPU_256) != 0u;
+        uint32_t row_nz = out_lo.x | out_lo.y | out_lo.z | out_lo.w |
+                          out_hi.x | out_hi.y | out_hi.z | out_hi.w;
+        if (need_prev) {
+            row_nz |= p1_lo.x | p1_lo.y | p1_lo.z | p1_lo.w |
+                      p1_hi.x | p1_hi.y | p1_hi.z | p1_hi.w;
+        }
+        const unsigned m_row = __ballot_sync(0xFFFFFFFFu, row_nz != 0u);
+        if (lane == 0) s_warp_red[warp_id] = m_row;
+        __syncthreads();
+
+        if (tid == 0u) {
+            int mn = 256, mx = -1;
+            #pragma unroll
+            for (int wp = 0; wp < 8; ++wp) {
+                const uint32_t m = s_warp_red[wp];
+                if (m != 0u) {
+                    mn = min(mn, wp * 32 + (__ffs(static_cast<int>(m)) - 1));
+                    mx = max(mx, wp * 32 + (31 - __clz(static_cast<int>(m))));
+                }
+            }
+            if (mx < mn) { mn = 0; mx = -1; }
+            s_min_y = mn;
+            s_max_y = mx;
+            const uint32_t nrows = (mx >= mn) ? static_cast<uint32_t>(mx - mn + 1) : 0u;
+            const uint32_t mult = need_prev ? 2u : 1u;
+            s_item_slot = atomicAdd(&d_counts->n_b2_items, 1u);
+            s_payload_off = (nrows > 0u) ? atomicAdd(&d_counts->n_b2_u256, nrows * mult) : 0u;
+            d_b2_headers[s_item_slot] = GpuSoupCompactHeader{
+                soup_local_idx, out_flags, gen, mn, mx, s_payload_off, s_peeled_off, s_peeled_cnt};
+        }
+        __syncthreads();
+
+        const int mn = s_min_y;
+        const int mx = s_max_y;
+        if (mx >= mn && y >= mn && y <= mx) {
+            const uint32_t nrows = static_cast<uint32_t>(mx - mn + 1);
+            const uint32_t r_idx = static_cast<uint32_t>(y - mn);
+            d_b2_payload[(s_payload_off + r_idx) * 2u + 0u] = out_lo;
+            d_b2_payload[(s_payload_off + r_idx) * 2u + 1u] = out_hi;
+            if (need_prev) {
+                d_b2_payload[(s_payload_off + nrows + r_idx) * 2u + 0u] = p1_lo;
+                d_b2_payload[(s_payload_off + nrows + r_idx) * 2u + 1u] = p1_hi;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Stage B3-GPU: L2-Resident Persistent 512x512 Continuation (128 threads/block)
+//   - <= 128 persistent blocks => 8.4 MiB ping-pong workspace fits 100% in L2!
+//   - Zero-stack streaming 4 rows/thread (16 uint32_t/row), zero-word skip,
+//     and exact 8-shape GPU ash stripping!
+// -----------------------------------------------------------------------------
+
+template <GpuRuleTier Tier>
+__global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __restrict__ d_b3_in_cur,
+                                    const uint4* __restrict__ d_b3_in_prev,
+                                    const StageBMeta* __restrict__ d_b3_in_meta,
+                                    uint32_t* __restrict__ d_b3_work,
+                                    uint32_t b3_cap,
+                                    uint64_t base_soup_idx,
+                                    uint64_t sample_count,
+                                    int max_gen,
+                                    int limit_gen,
+                                    uint32_t ash_enable_mask,
+                                    bool allow_odd_phase,
+                                    BatchCounters* __restrict__ d_counts,
+                                    GpuSoupCompactHeader* __restrict__ d_b3_headers,
+                                    uint4* __restrict__ d_b3_payload) {
+    extern __shared__ uint32_t s_dyn_regs[];
+    __shared__ uint32_t s_warp_red[4];
+    __shared__ uint32_t s_work_idx;
+    __shared__ uint32_t s_block_flag;
+    __shared__ uint64_t s_hash0[64];
+    __shared__ uint64_t s_hash1[64];
+    __shared__ uint32_t s_hpop[64];
+    __shared__ uint64_t s_w_h0[4];
+    __shared__ uint64_t s_w_h1[4];
+    __shared__ uint32_t s_w_pop[4];
+    __shared__ int s_min_y;
+    __shared__ int s_max_y;
+    __shared__ uint32_t s_item_slot;
+    __shared__ uint32_t s_payload_off;
+    __shared__ uint32_t s_ash_tot[GpuAshStripPlan::kNumShapes];
+
+    const uint32_t raw_in = d_counts->n_b3_in;
+    const uint32_t total_b3 = (raw_in < b3_cap) ? raw_in : b3_cap;
+    if (total_b3 == 0u || blockIdx.x >= kMaxB3WorkBlocks) return;
+
+    const uint32_t tid = threadIdx.x;  // 0..127 -> 4 rows [4*tid .. 4*tid + 3]
+    const int warp_id = static_cast<int>(tid >> 5);
+    const int lane = static_cast<int>(tid & 31u);
+    const int y_base = static_cast<int>(tid) * 4;
+
+    using Plane512 = uint32_t[514][16];
+    Plane512* planes = reinterpret_cast<Plane512*>(
+        d_b3_work + static_cast<size_t>(blockIdx.x) * (2u * 514u * 16u));
+
+    while (true) {
+        if (tid == 0u) s_work_idx = atomicAdd(&d_counts->next_b3, 1u);
+        __syncthreads();
+        const uint32_t b3_idx = s_work_idx;
+        if (b3_idx >= total_b3) break;
+        if (tid < 16u) {
+            planes[0][0][tid] = 0u;
+            planes[0][513][tid] = 0u;
+            planes[1][0][tid] = 0u;
+            planes[1][513][tid] = 0u;
+        }
+
+        const StageBMeta meta = d_b3_in_meta[b3_idx];
+        const uint32_t soup_local_idx = meta.local_idx;
+        int gen = meta.gen;
+
+        const uint4* src_c = d_b3_in_cur + static_cast<size_t>(b3_idx) * 512u;
+        const uint4* src_p = d_b3_in_prev + static_cast<size_t>(b3_idx) * 512u;
+
+        for (int dr = 0; dr < 4; ++dr) {
+            const int gy = y_base + dr;
+            if (gy >= 128 && gy < 384) {
+                const int sy = gy - 128;
+                const uint4 cl = src_c[static_cast<size_t>(sy) * 2u + 0u];
+                const uint4 ch = src_c[static_cast<size_t>(sy) * 2u + 1u];
+                const uint4 pl = src_p[static_cast<size_t>(sy) * 2u + 0u];
+                const uint4 ph = src_p[static_cast<size_t>(sy) * 2u + 1u];
+                for (int w = 0; w < 4; ++w) {
+                    planes[0][gy + 1][w] = 0u;
+                    planes[0][gy + 1][12 + w] = 0u;
+                    planes[1][gy + 1][w] = 0u;
+                    planes[1][gy + 1][12 + w] = 0u;
+                }
+                planes[0][gy + 1][4] = cl.x; planes[0][gy + 1][5] = cl.y;
+                planes[0][gy + 1][6] = cl.z; planes[0][gy + 1][7] = cl.w;
+                planes[0][gy + 1][8] = ch.x; planes[0][gy + 1][9] = ch.y;
+                planes[0][gy + 1][10] = ch.z; planes[0][gy + 1][11] = ch.w;
+                planes[1][gy + 1][4] = pl.x; planes[1][gy + 1][5] = pl.y;
+                planes[1][gy + 1][6] = pl.z; planes[1][gy + 1][7] = pl.w;
+                planes[1][gy + 1][8] = ph.x; planes[1][gy + 1][9] = ph.y;
+                planes[1][gy + 1][10] = ph.z; planes[1][gy + 1][11] = ph.w;
+            } else {
+                for (int w = 0; w < 16; ++w) {
+                    planes[0][gy + 1][w] = 0u;
+                    planes[1][gy + 1][w] = 0u;
+                }
+            }
+        }
+        __syncthreads();
+
+        const bool is_sample = (base_soup_idx + static_cast<uint64_t>(soup_local_idx)) < sample_count;
+        const bool enable_hash_period = !is_sample && (max_gen >= 2048) && (Tier != GpuRuleTier::B3S23Fast);
+
+        int cur_plane = 0;
+        bool p2_eq = false;
+        bool border_512 = false;
+        bool empty_512 = false;
+        bool odd_phase = false;
+        bool hash_periodic = false;
+        int hash_cnt = 0;
+        int cand_period_slots = 0;
+
+        auto step_one_512 = [&](int in_b, int out_b, uint32_t& out_diff, uint32_t& out_both_or, bool& out_border) {
+            uint32_t col_b = 0u, dummy_ed = 0u;
+            for (int dr = 0; dr < 4; ++dr) {
+                const int gy = y_base + dr;
+                uint32_t row_or = 0u;
+                detail::eval_row_stream_tier<Tier, 16>(
+                    c_soup_plan, s_dyn_regs, 128u, tid,
+                    planes[in_b][gy], planes[in_b][gy + 1], planes[in_b][gy + 2],
+                    planes[out_b][gy + 1], out_diff, row_or, col_b, dummy_ed);
+                out_both_or |= row_or;
+                if ((gy <= 1 || gy >= 510) && row_or != 0u) out_border = true;
+            }
+            if (col_b != 0u) out_border = true;
+        };
+
+        while (gen + 2 <= limit_gen) {
+            uint32_t diff_odd = 0u, diff2 = 0u, both_or = 0u;
+            bool lane_border = false;
+
+            step_one_512(cur_plane, cur_plane ^ 1, diff_odd, both_or, lane_border);
+            __syncthreads();
+            step_one_512(cur_plane ^ 1, cur_plane, diff2, both_or, lane_border);
+            __syncthreads();
+
+            gen += 2;
+
+            uint32_t warp_bits = 0u;
+            if (__any_sync(0xFFFFFFFFu, lane_border)) warp_bits |= 1u;
+            if (__any_sync(0xFFFFFFFFu, diff2 != 0u)) warp_bits |= 2u;
+            if (__any_sync(0xFFFFFFFFu, both_or != 0u)) warp_bits |= 4u;
+            if (__any_sync(0xFFFFFFFFu, diff_odd != 0u)) warp_bits |= 8u;
+            if (lane == 0) s_warp_red[warp_id] = warp_bits;
+            __syncthreads();
+            if (tid == 0u) {
+                s_block_flag = s_warp_red[0] | s_warp_red[1] | s_warp_red[2] | s_warp_red[3];
+            }
+            __syncthreads();
+
+            const uint32_t bflags = s_block_flag;
+            border_512 = (bflags & 1u) != 0u;
+            p2_eq = (bflags & 2u) == 0u;
+            empty_512 = ((bflags & 4u) == 0u) && !border_512;
+            odd_phase = p2_eq && !border_512 && allow_odd_phase && (gen >= 4) && ((bflags & 8u) == 0u);
+
+            if (border_512 || p2_eq || empty_512) break;
+
+            if (enable_hash_period && ((gen & 3) == 0)) {
+                uint64_t lh0 = 0ULL, lh1 = 0ULL;
+                uint32_t lpop = 0u;
+                for (int dr = 0; dr < 4; ++dr) {
+                    const int gy = y_base + dr;
+                    const uint32_t* r = planes[cur_plane][gy + 1];
+                    uint32_t r_any = 0u;
+                    for (int w = 0; w < 16; ++w) r_any |= r[w];
+                    if (r_any != 0u) {
+                        uint64_t rh0 = static_cast<uint64_t>(gy + 1) * 0x9e3779b97f4a7c15ULL;
+                        uint64_t rh1 = rh0 * 3ULL;
+                        for (int w = 0; w < 16; w += 2) {
+                            const uint64_t q = (static_cast<uint64_t>(r[w + 1]) << 32) | r[w];
+                            rh0 = soup_hash_mix64(rh0 ^ q);
+                            rh1 = soup_hash_mix64(rh1 ^ (q * 0x517cc1b727220a95ULL));
+                            lpop += static_cast<uint32_t>(__popc(r[w]) + __popc(r[w + 1]));
+                        }
+                        lh0 ^= rh0;
+                        lh1 ^= rh1;
+                    }
+                }
+                lh0 = warp_xor_u64(lh0);
+                lh1 = warp_xor_u64(lh1);
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) lpop += __shfl_xor_sync(0xFFFFFFFFu, lpop, off);
+                if (lane == 0) {
+                    s_w_h0[warp_id] = lh0;
+                    s_w_h1[warp_id] = lh1;
+                    s_w_pop[warp_id] = lpop;
+                }
+                __syncthreads();
+                if (tid == 0u) {
+                    const uint64_t h0 = s_w_h0[0] ^ s_w_h0[1] ^ s_w_h0[2] ^ s_w_h0[3];
+                    const uint64_t h1 = s_w_h1[0] ^ s_w_h1[1] ^ s_w_h1[2] ^ s_w_h1[3];
+                    const uint32_t pop = s_w_pop[0] + s_w_pop[1] + s_w_pop[2] + s_w_pop[3];
+                    uint32_t found = 0u;
+                    const int max_d = (hash_cnt < 64) ? hash_cnt : 64;
+                    if (cand_period_slots > 0 && cand_period_slots <= max_d) {
+                        const int ps = (hash_cnt - cand_period_slots) & 63;
+                        if (s_hash0[ps] == h0 && s_hash1[ps] == h1 && s_hpop[ps] == pop) found = 1u;
+                    }
+                    if (found == 0u) {
+                        int new_cand = 0;
+                        for (int d = 1; d <= max_d; ++d) {
+                            const int ps = (hash_cnt - d) & 63;
+                            if (s_hash0[ps] == h0 && s_hash1[ps] == h1 && s_hpop[ps] == pop) {
+                                new_cand = d;
+                                break;
+                            }
+                        }
+                        cand_period_slots = new_cand;
+                    }
+                    const int cur_slot = hash_cnt & 63;
+                    s_hash0[cur_slot] = h0;
+                    s_hash1[cur_slot] = h1;
+                    s_hpop[cur_slot] = pop;
+                    ++hash_cnt;
+                    s_block_flag = found;
+                }
+                __syncthreads();
+                if (s_block_flag != 0u) {
+                    hash_periodic = true;
+                    break;
+                }
+            }
+        }
+
+        // Odd max_gen final single-gen step
+        if (!border_512 && !p2_eq && !empty_512 && !hash_periodic &&
+            limit_gen == max_gen && (limit_gen - gen) == 1) {
+            uint32_t dummy_diff = 0u, cur_or = 0u;
+            bool lane_border = false;
+            step_one_512(cur_plane, cur_plane ^ 1, dummy_diff, cur_or, lane_border);
+            cur_plane ^= 1;
+            gen += 1;
+            __syncthreads();
+            border_512 = __syncthreads_or(lane_border) != 0;
+            empty_512 = (!__syncthreads_or(cur_or != 0u)) && !border_512;
+        }
+
+        const bool stabilized_clean = (p2_eq || empty_512 || hash_periodic) && !border_512;
+        const bool maxgen_clean = (gen >= max_gen) && !border_512;
+
+        if (empty_512 && (stabilized_clean || maxgen_clean)) {
+            if (!is_sample) {
+                if (tid == 0u) atomicAdd(&d_counts->empty_stage_b, 1u);
+                __syncthreads();
+                continue;
+            }
+        }
+
+        uint32_t out_flags = 0u;
+        if (stabilized_clean) {
+            out_flags = GPU_SOUP_STABLE_512
+                      | ((odd_phase && !hash_periodic) ? GPU_SOUP_ODD_PHASE : 0u)
+                      | (hash_periodic ? GPU_SOUP_PERIODIC_GT2 : 0u);
+        } else if (maxgen_clean) {
+            out_flags = GPU_SOUP_MAXGEN_512;
+        } else {
+            out_flags = GPU_SOUP_PROMOTE_CPU_512;
+        }
+
+        const int out_buf = (stabilized_clean && odd_phase && !hash_periodic) ? (cur_plane ^ 1) : cur_plane;
+        const int prev_buf = cur_plane ^ 1;
+
+        // GPU-side exact 8-shape ash stripping on 512x512 stabilized/maxgen non-sample soups!
+        if ((stabilized_clean || maxgen_clean) && !is_sample && ash_enable_mask != 0u) {
+            const int d5_buf = out_buf ^ 1;
+            for (int dr = 0; dr < 4; ++dr) {
+                const int gy = y_base + dr;
+                detail::dilate5_row<16>(planes[out_buf][gy + 1], planes[d5_buf][gy + 1]);
+            }
+            if (tid < GpuAshStripPlan::kNumShapes) s_ash_tot[tid] = 0u;
+            __syncthreads();
+
+            uint32_t local_ash[GpuAshStripPlan::kNumShapes]{};
+            for (int dr = 0; dr < 4; ++dr) {
+                const int ry = y_base + dr;
+                const uint32_t* r = planes[out_buf][ry + 1];
+                uint32_t any = 0u;
+                for (int w = 0; w < 16; ++w) any |= r[w];
+                if (any == 0u) continue;
+                const uint32_t* d5_m1 = (ry >= 1) ? planes[d5_buf][ry] : planes[d5_buf][0];
+                const uint32_t* d5_m2 = (ry >= 2) ? planes[d5_buf][ry - 1] : planes[d5_buf][0];
+                for (int w = 0; w < 16; ++w) {
+                    const uint32_t rv = r[w];
+                    if (rv == 0u) continue;
+                    const uint32_t l1 = (w > 0) ? __funnelshift_l(r[w - 1], rv, 1) : (rv << 1);
+                    const uint32_t l2 = (w > 0) ? __funnelshift_l(r[w - 1], rv, 2) : (rv << 2);
+                    uint32_t cand = rv & ~d5_m1[w] & ~d5_m2[w] & ~l1 & ~l2;
+                    while (cand != 0u) {
+                        const int bit = __ffs(static_cast<int>(cand)) - 1;
+                        cand &= (cand - 1u);
+                        const int sx = (w << 5) + bit;
+                        int ax0 = 0, ay0 = 0;
+                        uint32_t arows[4]{};
+                        const int sid = detail::try_match_isolated_ash4<512, 16>(
+                            planes[out_buf], sx, ry, ash_enable_mask, ax0, ay0, arows);
+                        if (sid >= 0) {
+                            ++local_ash[sid];
+                            #pragma unroll
+                            for (int rr = 0; rr < 4; ++rr) {
+                                if (arows[rr] != 0u && (ay0 + rr) < 512) {
+                                    detail::clear_row_bits_atomic<16>(
+                                        planes[out_buf][ay0 + rr + 1], ax0, arows[rr]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (int s = 0; s < GpuAshStripPlan::kNumShapes; ++s) {
+                uint32_t c = local_ash[s];
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) c += __shfl_xor_sync(0xFFFFFFFFu, c, off);
+                if (lane == 0 && c != 0u) atomicAdd(&s_ash_tot[s], c);
+            }
+            __syncthreads();
+            if (tid < GpuAshStripPlan::kNumShapes && s_ash_tot[tid] != 0u) {
+                atomicAdd(&d_counts->ash_counts[tid], s_ash_tot[tid]);
+            }
+            uint32_t rem_nz = 0u;
+            for (int dr = 0; dr < 4; ++dr) {
+                for (int w = 0; w < 16; ++w) rem_nz |= planes[out_buf][y_base + dr + 1][w];
+            }
+            if (!__syncthreads_or(rem_nz != 0u)) {
+                if (tid == 0u) atomicAdd(&d_counts->empty_stage_b, 1u);
+                __syncthreads();
+                continue;
+            }
+        }
+
+        const bool need_prev = (out_flags & GPU_SOUP_PROMOTE_CPU_512) != 0u;
+        uint32_t q_nz = 0u;
+        for (int dr = 0; dr < 4; ++dr) {
+            const int gy = y_base + dr;
+            for (int w = 0; w < 16; ++w) {
+                q_nz |= planes[out_buf][gy + 1][w];
+                if (need_prev) q_nz |= planes[prev_buf][gy + 1][w];
+            }
+        }
+        const unsigned m_q = __ballot_sync(0xFFFFFFFFu, q_nz != 0u);
+        if (lane == 0) s_warp_red[warp_id] = m_q;
+        __syncthreads();
+
+        if (tid == 0u) {
+            int mn_q = 128, mx_q = -1;
+            for (int wp = 0; wp < 4; ++wp) {
+                const uint32_t m = s_warp_red[wp];
+                if (m != 0u) {
+                    mn_q = min(mn_q, wp * 32 + (__ffs(static_cast<int>(m)) - 1));
+                    mx_q = max(mx_q, wp * 32 + (31 - __clz(static_cast<int>(m))));
+                }
+            }
+            int mn = (mx_q >= mn_q) ? (mn_q * 4) : 0;
+            int mx = (mx_q >= mn_q) ? (mx_q * 4 + 3) : -1;
+            s_min_y = mn;
+            s_max_y = mx;
+            const uint32_t nrows = (mx >= mn) ? static_cast<uint32_t>(mx - mn + 1) : 0u;
+            const uint32_t mult = need_prev ? 2u : 1u;
+            s_item_slot = atomicAdd(&d_counts->n_b3_items, 1u);
+            s_payload_off = (nrows > 0u) ? atomicAdd(&d_counts->n_b3_u512, nrows * mult) : 0u;
+            d_b3_headers[s_item_slot] = GpuSoupCompactHeader{
+                soup_local_idx, out_flags, gen, mn, mx, s_payload_off};
+        }
+        __syncthreads();
+
+        const int mn = s_min_y;
+        const int mx = s_max_y;
+        if (mx >= mn && y_base >= mn && (y_base + 3) <= mx) {
+            const uint32_t nrows = static_cast<uint32_t>(mx - mn + 1);
+            for (int dr = 0; dr < 4; ++dr) {
+                const int gy = y_base + dr;
+                const uint32_t r_idx = static_cast<uint32_t>(gy - mn);
+                const uint32_t* rc = planes[out_buf][gy + 1];
+                for (int q = 0; q < 4; ++q) {
+                    d_b3_payload[(s_payload_off + r_idx) * 4u + q] =
+                        make_uint4(rc[q * 4 + 0], rc[q * 4 + 1], rc[q * 4 + 2], rc[q * 4 + 3]);
+                }
+                if (need_prev) {
+                    const uint32_t* rp = planes[prev_buf][gy + 1];
+                    for (int q = 0; q < 4; ++q) {
+                        d_b3_payload[(s_payload_off + nrows + r_idx) * 4u + q] =
+                            make_uint4(rp[q * 4 + 0], rp[q * 4 + 1], rp[q * 4 + 2], rp[q * 4 + 3]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -826,27 +2940,50 @@ struct StreamSlot {
     cudaStream_t stream = nullptr;
     uint64_t* d_init_64 = nullptr;
     BatchCounters* d_counts = nullptr;
-    StageAHostHeader* d_a_headers = nullptr;
-    uint2* d_a_payload = nullptr;
+    GpuSoupCompactHeader* d_a_headers = nullptr;
+    uint64_t* d_a_payload = nullptr;
     uint64_t* d_b_in_cur = nullptr;
     uint64_t* d_b_in_prev = nullptr;
     StageBMeta* d_b_in_meta = nullptr;
-    StageBHostHeader* d_b_headers = nullptr;
+    GpuSoupCompactHeader* d_b_headers = nullptr;
     uint4* d_b_payload = nullptr;
+
+    uint4* d_b2_in_cur = nullptr;
+    uint4* d_b2_in_prev = nullptr;
+    StageBMeta* d_b2_in_meta = nullptr;
+    B2PeeledCarry* d_b2_in_peeled = nullptr;
+    GpuSoupCompactHeader* d_b2_headers = nullptr;
+    uint4* d_b2_payload = nullptr;
+
+    uint4* d_b3_in_cur = nullptr;
+    uint4* d_b3_in_prev = nullptr;
+    StageBMeta* d_b3_in_meta = nullptr;
+    uint32_t* d_b3_work = nullptr;
+    GpuSoupCompactHeader* d_b3_headers = nullptr;
+    uint4* d_b3_payload = nullptr;
+    GpuExportedShip* d_peeled_out = nullptr;
 
     uint64_t* h_init_64 = nullptr;
     BatchCounters* h_counts = nullptr;
-    StageAHostHeader* h_a_headers = nullptr;
-    uint2* h_a_payload = nullptr;
-    StageBHostHeader* h_b_headers = nullptr;
+    GpuSoupCompactHeader* h_a_headers = nullptr;
+    uint64_t* h_a_payload = nullptr;
+    GpuSoupCompactHeader* h_b_headers = nullptr;
     uint4* h_b_payload = nullptr;
+    GpuSoupCompactHeader* h_b2_headers = nullptr;
+    uint4* h_b2_payload = nullptr;
+    GpuSoupCompactHeader* h_b3_headers = nullptr;
+    uint4* h_b3_payload = nullptr;
+    GpuExportedShip* h_peeled_out = nullptr;
 };
 
 struct PipelineWorkspace {
     uint32_t cap_batch = 0;
+    uint32_t cap_b2 = 0;
+    uint32_t cap_b3 = 0;
+    uint32_t cap_peeled = 0;
     size_t cap_prefix = 0;
     bool has_host_init = false;
-    GpuRulePlan* d_plan = nullptr;
+    bool has_b3 = false;
     uint8_t* d_prefix = nullptr;
     StreamSlot slots[2]{};
 
@@ -865,6 +3002,19 @@ struct PipelineWorkspace {
             if (sl.d_b_in_meta) cudaFree(sl.d_b_in_meta);
             if (sl.d_b_headers) cudaFree(sl.d_b_headers);
             if (sl.d_b_payload) cudaFree(sl.d_b_payload);
+            if (sl.d_b2_in_cur) cudaFree(sl.d_b2_in_cur);
+            if (sl.d_b2_in_prev) cudaFree(sl.d_b2_in_prev);
+            if (sl.d_b2_in_meta) cudaFree(sl.d_b2_in_meta);
+            if (sl.d_b2_in_peeled) cudaFree(sl.d_b2_in_peeled);
+            if (sl.d_b2_headers) cudaFree(sl.d_b2_headers);
+            if (sl.d_b2_payload) cudaFree(sl.d_b2_payload);
+            if (sl.d_b3_in_cur) cudaFree(sl.d_b3_in_cur);
+            if (sl.d_b3_in_prev) cudaFree(sl.d_b3_in_prev);
+            if (sl.d_b3_in_meta) cudaFree(sl.d_b3_in_meta);
+            if (sl.d_b3_work) cudaFree(sl.d_b3_work);
+            if (sl.d_b3_headers) cudaFree(sl.d_b3_headers);
+            if (sl.d_b3_payload) cudaFree(sl.d_b3_payload);
+            if (sl.d_peeled_out) cudaFree(sl.d_peeled_out);
 
             if (sl.h_init_64) cudaFreeHost(sl.h_init_64);
             if (sl.h_counts) cudaFreeHost(sl.h_counts);
@@ -872,75 +3022,134 @@ struct PipelineWorkspace {
             if (sl.h_a_payload) cudaFreeHost(sl.h_a_payload);
             if (sl.h_b_headers) cudaFreeHost(sl.h_b_headers);
             if (sl.h_b_payload) cudaFreeHost(sl.h_b_payload);
+            if (sl.h_b2_headers) cudaFreeHost(sl.h_b2_headers);
+            if (sl.h_b2_payload) cudaFreeHost(sl.h_b2_payload);
+            if (sl.h_b3_headers) cudaFreeHost(sl.h_b3_headers);
+            if (sl.h_b3_payload) cudaFreeHost(sl.h_b3_payload);
+            if (sl.h_peeled_out) cudaFreeHost(sl.h_peeled_out);
             sl = StreamSlot{};
         }
-        if (d_plan) cudaFree(d_plan);
         if (d_prefix) cudaFree(d_prefix);
-        d_plan = nullptr;
         d_prefix = nullptr;
         cap_batch = 0;
+        cap_b2 = 0;
+        cap_b3 = 0;
+        cap_peeled = 0;
         cap_prefix = 0;
         has_host_init = false;
+        has_b3 = false;
     }
 
-    bool init(uint32_t batch_size, size_t prefix_len, bool need_host_init) {
+    bool alloc_b3_for_slots(uint32_t alloc_b3) {
+        const size_t n512_in = static_cast<size_t>(alloc_b3) * 512u;
+        const size_t n512_work = static_cast<size_t>(kMaxB3WorkBlocks) * 2u * 514u * 16u;
+        const size_t n512_u4 = static_cast<size_t>(alloc_b3) * 4096u;
+        for (int s = 0; s < 2; ++s) {
+            StreamSlot& sl = slots[s];
+            if (cudaMalloc(&sl.d_b3_in_cur, n512_in * sizeof(uint4)) != cudaSuccess) return false;
+            if (cudaMalloc(&sl.d_b3_in_prev, n512_in * sizeof(uint4)) != cudaSuccess) return false;
+            if (cudaMalloc(&sl.d_b3_in_meta, alloc_b3 * sizeof(StageBMeta)) != cudaSuccess) return false;
+            if (cudaMalloc(&sl.d_b3_work, n512_work * sizeof(uint32_t)) != cudaSuccess) return false;
+            if (cudaMalloc(&sl.d_b3_headers, alloc_b3 * sizeof(GpuSoupCompactHeader)) != cudaSuccess) return false;
+            if (cudaMalloc(&sl.d_b3_payload, n512_u4 * sizeof(uint4)) != cudaSuccess) return false;
+            if (cudaHostAlloc(&sl.h_b3_headers, alloc_b3 * sizeof(GpuSoupCompactHeader), cudaHostAllocDefault) != cudaSuccess) return false;
+            if (cudaHostAlloc(&sl.h_b3_payload, n512_u4 * sizeof(uint4), cudaHostAllocDefault) != cudaSuccess) return false;
+        }
+        cap_b3 = alloc_b3;
+        has_b3 = true;
+        return true;
+    }
+
+    bool init(uint32_t batch_size, size_t prefix_len, bool need_host_init, bool need_b3) {
         const size_t pfx_alloc = std::max<size_t>(1, prefix_len);
+        const uint32_t req_b3 = need_b3 ? std::min<uint32_t>(batch_size, 1024u) : 0u;
         if (cap_batch >= batch_size && cap_prefix >= pfx_alloc &&
-            (!need_host_init || has_host_init)) {
+            (!need_host_init || has_host_init) &&
+            (!need_b3 || (has_b3 && cap_b3 >= req_b3))) {
             return true;
         }
         if (cap_batch > 0 &&
             cap_batch >= batch_size &&
             cap_prefix >= pfx_alloc &&
-            need_host_init && !has_host_init) {
-            const size_t n64 = static_cast<size_t>(cap_batch) * 64;
-            for (int s = 0; s < 2; ++s) {
-                if (cudaHostAlloc(&slots[s].h_init_64, n64 * sizeof(uint64_t),
-                                  cudaHostAllocDefault) != cudaSuccess) {
+            (!need_b3 || !has_b3 || cap_b3 >= req_b3)) {
+            if (need_host_init && !has_host_init) {
+                const size_t n64 = static_cast<size_t>(cap_batch) * 64;
+                for (int s = 0; s < 2; ++s) {
+                    if (cudaHostAlloc(&slots[s].h_init_64, n64 * sizeof(uint64_t),
+                                      cudaHostAllocDefault) != cudaSuccess) {
+                        destroy();
+                        return false;
+                    }
+                }
+                has_host_init = true;
+            }
+            if (need_b3 && !has_b3) {
+                const uint32_t alloc_b3 = std::min<uint32_t>(cap_batch, 1024u);
+                if (!alloc_b3_for_slots(alloc_b3)) {
                     destroy();
                     return false;
                 }
             }
-            has_host_init = true;
             return true;
         }
 
         const uint32_t alloc_batch = std::max(cap_batch, batch_size);
+        const uint32_t alloc_b2 = std::min<uint32_t>(alloc_batch, 8192u);
+        const uint32_t alloc_peeled = alloc_batch * 8u;
         const size_t alloc_pfx = std::max(cap_prefix, pfx_alloc);
         const bool alloc_hi = has_host_init || need_host_init;
+        const bool alloc_b3_flag = has_b3 || need_b3;
+        const uint32_t alloc_b3 = alloc_b3_flag ? std::min<uint32_t>(alloc_batch, 1024u) : 0u;
         destroy();
 
         cap_batch = alloc_batch;
+        cap_b2 = alloc_b2;
+        cap_peeled = alloc_peeled;
         cap_prefix = alloc_pfx;
         has_host_init = alloc_hi;
 
-        if (cudaMalloc(&d_plan, sizeof(GpuRulePlan)) != cudaSuccess) { destroy(); return false; }
         if (cudaMalloc(&d_prefix, alloc_pfx) != cudaSuccess) { destroy(); return false; }
 
         const size_t n64 = static_cast<size_t>(alloc_batch) * 64;
+        const size_t n64_pay = static_cast<size_t>(alloc_batch) * 128;  // supports PROMOTE_CPU_64 (cur+prev)
         const size_t n128_u4 = static_cast<size_t>(alloc_batch) * 256;
+        const size_t n256_in = static_cast<size_t>(alloc_b2) * 128;
+        const size_t n256_u4 = static_cast<size_t>(alloc_b2) * 1024;    // 512 rows * 2 uint4s (cur+prev)
 
         for (int s = 0; s < 2; ++s) {
             StreamSlot& sl = slots[s];
             if (cudaStreamCreateWithFlags(&sl.stream, cudaStreamNonBlocking) != cudaSuccess) { destroy(); return false; }
             if (cudaMalloc(&sl.d_init_64, n64 * sizeof(uint64_t)) != cudaSuccess) { destroy(); return false; }
             if (cudaMalloc(&sl.d_counts, sizeof(BatchCounters)) != cudaSuccess) { destroy(); return false; }
-            if (cudaMalloc(&sl.d_a_headers, alloc_batch * sizeof(StageAHostHeader)) != cudaSuccess) { destroy(); return false; }
-            if (cudaMalloc(&sl.d_a_payload, n64 * sizeof(uint2)) != cudaSuccess) { destroy(); return false; }
+            if (cudaMalloc(&sl.d_a_headers, static_cast<size_t>(alloc_batch) * 2u * sizeof(GpuSoupCompactHeader)) != cudaSuccess) { destroy(); return false; }
+            if (cudaMalloc(&sl.d_a_payload, n64_pay * sizeof(uint64_t)) != cudaSuccess) { destroy(); return false; }
             if (cudaMalloc(&sl.d_b_in_cur, n64 * sizeof(uint64_t)) != cudaSuccess) { destroy(); return false; }
             if (cudaMalloc(&sl.d_b_in_prev, n64 * sizeof(uint64_t)) != cudaSuccess) { destroy(); return false; }
             if (cudaMalloc(&sl.d_b_in_meta, alloc_batch * sizeof(StageBMeta)) != cudaSuccess) { destroy(); return false; }
-            if (cudaMalloc(&sl.d_b_headers, alloc_batch * sizeof(StageBHostHeader)) != cudaSuccess) { destroy(); return false; }
+            if (cudaMalloc(&sl.d_b_headers, alloc_batch * sizeof(GpuSoupCompactHeader)) != cudaSuccess) { destroy(); return false; }
             if (cudaMalloc(&sl.d_b_payload, n128_u4 * sizeof(uint4)) != cudaSuccess) { destroy(); return false; }
+            if (cudaMalloc(&sl.d_b2_in_cur, n256_in * sizeof(uint4)) != cudaSuccess) { destroy(); return false; }
+            if (cudaMalloc(&sl.d_b2_in_prev, n256_in * sizeof(uint4)) != cudaSuccess) { destroy(); return false; }
+            if (cudaMalloc(&sl.d_b2_in_meta, alloc_b2 * sizeof(StageBMeta)) != cudaSuccess) { destroy(); return false; }
+            if (cudaMalloc(&sl.d_b2_in_peeled, alloc_b2 * sizeof(B2PeeledCarry)) != cudaSuccess) { destroy(); return false; }
+            if (cudaMalloc(&sl.d_b2_headers, alloc_b2 * sizeof(GpuSoupCompactHeader)) != cudaSuccess) { destroy(); return false; }
+            if (cudaMalloc(&sl.d_b2_payload, n256_u4 * sizeof(uint4)) != cudaSuccess) { destroy(); return false; }
+            if (cudaMalloc(&sl.d_peeled_out, static_cast<size_t>(alloc_peeled) * sizeof(GpuExportedShip)) != cudaSuccess) { destroy(); return false; }
 
             if (alloc_hi) {
                 if (cudaHostAlloc(&sl.h_init_64, n64 * sizeof(uint64_t), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
             }
             if (cudaHostAlloc(&sl.h_counts, sizeof(BatchCounters), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
-            if (cudaHostAlloc(&sl.h_a_headers, alloc_batch * sizeof(StageAHostHeader), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
-            if (cudaHostAlloc(&sl.h_a_payload, n64 * sizeof(uint2), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
-            if (cudaHostAlloc(&sl.h_b_headers, alloc_batch * sizeof(StageBHostHeader), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
+            if (cudaHostAlloc(&sl.h_a_headers, static_cast<size_t>(alloc_batch) * 2u * sizeof(GpuSoupCompactHeader), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
+            if (cudaHostAlloc(&sl.h_a_payload, n64_pay * sizeof(uint64_t), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
+            if (cudaHostAlloc(&sl.h_b_headers, alloc_batch * sizeof(GpuSoupCompactHeader), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
             if (cudaHostAlloc(&sl.h_b_payload, n128_u4 * sizeof(uint4), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
+            if (cudaHostAlloc(&sl.h_b2_headers, alloc_b2 * sizeof(GpuSoupCompactHeader), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
+            if (cudaHostAlloc(&sl.h_b2_payload, n256_u4 * sizeof(uint4), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
+            if (cudaHostAlloc(&sl.h_peeled_out, static_cast<size_t>(alloc_peeled) * sizeof(GpuExportedShip), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
+        }
+        if (alloc_b3_flag) {
+            if (!alloc_b3_for_slots(alloc_b3)) { destroy(); return false; }
         }
         return true;
     }
@@ -961,7 +3170,6 @@ struct PipelinePool {
         std::lock_guard<std::mutex> lk(mtx);
         if (!in_use) {
             if (!cached) {
-                // Intentionally leaked at process exit so CUDA driver teardown never races a static dtor on Windows.
                 cached = new CachedPipelineContext();
             }
             in_use = true;
@@ -998,92 +3206,120 @@ struct WorkspaceLease {
     WorkspaceLease& operator=(const WorkspaceLease&) = delete;
 };
 
-void unpack_slot_items(const StreamSlot& sl,
-                       uint64_t base_soup_idx,
-                       std::vector<GpuSoupResultItem>& items) {
+template <GpuRuleTier Tier>
+bool launch_soup_tier(StreamSlot& sl,
+                      const GpuRulePlan& plan,
+                      uint32_t cnt,
+                      uint64_t base_idx,
+                      uint64_t sample_count,
+                      int eff_stage_a_max,
+                      int max_gen,
+                      int limit_gen,
+                      bool bypass_stage_a,
+                      uint32_t ash_enable_mask,
+                      bool allow_odd_phase,
+                      bool enable_stage_b2,
+                      uint32_t b2_cap,
+                      bool enable_stage_b3,
+                      uint32_t b3_cap,
+                      uint32_t peeled_cap) {
+    const bool need_regs = (Tier == GpuRuleTier::IntPatch || Tier == GpuRuleTier::Robdd3Lut);
+    const uint32_t extra_regs = (need_regs && plan.num_regs > detail::kFastRegCount)
+        ? (static_cast<uint32_t>(plan.num_regs) - detail::kFastRegCount) : 0u;
+    const size_t dyn_bytes = static_cast<size_t>(extra_regs) * 128u * sizeof(uint32_t);
+    const size_t dyn_bytes_256 = static_cast<size_t>(extra_regs) * 256u * sizeof(uint32_t);
+
+    static bool s_smem_configured = false;
+    if (!s_smem_configured) {
+        s_smem_configured = true;
+        if constexpr (Tier == GpuRuleTier::IntPatch || Tier == GpuRuleTier::Robdd3Lut) {
+            (void)cudaFuncSetAttribute(stage_b2_256_kernel<Tier>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+            (void)cudaFuncSetAttribute(stage_b2_256_kernel<Tier>,
+                                       cudaFuncAttributePreferredSharedMemoryCarveout,
+                                       cudaSharedmemCarveoutMaxShared);
+            (void)cudaFuncSetAttribute(stage_b_128_kernel<Tier>,
+                                       cudaFuncAttributePreferredSharedMemoryCarveout,
+                                       cudaSharedmemCarveoutMaxShared);
+        }
+    }
+
+    if (!bypass_stage_a) {
+        const uint32_t a_blocks = (cnt + 3u) / 4u;
+        stage_a_pipeline_kernel<Tier><<<a_blocks, 128, dyn_bytes, sl.stream>>>(
+            sl.d_init_64, cnt, base_idx, sample_count, eff_stage_a_max, max_gen,
+            ash_enable_mask, sl.d_counts, sl.d_a_headers, sl.d_a_payload,
+            sl.d_b_in_cur, sl.d_b_in_prev, sl.d_b_in_meta);
+        if (cudaGetLastError() != cudaSuccess) return false;
+    }
+
+    if (max_gen > 0) {
+        const uint32_t b_blocks = std::min<uint32_t>(cnt, 512u);
+        stage_b_128_kernel<Tier><<<b_blocks, 128, dyn_bytes, sl.stream>>>(
+            sl.d_init_64, sl.d_b_in_cur, sl.d_b_in_prev, sl.d_b_in_meta,
+            cnt, bypass_stage_a, base_idx, sample_count, max_gen, limit_gen,
+            ash_enable_mask, allow_odd_phase, enable_stage_b2, b2_cap,
+            sl.d_counts, sl.d_a_headers, sl.d_a_payload,
+            sl.d_b_headers, sl.d_b_payload,
+            sl.d_b2_in_cur, sl.d_b2_in_prev, sl.d_b2_in_meta, sl.d_b2_in_peeled,
+            sl.d_peeled_out, peeled_cap);
+        if (cudaGetLastError() != cudaSuccess) return false;
+
+        if (enable_stage_b2 && b2_cap > 0u) {
+            const uint32_t b2_blocks = std::min<uint32_t>(b2_cap, 256u);
+            stage_b2_256_kernel<Tier><<<b2_blocks, 256, dyn_bytes_256, sl.stream>>>(
+                sl.d_b_in_cur, sl.d_b_in_prev, sl.d_b_in_meta,
+                sl.d_b2_in_cur, sl.d_b2_in_prev, sl.d_b2_in_meta, sl.d_b2_in_peeled, b2_cap,
+                base_idx, sample_count, max_gen, limit_gen, ash_enable_mask, allow_odd_phase,
+                enable_stage_b3, b3_cap,
+                sl.d_counts, sl.d_a_headers, sl.d_a_payload,
+                sl.d_b2_headers, sl.d_b2_payload,
+                sl.d_b3_in_cur, sl.d_b3_in_prev, sl.d_b3_in_meta,
+                sl.d_peeled_out, peeled_cap);
+            if (cudaGetLastError() != cudaSuccess) return false;
+
+            if (enable_stage_b3 && b3_cap > 0u) {
+                const uint32_t b3_blocks = std::min<uint32_t>(b3_cap, kMaxB3WorkBlocks);
+                stage_b3_512_kernel<Tier><<<b3_blocks, 128, dyn_bytes, sl.stream>>>(
+                    sl.d_b3_in_cur, sl.d_b3_in_prev, sl.d_b3_in_meta,
+                    sl.d_b3_work, b3_cap,
+                    base_idx, sample_count, max_gen, limit_gen, ash_enable_mask, allow_odd_phase,
+                    sl.d_counts, sl.d_b3_headers, sl.d_b3_payload);
+                if (cudaGetLastError() != cudaSuccess) return false;
+            }
+        }
+    }
+    return true;
+}
+
+GpuSoupChunkView make_chunk_view(const StreamSlot& sl, uint64_t base_idx, uint32_t peeled_cap) {
     const BatchCounters& c = *sl.h_counts;
-    const uint32_t na = c.n_a_items;
-    const uint32_t nb = c.n_b_items;
-    const size_t total = static_cast<size_t>(na) + static_cast<size_t>(nb);
-    if (items.size() < total) {
-        items.resize(total);
-    } else if (items.size() > total) {
-        items.resize(total);
+    GpuSoupChunkView v{};
+    v.base_soup_idx = base_idx;
+    v.n_a_items = c.n_a_items;
+    v.a_headers = sl.h_a_headers;
+    v.a_payload = sl.h_a_payload;
+    v.n_b_items = c.n_b_items;
+    v.b_headers = sl.h_b_headers;
+    v.b_payload = reinterpret_cast<const uint64_t*>(sl.h_b_payload);
+    v.n_b2_items = c.n_b2_items;
+    v.b2_headers = sl.h_b2_headers;
+    v.b2_payload = reinterpret_cast<const uint64_t*>(sl.h_b2_payload);
+    v.n_b3_items = c.n_b3_items;
+    v.b3_headers = sl.h_b3_headers;
+    v.b3_payload = reinterpret_cast<const uint64_t*>(sl.h_b3_payload);
+    v.n_peeled_ships = std::min<uint32_t>(c.n_peeled_out, peeled_cap);
+    v.peeled_ships = sl.h_peeled_out;
+    v.empty_stage_a = c.empty_stage_a;
+    v.empty_maxgen_a = c.empty_maxgen_a;
+    v.empty_stage_b = c.empty_stage_b;
+    for (int s = 0; s < GpuAshStripPlan::kNumShapes; ++s) {
+        v.ash_counts[s] = c.ash_counts[s];
     }
-
-    for (uint32_t i = 0; i < na; ++i) {
-        const StageAHostHeader& h = sl.h_a_headers[i];
-        GpuSoupResultItem& it = items[i];
-        it.soup_idx = base_soup_idx + h.local_idx;
-        it.flags = h.flags;
-        it.gen = h.gen;
-        it.min_y = h.min_y;
-        it.max_y = h.max_y;
-        it.is_128 = false;
-        if (h.max_y >= h.min_y) {
-            if (h.min_y > 0) {
-                std::memset(it.rows_64.data(), 0, static_cast<size_t>(h.min_y) * sizeof(uint64_t));
-            }
-            if (h.max_y < 63) {
-                std::memset(it.rows_64.data() + static_cast<size_t>(h.max_y + 1),
-                            0, static_cast<size_t>(63 - h.max_y) * sizeof(uint64_t));
-            }
-            const uint2* src = sl.h_a_payload + h.u2_off;
-            for (int y = h.min_y; y <= h.max_y; ++y) {
-                const uint2 v = src[y - h.min_y];
-                it.rows_64[static_cast<size_t>(y)] =
-                    (static_cast<uint64_t>(v.y) << 32) | static_cast<uint64_t>(v.x);
-            }
-        } else {
-            it.rows_64.fill(0ULL);
-        }
+    for (int k = 0; k < GpuShipPeelTable::kMaxClasses; ++k) {
+        v.ship_counts[k] = c.ship_counts[k];
     }
-
-    for (uint32_t i = 0; i < nb; ++i) {
-        const StageBHostHeader& h = sl.h_b_headers[i];
-        GpuSoupResultItem& it = items[static_cast<size_t>(na) + i];
-        it.soup_idx = base_soup_idx + h.local_idx;
-        it.flags = h.flags;
-        it.gen = h.gen;
-        it.min_y = h.min_y;
-        it.max_y = h.max_y;
-        it.is_128 = true;
-        const bool has_prev = (h.flags & GPU_SOUP_PROMOTE_CPU_128) != 0u;
-        if (h.max_y >= h.min_y) {
-            if (h.min_y > 0) {
-                std::memset(it.rows_128.data(), 0, static_cast<size_t>(h.min_y) * 16);
-                if (has_prev) std::memset(it.prev_128.data(), 0, static_cast<size_t>(h.min_y) * 16);
-            }
-            if (h.max_y < 127) {
-                std::memset(it.rows_128.data() + static_cast<size_t>(h.max_y + 1) * 2,
-                            0, static_cast<size_t>(127 - h.max_y) * 16);
-                if (has_prev) {
-                    std::memset(it.prev_128.data() + static_cast<size_t>(h.max_y + 1) * 2,
-                                0, static_cast<size_t>(127 - h.max_y) * 16);
-                }
-            }
-            const int nrows = h.max_y - h.min_y + 1;
-            const uint4* src = sl.h_b_payload + h.u4_off;
-            for (int r = 0; r < nrows; ++r) {
-                const int y = h.min_y + r;
-                const uint4 v = src[r];
-                it.rows_128[static_cast<size_t>(y) * 2 + 0] =
-                    (static_cast<uint64_t>(v.y) << 32) | static_cast<uint64_t>(v.x);
-                it.rows_128[static_cast<size_t>(y) * 2 + 1] =
-                    (static_cast<uint64_t>(v.w) << 32) | static_cast<uint64_t>(v.z);
-                if (has_prev) {
-                    const uint4 pv = src[nrows + r];
-                    it.prev_128[static_cast<size_t>(y) * 2 + 0] =
-                        (static_cast<uint64_t>(pv.y) << 32) | static_cast<uint64_t>(pv.x);
-                    it.prev_128[static_cast<size_t>(y) * 2 + 1] =
-                        (static_cast<uint64_t>(pv.w) << 32) | static_cast<uint64_t>(pv.z);
-                }
-            }
-        } else {
-            it.rows_128.fill(0ULL);
-            if (has_prev) it.prev_128.fill(0ULL);
-        }
-    }
+    return v;
 }
 
 }  // namespace
@@ -1300,17 +3536,17 @@ bool eval_soups_stage_a_cuda(const std::array<uint8_t, 512>& lut,
     return true;
 }
 
-bool eval_soups_pipeline_cuda(const GpuRulePlan& plan,
-                              const GpuSoupBatchConfig& cfg,
-                              const GpuSoupChunkCallback& on_chunk_ready,
-                              const GpuSoupHostSeedFn& host_seed_fallback) {
+bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
+                                   const GpuSoupBatchConfig& cfg,
+                                   const GpuSoupViewCallback& on_chunk_view,
+                                   const GpuSoupHostSeedFn& host_seed_fallback) {
     if (!is_cuda_available()) return false;
     if (cfg.total_soups == 0) return true;
 
     const uint32_t default_batch = (cfg.total_soups <= 4096ULL)
-        ? std::max<uint32_t>(128u, static_cast<uint32_t>((cfg.total_soups + 3ULL) / 4ULL))
-        : ((cfg.total_soups <= 32768ULL) ? 4096u : 8192u);
-    const uint32_t req_batch = (cfg.batch_size == 0u) ? default_batch : std::min<uint32_t>(cfg.batch_size, 65536u);
+        ? std::max<uint32_t>(128u, static_cast<uint32_t>((cfg.total_soups + 1ULL) / 2ULL))
+        : 16384u;
+    const uint32_t req_batch = (cfg.batch_size == 0u) ? default_batch : std::min<uint32_t>(cfg.batch_size, 32768u);
     const uint32_t max_batch = static_cast<uint32_t>(std::min<uint64_t>(req_batch, cfg.total_soups));
 
     const detail::GpuSoupSymSpec sym_spec = detail::parse_gpu_soup_sym(cfg.symmetry);
@@ -1322,9 +3558,11 @@ bool eval_soups_pipeline_cuda(const GpuRulePlan& plan,
         return false;
     }
 
+    const bool want_b3 = cfg.enable_stage_b2_256 && cfg.enable_stage_b3_512;
+
     WorkspaceLease lease;
     PipelineWorkspace& ws = lease.ctx->ws;
-    if (!ws.init(max_batch, cfg.seed_prefix.size(), use_host_seeds)) {
+    if (!ws.init(max_batch, cfg.seed_prefix.size(), use_host_seeds, want_b3)) {
         return false;
     }
 
@@ -1339,7 +3577,12 @@ bool eval_soups_pipeline_cuda(const GpuRulePlan& plan,
         }
     } sync_guard{ws};
 
-    if (cudaMemcpy(ws.d_plan, &plan, sizeof(GpuRulePlan), cudaMemcpyHostToDevice) != cudaSuccess) {
+    if (cudaMemcpyToSymbol(c_soup_plan, &plan, sizeof(GpuRulePlan)) != cudaSuccess) {
+        return false;
+    }
+    GpuShipPeelTable empty_ships{};
+    const GpuShipPeelTable* ship_src = cfg.ship_table ? cfg.ship_table : &empty_ships;
+    if (cudaMemcpyToSymbol(c_soup_ships, ship_src, sizeof(GpuShipPeelTable)) != cudaSuccess) {
         return false;
     }
     if (!cfg.seed_prefix.empty()) {
@@ -1349,8 +3592,6 @@ bool eval_soups_pipeline_cuda(const GpuRulePlan& plan,
         }
     }
 
-    const bool use_shmem_regs =
-        (plan.tier == GpuRuleTier::IntPatch || plan.tier == GpuRuleTier::Robdd3Lut);
     const int eff_stage_a_max = (std::max(0, std::min(cfg.eff_stage_a_max, cfg.max_gen)) & ~1);
     const bool bypass_stage_a = (cfg.max_gen > 0 && eff_stage_a_max < 2);
     const int limit_gen = bypass_stage_a
@@ -1359,7 +3600,37 @@ bool eval_soups_pipeline_cuda(const GpuRulePlan& plan,
 
     const uint64_t num_batches = (cfg.total_soups + max_batch - 1ULL) / max_batch;
     std::vector<SoupSeed>& host_seeds = lease.ctx->host_seeds;
-    std::vector<GpuSoupResultItem>& host_items = lease.ctx->host_items;
+
+    auto dispatch_tier = [&](StreamSlot& sl, uint64_t base_idx, uint32_t cnt) -> bool {
+        switch (plan.tier) {
+            case GpuRuleTier::B3S23Fast:
+                return launch_soup_tier<GpuRuleTier::B3S23Fast>(
+                    sl, plan, cnt, base_idx, cfg.sample_count, eff_stage_a_max, cfg.max_gen,
+                    limit_gen, bypass_stage_a, cfg.ash_strip.enable_mask, cfg.allow_stage_b_odd_phase,
+                    cfg.enable_stage_b2_256, ws.cap_b2, want_b3, ws.cap_b3, ws.cap_peeled);
+            case GpuRuleTier::TotalisticBS:
+                return launch_soup_tier<GpuRuleTier::TotalisticBS>(
+                    sl, plan, cnt, base_idx, cfg.sample_count, eff_stage_a_max, cfg.max_gen,
+                    limit_gen, bypass_stage_a, cfg.ash_strip.enable_mask, cfg.allow_stage_b_odd_phase,
+                    cfg.enable_stage_b2_256, ws.cap_b2, want_b3, ws.cap_b3, ws.cap_peeled);
+            case GpuRuleTier::IntPatch:
+                return launch_soup_tier<GpuRuleTier::IntPatch>(
+                    sl, plan, cnt, base_idx, cfg.sample_count, eff_stage_a_max, cfg.max_gen,
+                    limit_gen, bypass_stage_a, cfg.ash_strip.enable_mask, cfg.allow_stage_b_odd_phase,
+                    cfg.enable_stage_b2_256, ws.cap_b2, want_b3, ws.cap_b3, ws.cap_peeled);
+            case GpuRuleTier::Robdd3Lut:
+                return launch_soup_tier<GpuRuleTier::Robdd3Lut>(
+                    sl, plan, cnt, base_idx, cfg.sample_count, eff_stage_a_max, cfg.max_gen,
+                    limit_gen, bypass_stage_a, cfg.ash_strip.enable_mask, cfg.allow_stage_b_odd_phase,
+                    cfg.enable_stage_b2_256, ws.cap_b2, want_b3, ws.cap_b3, ws.cap_peeled);
+            case GpuRuleTier::Lut512Fallback:
+            default:
+                return launch_soup_tier<GpuRuleTier::Lut512Fallback>(
+                    sl, plan, cnt, base_idx, cfg.sample_count, eff_stage_a_max, cfg.max_gen,
+                    limit_gen, bypass_stage_a, cfg.ash_strip.enable_mask, cfg.allow_stage_b_odd_phase,
+                    cfg.enable_stage_b2_256, ws.cap_b2, want_b3, ws.cap_b3, ws.cap_peeled);
+        }
+    };
 
     auto launch_batch = [&](int s, uint64_t base_idx, uint32_t cnt) -> bool {
         StreamSlot& sl = ws.slots[s];
@@ -1401,37 +3672,7 @@ bool eval_soups_pipeline_cuda(const GpuRulePlan& plan,
                 sl.d_init_64);
         }
 
-        if (!bypass_stage_a) {
-            constexpr uint32_t kWarpsPerBlock = 4;
-            const uint32_t a_blocks = (cnt + kWarpsPerBlock - 1u) / kWarpsPerBlock;
-            if (use_shmem_regs) {
-                stage_a_pipeline_kernel<true><<<a_blocks, kWarpsPerBlock * 32u, 0, sl.stream>>>(
-                    ws.d_plan, sl.d_init_64, cnt, base_idx, cfg.sample_count,
-                    eff_stage_a_max, cfg.max_gen,
-                    sl.d_counts, sl.d_a_headers, sl.d_a_payload,
-                    sl.d_b_in_cur, sl.d_b_in_prev, sl.d_b_in_meta);
-            } else {
-                stage_a_pipeline_kernel<false><<<a_blocks, kWarpsPerBlock * 32u, 0, sl.stream>>>(
-                    ws.d_plan, sl.d_init_64, cnt, base_idx, cfg.sample_count,
-                    eff_stage_a_max, cfg.max_gen,
-                    sl.d_counts, sl.d_a_headers, sl.d_a_payload,
-                    sl.d_b_in_cur, sl.d_b_in_prev, sl.d_b_in_meta);
-            }
-        }
-
-        if (cfg.max_gen > 0) {
-            if (use_shmem_regs) {
-                stage_b_128_kernel<true><<<cnt, 128, 0, sl.stream>>>(
-                    ws.d_plan, sl.d_init_64, sl.d_b_in_cur, sl.d_b_in_prev, sl.d_b_in_meta,
-                    cnt, bypass_stage_a, base_idx, cfg.sample_count, cfg.max_gen, limit_gen,
-                    sl.d_counts, sl.d_b_headers, sl.d_b_payload);
-            } else {
-                stage_b_128_kernel<false><<<cnt, 128, 0, sl.stream>>>(
-                    ws.d_plan, sl.d_init_64, sl.d_b_in_cur, sl.d_b_in_prev, sl.d_b_in_meta,
-                    cnt, bypass_stage_a, base_idx, cfg.sample_count, cfg.max_gen, limit_gen,
-                    sl.d_counts, sl.d_b_headers, sl.d_b_payload);
-            }
-        }
+        if (!dispatch_tier(sl, base_idx, cnt)) return false;
 
         if (cudaMemcpyAsync(sl.h_counts, sl.d_counts, sizeof(BatchCounters),
                             cudaMemcpyDeviceToHost, sl.stream) != cudaSuccess) {
@@ -1445,28 +3686,64 @@ bool eval_soups_pipeline_cuda(const GpuRulePlan& plan,
         const BatchCounters& c = *sl.h_counts;
         if (c.n_a_items > 0u) {
             if (cudaMemcpyAsync(sl.h_a_headers, sl.d_a_headers,
-                                static_cast<size_t>(c.n_a_items) * sizeof(StageAHostHeader),
+                                static_cast<size_t>(c.n_a_items) * sizeof(GpuSoupCompactHeader),
                                 cudaMemcpyDeviceToHost, sl.stream) != cudaSuccess) {
                 return false;
             }
         }
-        if (c.n_a_u2 > 0u) {
+        if (c.n_a_u64 > 0u) {
             if (cudaMemcpyAsync(sl.h_a_payload, sl.d_a_payload,
-                                static_cast<size_t>(c.n_a_u2) * sizeof(uint2),
+                                static_cast<size_t>(c.n_a_u64) * sizeof(uint64_t),
                                 cudaMemcpyDeviceToHost, sl.stream) != cudaSuccess) {
                 return false;
             }
         }
         if (c.n_b_items > 0u) {
             if (cudaMemcpyAsync(sl.h_b_headers, sl.d_b_headers,
-                                static_cast<size_t>(c.n_b_items) * sizeof(StageBHostHeader),
+                                static_cast<size_t>(c.n_b_items) * sizeof(GpuSoupCompactHeader),
                                 cudaMemcpyDeviceToHost, sl.stream) != cudaSuccess) {
                 return false;
             }
         }
-        if (c.n_b_u4 > 0u) {
+        if (c.n_b_u128 > 0u) {
             if (cudaMemcpyAsync(sl.h_b_payload, sl.d_b_payload,
-                                static_cast<size_t>(c.n_b_u4) * sizeof(uint4),
+                                static_cast<size_t>(c.n_b_u128) * sizeof(uint4),
+                                cudaMemcpyDeviceToHost, sl.stream) != cudaSuccess) {
+                return false;
+            }
+        }
+        if (c.n_b2_items > 0u) {
+            if (cudaMemcpyAsync(sl.h_b2_headers, sl.d_b2_headers,
+                                static_cast<size_t>(c.n_b2_items) * sizeof(GpuSoupCompactHeader),
+                                cudaMemcpyDeviceToHost, sl.stream) != cudaSuccess) {
+                return false;
+            }
+        }
+        if (c.n_b2_u256 > 0u) {
+            if (cudaMemcpyAsync(sl.h_b2_payload, sl.d_b2_payload,
+                                static_cast<size_t>(c.n_b2_u256) * 2u * sizeof(uint4),
+                                cudaMemcpyDeviceToHost, sl.stream) != cudaSuccess) {
+                return false;
+            }
+        }
+        if (c.n_b3_items > 0u) {
+            if (cudaMemcpyAsync(sl.h_b3_headers, sl.d_b3_headers,
+                                static_cast<size_t>(c.n_b3_items) * sizeof(GpuSoupCompactHeader),
+                                cudaMemcpyDeviceToHost, sl.stream) != cudaSuccess) {
+                return false;
+            }
+        }
+        if (c.n_b3_u512 > 0u) {
+            if (cudaMemcpyAsync(sl.h_b3_payload, sl.d_b3_payload,
+                                static_cast<size_t>(c.n_b3_u512) * 4u * sizeof(uint4),
+                                cudaMemcpyDeviceToHost, sl.stream) != cudaSuccess) {
+                return false;
+            }
+        }
+        const uint32_t n_peel_copy = std::min<uint32_t>(c.n_peeled_out, ws.cap_peeled);
+        if (n_peel_copy > 0u) {
+            if (cudaMemcpyAsync(sl.h_peeled_out, sl.d_peeled_out,
+                                static_cast<size_t>(n_peel_copy) * sizeof(GpuExportedShip),
                                 cudaMemcpyDeviceToHost, sl.stream) != cudaSuccess) {
                 return false;
             }
@@ -1494,11 +3771,8 @@ bool eval_soups_pipeline_cuda(const GpuRulePlan& plan,
         if (!launch_batch(cur_s, cur_base, cur_cnt)) return false;
 
         if (cudaStreamSynchronize(ws.slots[prev_s].stream) != cudaSuccess) return false;
-        unpack_slot_items(ws.slots[prev_s], prev_base, host_items);
-        if (on_chunk_ready) {
-            on_chunk_ready(host_items,
-                           ws.slots[prev_s].h_counts->empty_stage_a,
-                           ws.slots[prev_s].h_counts->empty_stage_b);
+        if (on_chunk_view) {
+            on_chunk_view(make_chunk_view(ws.slots[prev_s], prev_base, ws.cap_peeled));
         }
     }
 
@@ -1509,14 +3783,1209 @@ bool eval_soups_pipeline_cuda(const GpuRulePlan& plan,
         if (cudaStreamSynchronize(ws.slots[last_s].stream) != cudaSuccess) return false;
         if (!issue_payload_d2h(last_s)) return false;
         if (cudaStreamSynchronize(ws.slots[last_s].stream) != cudaSuccess) return false;
-        unpack_slot_items(ws.slots[last_s], last_base, host_items);
-        if (on_chunk_ready) {
-            on_chunk_ready(host_items,
-                           ws.slots[last_s].h_counts->empty_stage_a,
-                           ws.slots[last_s].h_counts->empty_stage_b);
+        if (on_chunk_view) {
+            on_chunk_view(make_chunk_view(ws.slots[last_s], last_base, ws.cap_peeled));
         }
     }
 
+    return true;
+}
+
+bool eval_soups_pipeline_cuda(const GpuRulePlan& plan,
+                              const GpuSoupBatchConfig& cfg,
+                              const GpuSoupChunkCallback& on_chunk_ready,
+                              const GpuSoupHostSeedFn& host_seed_fallback) {
+    GpuSoupBatchConfig compat_cfg = cfg;
+    compat_cfg.ash_strip.enable_mask = 0u;
+    compat_cfg.ship_table = nullptr;
+    compat_cfg.enable_stage_b2_256 = false;
+    compat_cfg.enable_stage_b3_512 = false;
+
+    std::vector<GpuSoupResultItem> items;
+    auto view_cb = [&](const GpuSoupChunkView& v) {
+        const size_t total = static_cast<size_t>(v.n_a_items) + static_cast<size_t>(v.n_b_items);
+        items.resize(total);
+        for (uint32_t i = 0; i < v.n_a_items; ++i) {
+            const GpuSoupCompactHeader& h = v.a_headers[i];
+            GpuSoupResultItem& it = items[i];
+            it.soup_idx = v.base_soup_idx + h.local_idx;
+            it.flags = h.flags;
+            it.gen = h.gen;
+            it.min_y = h.min_y;
+            it.max_y = h.max_y;
+            it.is_128 = false;
+            it.rows_64.fill(0ULL);
+            const bool has_prev = (h.flags & GPU_SOUP_PROMOTE_CPU_64) != 0u;
+            if (has_prev) it.prev_64.fill(0ULL);
+            if (h.max_y >= h.min_y) {
+                const int nrows = h.max_y - h.min_y + 1;
+                const uint64_t* src = v.a_payload + h.payload_off;
+                for (int r = 0; r < nrows; ++r) {
+                    it.rows_64[static_cast<size_t>(h.min_y + r)] = src[r];
+                    if (has_prev) it.prev_64[static_cast<size_t>(h.min_y + r)] = src[nrows + r];
+                }
+            }
+        }
+        for (uint32_t i = 0; i < v.n_b_items; ++i) {
+            const GpuSoupCompactHeader& h = v.b_headers[i];
+            GpuSoupResultItem& it = items[static_cast<size_t>(v.n_a_items) + i];
+            it.soup_idx = v.base_soup_idx + h.local_idx;
+            it.flags = h.flags;
+            it.gen = h.gen;
+            it.min_y = h.min_y;
+            it.max_y = h.max_y;
+            it.is_128 = true;
+            it.rows_128.fill(0ULL);
+            const bool has_prev = (h.flags & GPU_SOUP_PROMOTE_CPU_128) != 0u;
+            if (has_prev) it.prev_128.fill(0ULL);
+            if (h.max_y >= h.min_y) {
+                const int nrows = h.max_y - h.min_y + 1;
+                const uint64_t* src = v.b_payload + static_cast<size_t>(h.payload_off) * 2u;
+                for (int r = 0; r < nrows; ++r) {
+                    const int y = h.min_y + r;
+                    it.rows_128[static_cast<size_t>(y) * 2u + 0u] = src[static_cast<size_t>(r) * 2u + 0u];
+                    it.rows_128[static_cast<size_t>(y) * 2u + 1u] = src[static_cast<size_t>(r) * 2u + 1u];
+                    if (has_prev) {
+                        it.prev_128[static_cast<size_t>(y) * 2u + 0u] = src[static_cast<size_t>(nrows + r) * 2u + 0u];
+                        it.prev_128[static_cast<size_t>(y) * 2u + 1u] = src[static_cast<size_t>(nrows + r) * 2u + 1u];
+                    }
+                }
+            }
+        }
+        if (on_chunk_ready) {
+            on_chunk_ready(items, v.empty_stage_a, v.empty_stage_b);
+        }
+    };
+
+    return eval_soups_pipeline_view_cuda(plan, compat_cfg, view_cb, host_seed_fallback);
+}
+
+// =============================================================================
+// Exact 4-Stage GPU Ash-Component Period / Pathological Screener (64->128->256->512)
+//   - Stage 1 (64^2): persistent work-stealing warps, 0 smem, 100% in registers
+//   - Stage 2 (128^2): 128t/block (1 row/thread), 256 B s_halo, 0 s_plane
+//   - Stage 3 (256^2): 256t/block (1 row/thread), 1 KiB s_halo, 0 s_plane
+//   - Stage 4 (512^2): 256t/block (2 rows/thread), fused single-pass eval+stats
+// =============================================================================
+
+namespace {
+
+static constexpr uint32_t kMaxAshBatch = 24576u;
+static constexpr uint32_t kMaxAshHostDirect = 1024u;
+static constexpr uint32_t kMaxAshS2Cap = 12288u;
+static constexpr uint32_t kMaxAshS3Cap = 6144u;
+static constexpr uint32_t kMaxAshS4Cap = 2048u;
+
+__constant__ GpuRulePlan c_ash_plan;
+
+struct alignas(16) AshCandMeta {
+    uint32_t orig_idx;
+    int32_t start_gen;
+    uint16_t gen0_w;
+    uint16_t gen0_h;
+    uint32_t gen0_pop;
+};
+
+struct alignas(16) AshLinCoarse {
+    uint32_t pop[4];
+    uint32_t span[4];
+    int32_t count;
+    int32_t pad0;
+    int32_t pad1;
+    int32_t pad2;
+};
+
+struct alignas(16) AshScreenCounters {
+    uint32_t next_s1;
+    uint32_t n_s2_in;
+    uint32_t n_s3_in;
+    uint32_t n_s4_in;
+    uint32_t next_s2;
+    uint32_t next_s3;
+    uint32_t next_s4;
+    uint32_t pad0;
+};
+
+// Bit-exact match to src/core/apgcode.cpp:353-406 linear growth detector.
+__device__ __forceinline__ bool ash_check_linear(int t,
+                                                 uint32_t pop,
+                                                 uint32_t span,
+                                                 uint32_t gen0_pop,
+                                                 uint2* __restrict__ hist,
+                                                 AshLinCoarse& coarse) {
+    hist[t & 511] = make_uint2(pop, span);
+    if (t >= 512 && (t & 63) == 0) {
+        for (int d = 1; d <= 127; ++d) {
+            const uint32_t p1 = hist[(t - d) & 511].x;
+            if (pop <= p1) continue;
+            const uint32_t delta = pop - p1;
+            const uint32_t p2 = hist[(t - 2 * d) & 511].x;
+            const uint32_t p3 = hist[(t - 3 * d) & 511].x;
+            const uint32_t p4 = hist[(t - 4 * d) & 511].x;
+            if (p1 > p2 && (p1 - p2) == delta &&
+                p2 > p3 && (p2 - p3) == delta &&
+                p3 > p4 && (p3 - p4) == delta &&
+                span > hist[(t - 4 * d) & 511].y) {
+                return true;
+            }
+        }
+    }
+    if ((t & 255) == 0) {
+        if (coarse.count < 4) {
+            coarse.pop[coarse.count] = pop;
+            coarse.span[coarse.count] = span;
+            ++coarse.count;
+        } else {
+            coarse.pop[0] = coarse.pop[1]; coarse.span[0] = coarse.span[1];
+            coarse.pop[1] = coarse.pop[2]; coarse.span[1] = coarse.span[2];
+            coarse.pop[2] = coarse.pop[3]; coarse.span[2] = coarse.span[3];
+            coarse.pop[3] = pop;           coarse.span[3] = span;
+        }
+        if (coarse.count == 4 &&
+            coarse.pop[1] > coarse.pop[0] &&
+            coarse.pop[2] > coarse.pop[1] &&
+            coarse.pop[3] > coarse.pop[2] &&
+            coarse.span[1] > coarse.span[0] &&
+            coarse.span[2] > coarse.span[1] &&
+            coarse.span[3] > coarse.span[2]) {
+            const uint32_t d0 = coarse.pop[1] - coarse.pop[0];
+            const uint32_t d1 = coarse.pop[2] - coarse.pop[1];
+            const uint32_t d2 = coarse.pop[3] - coarse.pop[2];
+            const uint32_t dmin = min(d0, min(d1, d2));
+            const uint32_t dmax = max(d0, max(d1, d2));
+            if (dmin > 0u && dmax * 10u <= dmin * 12u && pop > gen0_pop + 20u) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+template <GpuRuleTier Tier>
+__global__ void ash_screen_64_kernel(const uint64_t* __restrict__ d_s1_rows,
+                                     const AshCandMeta* __restrict__ d_s1_meta,
+                                     uint32_t n_s1,
+                                     int max_period,
+                                     uint32_t s2_cap,
+                                     AshScreenCounters* __restrict__ d_cnt,
+                                     uint4* __restrict__ d_s2_rows,
+                                     AshCandMeta* __restrict__ d_s2_meta,
+                                     uint2* __restrict__ d_lin_hist,
+                                     AshLinCoarse* __restrict__ d_lin_coarse,
+                                     uint8_t* __restrict__ d_out_patho) {
+    extern __shared__ uint32_t s_dyn_regs[];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    constexpr unsigned mask = 0xFFFFFFFFu;
+    const bool detect_linear = (max_period >= 1024);
+
+    auto step_one_64 = [&](uint2 in_t, uint2 in_b, uint2& out_t, uint2& out_b) {
+        const uint32_t up_tx = __shfl_up_sync(mask, in_t.x, 1);
+        const uint32_t up_ty = __shfl_up_sync(mask, in_t.y, 1);
+        const uint32_t dn_tx = __shfl_down_sync(mask, in_t.x, 1);
+        const uint32_t dn_ty = __shfl_down_sync(mask, in_t.y, 1);
+        const uint32_t up_bx = __shfl_up_sync(mask, in_b.x, 1);
+        const uint32_t up_by = __shfl_up_sync(mask, in_b.y, 1);
+        const uint32_t dn_bx = __shfl_down_sync(mask, in_b.x, 1);
+        const uint32_t dn_by = __shfl_down_sync(mask, in_b.y, 1);
+
+        const uint32_t b0x = __shfl_sync(mask, in_b.x, 0);
+        const uint32_t b0y = __shfl_sync(mask, in_b.y, 0);
+        const uint32_t t31x = __shfl_sync(mask, in_t.x, 31);
+        const uint32_t t31y = __shfl_sync(mask, in_t.y, 31);
+
+        const uint2 tn = (lane == 0u) ? make_uint2(0u, 0u) : make_uint2(up_tx, up_ty);
+        const uint2 ts = (lane == 31u) ? make_uint2(b0x, b0y) : make_uint2(dn_tx, dn_ty);
+        const uint2 bn = (lane == 0u) ? make_uint2(t31x, t31y) : make_uint2(up_bx, up_by);
+        const uint2 bs = (lane == 31u) ? make_uint2(0u, 0u) : make_uint2(dn_bx, dn_by);
+
+        out_t = detail::eval_rule_row64_tier<Tier>(c_ash_plan, s_dyn_regs, 128u, tid, tn, in_t, ts);
+        out_b = detail::eval_rule_row64_tier<Tier>(c_ash_plan, s_dyn_regs, 128u, tid, bn, in_b, bs);
+    };
+
+    while (true) {
+        uint32_t idx = 0u;
+        if (lane == 0u) idx = atomicAdd(&d_cnt->next_s1, 1u);
+        idx = __shfl_sync(mask, idx, 0);
+        if (idx >= n_s1) break;
+
+        const AshCandMeta meta = d_s1_meta[idx];
+        const uint2* src = reinterpret_cast<const uint2*>(d_s1_rows + static_cast<size_t>(idx) * 64u);
+        uint2 cur_t = src[lane];
+        uint2 cur_b = src[lane + 32u];
+
+        uint2* hist = d_lin_hist + static_cast<size_t>(meta.orig_idx) * 512u;
+        AshLinCoarse& coarse = d_lin_coarse[meta.orig_idx];
+        if (detect_linear && lane == 0u) {
+            hist[0] = make_uint2(meta.gen0_pop, static_cast<uint32_t>(meta.gen0_w) + static_cast<uint32_t>(meta.gen0_h));
+            coarse.count = 0;
+        }
+
+        for (int t = 1; t <= max_period; ++t) {
+            uint2 nxt_t, nxt_b;
+            step_one_64(cur_t, cur_b, nxt_t, nxt_b);
+            if (t == 1) {
+                const bool same1 = (nxt_t.x == cur_t.x) && (nxt_t.y == cur_t.y) &&
+                                   (nxt_b.x == cur_b.x) && (nxt_b.y == cur_b.y);
+                if (__all_sync(mask, same1)) {
+                    if (lane == 0u) d_out_patho[meta.orig_idx] = 2u;  // Exact period-1 still life
+                    break;
+                }
+            }
+            cur_t = nxt_t;
+            cur_b = nxt_b;
+
+            uint32_t pop = static_cast<uint32_t>(
+                __popc(cur_t.x) + __popc(cur_t.y) + __popc(cur_b.x) + __popc(cur_b.y));
+            uint32_t ox = cur_t.x | cur_b.x;
+            uint32_t oy = cur_t.y | cur_b.y;
+            #pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) {
+                pop += __shfl_xor_sync(mask, pop, off);
+                ox |= __shfl_xor_sync(mask, ox, off);
+                oy |= __shfl_xor_sync(mask, oy, off);
+            }
+            if (pop == 0u) {
+                if (lane == 0u) d_out_patho[meta.orig_idx] = 1u;
+                break;
+            }
+
+            const unsigned m_t = __ballot_sync(mask, (cur_t.x | cur_t.y) != 0u);
+            const unsigned m_b = __ballot_sync(mask, (cur_b.x | cur_b.y) != 0u);
+            const int by0 = (m_t != 0u) ? (__ffs(static_cast<int>(m_t)) - 1) : (32 + __ffs(static_cast<int>(m_b)) - 1);
+            const int by1 = (m_b != 0u) ? (32 + (31 - __clz(static_cast<int>(m_b)))) : (31 - __clz(static_cast<int>(m_t)));
+            const int bx0 = (ox != 0u) ? (__ffs(static_cast<int>(ox)) - 1) : (32 + __ffs(static_cast<int>(oy)) - 1);
+            const int bx1 = (oy != 0u) ? (32 + (31 - __clz(static_cast<int>(oy)))) : (31 - __clz(static_cast<int>(ox)));
+            const uint32_t bw = static_cast<uint32_t>(bx1 - bx0 + 1);
+            const uint32_t bh = static_cast<uint32_t>(by1 - by0 + 1);
+
+            if (pop == meta.gen0_pop && bw == meta.gen0_w && bh == meta.gen0_h) {
+                break;  // Possible periodic match -> CPU verifies exact apgcode
+            }
+
+            if (detect_linear) {
+                uint32_t lin_hit = 0u;
+                if (lane == 0u) {
+                    lin_hit = ash_check_linear(t, pop, bw + bh, meta.gen0_pop, hist, coarse) ? 1u : 0u;
+                }
+                if (__shfl_sync(mask, lin_hit, 0) != 0u) break;
+            }
+
+            if (t == max_period) {
+                if (lane == 0u) d_out_patho[meta.orig_idx] = 1u;
+                break;
+            }
+
+            const bool lane_border =
+                (((cur_t.x | cur_b.x) & 0x00000003u) != 0u) ||
+                (((cur_t.y | cur_b.y) & 0xC0000000u) != 0u) ||
+                (lane <= 1u && (cur_t.x | cur_t.y) != 0u) ||
+                (lane >= 30u && (cur_b.x | cur_b.y) != 0u);
+            if (__any_sync(mask, lane_border)) {
+                uint32_t slot2 = 0u;
+                if (lane == 0u) {
+                    slot2 = atomicAdd(&d_cnt->n_s2_in, 1u);
+                    if (slot2 < s2_cap) {
+                        d_s2_meta[slot2] = AshCandMeta{meta.orig_idx, t, meta.gen0_w, meta.gen0_h, meta.gen0_pop};
+                    }
+                }
+                slot2 = __shfl_sync(mask, slot2, 0);
+                if (slot2 < s2_cap) {
+                    uint4* dst = d_s2_rows + static_cast<size_t>(slot2) * 128u;
+                    dst[lane] = make_uint4(0u, 0u, 0u, 0u);
+                    dst[32u + lane] = make_uint4(0u, cur_t.x, cur_t.y, 0u);
+                    dst[64u + lane] = make_uint4(0u, cur_b.x, cur_b.y, 0u);
+                    dst[96u + lane] = make_uint4(0u, 0u, 0u, 0u);
+                }
+                break;
+            }
+        }
+    }
+}
+
+template <GpuRuleTier Tier>
+__global__ __launch_bounds__(128, 6) void ash_screen_128_kernel(
+    const uint4* __restrict__ d_s2_rows,
+    const AshCandMeta* __restrict__ d_s2_meta,
+    uint32_t s2_cap,
+    int max_period,
+    uint32_t s3_cap,
+    AshScreenCounters* __restrict__ d_cnt,
+    uint4* __restrict__ d_s3_rows,
+    AshCandMeta* __restrict__ d_s3_meta,
+    uint2* __restrict__ d_lin_hist,
+    AshLinCoarse* __restrict__ d_lin_coarse,
+    uint8_t* __restrict__ d_out_patho) {
+    extern __shared__ uint32_t s_dyn_regs[];
+    __shared__ uint4 s_halo[2][8];
+    __shared__ uint32_t s_w_pop[4];
+    __shared__ uint32_t s_w_nzmask[4];
+    __shared__ uint4 s_w_or[4];
+    __shared__ uint32_t s_w_bor[4];
+    __shared__ uint32_t s_status;  // 0=cont, 1=done_patho, 2=done_unknown, 3=promote_s3
+    __shared__ uint32_t s_slot3;
+    __shared__ uint32_t s_work_idx;
+
+    const uint32_t raw_in = d_cnt->n_s2_in;
+    const uint32_t total_s2 = (raw_in < s2_cap) ? raw_in : s2_cap;
+    if (total_s2 == 0u) return;
+
+    const uint32_t tid = threadIdx.x;
+    const int warp_id = static_cast<int>(tid >> 5);
+    const int lane = static_cast<int>(tid & 31u);
+    const int y = static_cast<int>(tid);
+    const bool detect_linear = (max_period >= 1024);
+
+    while (true) {
+        if (tid == 0u) s_work_idx = atomicAdd(&d_cnt->next_s2, 1u);
+        __syncthreads();
+        const uint32_t s2_idx = s_work_idx;
+        if (s2_idx >= total_s2) break;
+
+        const AshCandMeta meta = d_s2_meta[s2_idx];
+        uint4 cur = d_s2_rows[static_cast<size_t>(s2_idx) * 128u + tid];
+
+        uint2* hist = d_lin_hist + static_cast<size_t>(meta.orig_idx) * 512u;
+        AshLinCoarse& coarse = d_lin_coarse[meta.orig_idx];
+        if (detect_linear && meta.start_gen == 0 && tid == 0u) {
+            hist[0] = make_uint2(meta.gen0_pop, static_cast<uint32_t>(meta.gen0_w) + static_cast<uint32_t>(meta.gen0_h));
+            coarse.count = 0;
+        }
+        const int init_hslot = meta.start_gen & 1;
+        if (lane == 0)  s_halo[init_hslot][warp_id * 2 + 0] = cur;
+        if (lane == 31) s_halo[init_hslot][warp_id * 2 + 1] = cur;
+        __syncthreads();
+
+        for (int t = meta.start_gen + 1; t <= max_period; ++t) {
+            const int prev_hslot = (t - 1) & 1;
+            const int next_hslot = t & 1;
+            uint4 rn = make_uint4(
+                __shfl_up_sync(0xFFFFFFFFu, cur.x, 1), __shfl_up_sync(0xFFFFFFFFu, cur.y, 1),
+                __shfl_up_sync(0xFFFFFFFFu, cur.z, 1), __shfl_up_sync(0xFFFFFFFFu, cur.w, 1));
+            if (lane == 0) rn = (warp_id > 0) ? s_halo[prev_hslot][(warp_id - 1) * 2 + 1] : make_uint4(0u, 0u, 0u, 0u);
+            uint4 rs = make_uint4(
+                __shfl_down_sync(0xFFFFFFFFu, cur.x, 1), __shfl_down_sync(0xFFFFFFFFu, cur.y, 1),
+                __shfl_down_sync(0xFFFFFFFFu, cur.z, 1), __shfl_down_sync(0xFFFFFFFFu, cur.w, 1));
+            if (lane == 31) rs = (warp_id < 3) ? s_halo[prev_hslot][(warp_id + 1) * 2 + 0] : make_uint4(0u, 0u, 0u, 0u);
+
+            cur = detail::eval_rule_row128_tier<Tier>(c_ash_plan, s_dyn_regs, 128u, tid, rn, cur, rs);
+
+            if (lane == 0)  s_halo[next_hslot][warp_id * 2 + 0] = cur;
+            if (lane == 31) s_halo[next_hslot][warp_id * 2 + 1] = cur;
+
+            const uint32_t row_or = cur.x | cur.y | cur.z | cur.w;
+            const unsigned nz_m = __ballot_sync(0xFFFFFFFFu, row_or != 0u);
+            if (nz_m == 0u) {
+                if (lane == 0) {
+                    s_w_pop[warp_id] = 0u;
+                    s_w_nzmask[warp_id] = 0u;
+                    s_w_or[warp_id] = make_uint4(0u, 0u, 0u, 0u);
+                    s_w_bor[warp_id] = 0u;
+                }
+            } else {
+                uint32_t lpop = static_cast<uint32_t>(
+                    __popc(cur.x) + __popc(cur.y) + __popc(cur.z) + __popc(cur.w));
+                uint32_t ox = cur.x, oy = cur.y, oz = cur.z, ow = cur.w;
+                const bool lbor = ((cur.x & 0x00000003u) != 0u) || ((cur.w & 0xC0000000u) != 0u) ||
+                                  ((y <= 1 || y >= 126) && (row_or != 0u));
+                const uint32_t wbor = __any_sync(0xFFFFFFFFu, lbor) ? 1u : 0u;
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) {
+                    lpop += __shfl_xor_sync(0xFFFFFFFFu, lpop, off);
+                    ox |= __shfl_xor_sync(0xFFFFFFFFu, ox, off);
+                    oy |= __shfl_xor_sync(0xFFFFFFFFu, oy, off);
+                    oz |= __shfl_xor_sync(0xFFFFFFFFu, oz, off);
+                    ow |= __shfl_xor_sync(0xFFFFFFFFu, ow, off);
+                }
+                if (lane == 0) {
+                    s_w_pop[warp_id] = lpop;
+                    s_w_nzmask[warp_id] = nz_m;
+                    s_w_or[warp_id] = make_uint4(ox, oy, oz, ow);
+                    s_w_bor[warp_id] = wbor;
+                }
+            }
+            __syncthreads();
+
+            if (tid == 0u) {
+                const uint32_t pop = s_w_pop[0] + s_w_pop[1] + s_w_pop[2] + s_w_pop[3];
+                if (pop == 0u) {
+                    d_out_patho[meta.orig_idx] = 1u;
+                    s_status = 1u;
+                } else {
+                    int by0 = 128, by1 = -1;
+                    #pragma unroll
+                    for (int wp = 0; wp < 4; ++wp) {
+                        const uint32_t m = s_w_nzmask[wp];
+                        if (m != 0u) {
+                            by0 = min(by0, wp * 32 + (__ffs(static_cast<int>(m)) - 1));
+                            by1 = max(by1, wp * 32 + (31 - __clz(static_cast<int>(m))));
+                        }
+                    }
+                    const uint32_t aw[4] = {
+                        s_w_or[0].x | s_w_or[1].x | s_w_or[2].x | s_w_or[3].x,
+                        s_w_or[0].y | s_w_or[1].y | s_w_or[2].y | s_w_or[3].y,
+                        s_w_or[0].z | s_w_or[1].z | s_w_or[2].z | s_w_or[3].z,
+                        s_w_or[0].w | s_w_or[1].w | s_w_or[2].w | s_w_or[3].w
+                    };
+                    int bx0 = 128, bx1 = -1;
+                    #pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        if (aw[w] != 0u) {
+                            bx0 = min(bx0, w * 32 + (__ffs(static_cast<int>(aw[w])) - 1));
+                            bx1 = max(bx1, w * 32 + (31 - __clz(static_cast<int>(aw[w]))));
+                        }
+                    }
+                    const uint32_t bw = static_cast<uint32_t>(bx1 - bx0 + 1);
+                    const uint32_t bh = static_cast<uint32_t>(by1 - by0 + 1);
+                    const bool bor = (s_w_bor[0] | s_w_bor[1] | s_w_bor[2] | s_w_bor[3]) != 0u;
+                    if (pop == meta.gen0_pop && bw == meta.gen0_w && bh == meta.gen0_h) {
+                        s_status = 2u;
+                    } else if (detect_linear && ash_check_linear(t, pop, bw + bh, meta.gen0_pop, hist, coarse)) {
+                        s_status = 2u;
+                    } else if (t == max_period) {
+                        d_out_patho[meta.orig_idx] = 1u;
+                        s_status = 1u;
+                    } else if (bor) {
+                        const uint32_t slot3 = atomicAdd(&d_cnt->n_s3_in, 1u);
+                        s_slot3 = slot3;
+                        if (slot3 < s3_cap) {
+                            d_s3_meta[slot3] = AshCandMeta{meta.orig_idx, t, meta.gen0_w, meta.gen0_h, meta.gen0_pop};
+                            s_status = 3u;
+                        } else {
+                            s_status = 2u;
+                        }
+                    } else {
+                        s_status = 0u;
+                    }
+                }
+            }
+            __syncthreads();
+            const uint32_t st = s_status;
+            if (st == 3u) {
+                d_s3_rows[static_cast<size_t>(s_slot3) * 128u + tid] = cur;
+                __syncthreads();
+                break;
+            }
+            if (st != 0u) break;
+        }
+        __syncthreads();
+    }
+}
+
+template <GpuRuleTier Tier>
+__global__ __launch_bounds__(256, 4) void ash_screen_256_kernel(
+    const uint4* __restrict__ d_s3_rows,
+    const AshCandMeta* __restrict__ d_s3_meta,
+    uint32_t s3_cap,
+    int max_period,
+    uint32_t s4_cap,
+    AshScreenCounters* __restrict__ d_cnt,
+    uint4* __restrict__ d_s4_rows,
+    AshCandMeta* __restrict__ d_s4_meta,
+    uint2* __restrict__ d_lin_hist,
+    AshLinCoarse* __restrict__ d_lin_coarse,
+    uint8_t* __restrict__ d_out_patho) {
+    extern __shared__ uint32_t s_dyn_regs[];
+    __shared__ uint4 s_halo[2][16][2];
+    __shared__ uint32_t s_w_pop[8];
+    __shared__ uint32_t s_w_nzmask[8];
+    __shared__ uint4 s_w_or_lo[8];
+    __shared__ uint4 s_w_or_hi[8];
+    __shared__ uint32_t s_w_bor[8];
+    __shared__ uint32_t s_status;  // 0=cont, 1=done_patho, 2=done_unknown, 3=promote_s4
+    __shared__ uint32_t s_slot4;
+    __shared__ uint32_t s_work_idx;
+
+    const uint32_t raw_in = d_cnt->n_s3_in;
+    const uint32_t total_s3 = (raw_in < s3_cap) ? raw_in : s3_cap;
+    if (total_s3 == 0u) return;
+
+    const uint32_t tid = threadIdx.x;  // 0..255 -> 1 row/thread
+    const int warp_id = static_cast<int>(tid >> 5);
+    const int lane = static_cast<int>(tid & 31u);
+    const int y = static_cast<int>(tid);
+    const bool detect_linear = (max_period >= 1024);
+
+    while (true) {
+        if (tid == 0u) s_work_idx = atomicAdd(&d_cnt->next_s3, 1u);
+        __syncthreads();
+        const uint32_t s3_idx = s_work_idx;
+        if (s3_idx >= total_s3) break;
+
+        const AshCandMeta meta = d_s3_meta[s3_idx];
+        uint4 cur_lo = make_uint4(0u, 0u, 0u, 0u);
+        uint4 cur_hi = make_uint4(0u, 0u, 0u, 0u);
+        if (y >= 64 && y < 192) {
+            const uint4 c = d_s3_rows[static_cast<size_t>(s3_idx) * 128u + static_cast<size_t>(y - 64)];
+            cur_lo = make_uint4(0u, 0u, c.x, c.y);
+            cur_hi = make_uint4(c.z, c.w, 0u, 0u);
+        }
+
+        uint2* hist = d_lin_hist + static_cast<size_t>(meta.orig_idx) * 512u;
+        AshLinCoarse& coarse = d_lin_coarse[meta.orig_idx];
+        if (detect_linear && meta.start_gen == 0 && tid == 0u) {
+            hist[0] = make_uint2(meta.gen0_pop, static_cast<uint32_t>(meta.gen0_w) + static_cast<uint32_t>(meta.gen0_h));
+            coarse.count = 0;
+        }
+        const int init_hslot = meta.start_gen & 1;
+        if (lane == 0) {
+            s_halo[init_hslot][warp_id * 2 + 0][0] = cur_lo;
+            s_halo[init_hslot][warp_id * 2 + 0][1] = cur_hi;
+        }
+        if (lane == 31) {
+            s_halo[init_hslot][warp_id * 2 + 1][0] = cur_lo;
+            s_halo[init_hslot][warp_id * 2 + 1][1] = cur_hi;
+        }
+        __syncthreads();
+
+        for (int t = meta.start_gen + 1; t <= max_period; ++t) {
+            const int prev_hslot = (t - 1) & 1;
+            const int next_hslot = t & 1;
+            uint4 rn_lo = make_uint4(
+                __shfl_up_sync(0xFFFFFFFFu, cur_lo.x, 1), __shfl_up_sync(0xFFFFFFFFu, cur_lo.y, 1),
+                __shfl_up_sync(0xFFFFFFFFu, cur_lo.z, 1), __shfl_up_sync(0xFFFFFFFFu, cur_lo.w, 1));
+            uint4 rn_hi = make_uint4(
+                __shfl_up_sync(0xFFFFFFFFu, cur_hi.x, 1), __shfl_up_sync(0xFFFFFFFFu, cur_hi.y, 1),
+                __shfl_up_sync(0xFFFFFFFFu, cur_hi.z, 1), __shfl_up_sync(0xFFFFFFFFu, cur_hi.w, 1));
+            if (lane == 0) {
+                rn_lo = (warp_id > 0) ? s_halo[prev_hslot][(warp_id - 1) * 2 + 1][0] : make_uint4(0u, 0u, 0u, 0u);
+                rn_hi = (warp_id > 0) ? s_halo[prev_hslot][(warp_id - 1) * 2 + 1][1] : make_uint4(0u, 0u, 0u, 0u);
+            }
+            uint4 rs_lo = make_uint4(
+                __shfl_down_sync(0xFFFFFFFFu, cur_lo.x, 1), __shfl_down_sync(0xFFFFFFFFu, cur_lo.y, 1),
+                __shfl_down_sync(0xFFFFFFFFu, cur_lo.z, 1), __shfl_down_sync(0xFFFFFFFFu, cur_lo.w, 1));
+            uint4 rs_hi = make_uint4(
+                __shfl_down_sync(0xFFFFFFFFu, cur_hi.x, 1), __shfl_down_sync(0xFFFFFFFFu, cur_hi.y, 1),
+                __shfl_down_sync(0xFFFFFFFFu, cur_hi.z, 1), __shfl_down_sync(0xFFFFFFFFu, cur_hi.w, 1));
+            if (lane == 31) {
+                rs_lo = (warp_id < 7) ? s_halo[prev_hslot][(warp_id + 1) * 2 + 0][0] : make_uint4(0u, 0u, 0u, 0u);
+                rs_hi = (warp_id < 7) ? s_halo[prev_hslot][(warp_id + 1) * 2 + 0][1] : make_uint4(0u, 0u, 0u, 0u);
+            }
+
+            uint4 nxt_lo, nxt_hi;
+            detail::eval_rule_row256_regs_tier<Tier>(
+                c_ash_plan, s_dyn_regs, 256u, tid,
+                rn_lo, rn_hi, cur_lo, cur_hi, rs_lo, rs_hi, nxt_lo, nxt_hi);
+            cur_lo = nxt_lo;
+            cur_hi = nxt_hi;
+
+            if (lane == 0) {
+                s_halo[next_hslot][warp_id * 2 + 0][0] = cur_lo;
+                s_halo[next_hslot][warp_id * 2 + 0][1] = cur_hi;
+            }
+            if (lane == 31) {
+                s_halo[next_hslot][warp_id * 2 + 1][0] = cur_lo;
+                s_halo[next_hslot][warp_id * 2 + 1][1] = cur_hi;
+            }
+
+            const uint32_t row_or =
+                cur_lo.x | cur_lo.y | cur_lo.z | cur_lo.w |
+                cur_hi.x | cur_hi.y | cur_hi.z | cur_hi.w;
+            const unsigned nz_m = __ballot_sync(0xFFFFFFFFu, row_or != 0u);
+            if (nz_m == 0u) {
+                if (lane == 0) {
+                    s_w_pop[warp_id] = 0u;
+                    s_w_nzmask[warp_id] = 0u;
+                    s_w_or_lo[warp_id] = make_uint4(0u, 0u, 0u, 0u);
+                    s_w_or_hi[warp_id] = make_uint4(0u, 0u, 0u, 0u);
+                    s_w_bor[warp_id] = 0u;
+                }
+            } else {
+                uint32_t lpop = static_cast<uint32_t>(
+                    __popc(cur_lo.x) + __popc(cur_lo.y) + __popc(cur_lo.z) + __popc(cur_lo.w) +
+                    __popc(cur_hi.x) + __popc(cur_hi.y) + __popc(cur_hi.z) + __popc(cur_hi.w));
+                uint32_t o0 = cur_lo.x, o1 = cur_lo.y, o2 = cur_lo.z, o3 = cur_lo.w;
+                uint32_t o4 = cur_hi.x, o5 = cur_hi.y, o6 = cur_hi.z, o7 = cur_hi.w;
+                const bool lbor = ((cur_lo.x & 0x00000003u) != 0u) || ((cur_hi.w & 0xC0000000u) != 0u) ||
+                                  ((y <= 1 || y >= 254) && (row_or != 0u));
+                const uint32_t wbor = __any_sync(0xFFFFFFFFu, lbor) ? 1u : 0u;
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) {
+                    lpop += __shfl_xor_sync(0xFFFFFFFFu, lpop, off);
+                    o0 |= __shfl_xor_sync(0xFFFFFFFFu, o0, off);
+                    o1 |= __shfl_xor_sync(0xFFFFFFFFu, o1, off);
+                    o2 |= __shfl_xor_sync(0xFFFFFFFFu, o2, off);
+                    o3 |= __shfl_xor_sync(0xFFFFFFFFu, o3, off);
+                    o4 |= __shfl_xor_sync(0xFFFFFFFFu, o4, off);
+                    o5 |= __shfl_xor_sync(0xFFFFFFFFu, o5, off);
+                    o6 |= __shfl_xor_sync(0xFFFFFFFFu, o6, off);
+                    o7 |= __shfl_xor_sync(0xFFFFFFFFu, o7, off);
+                }
+                if (lane == 0) {
+                    s_w_pop[warp_id] = lpop;
+                    s_w_nzmask[warp_id] = nz_m;
+                    s_w_or_lo[warp_id] = make_uint4(o0, o1, o2, o3);
+                    s_w_or_hi[warp_id] = make_uint4(o4, o5, o6, o7);
+                    s_w_bor[warp_id] = wbor;
+                }
+            }
+            __syncthreads();
+
+            if (tid == 0u) {
+                uint32_t pop = 0u, bor_any = 0u;
+                int by0 = 256, by1 = -1;
+                uint32_t aw[8]{};
+                #pragma unroll
+                for (int wp = 0; wp < 8; ++wp) {
+                    pop += s_w_pop[wp];
+                    bor_any |= s_w_bor[wp];
+                    const uint32_t m = s_w_nzmask[wp];
+                    if (m != 0u) {
+                        by0 = min(by0, wp * 32 + (__ffs(static_cast<int>(m)) - 1));
+                        by1 = max(by1, wp * 32 + (31 - __clz(static_cast<int>(m))));
+                    }
+                    aw[0] |= s_w_or_lo[wp].x; aw[1] |= s_w_or_lo[wp].y;
+                    aw[2] |= s_w_or_lo[wp].z; aw[3] |= s_w_or_lo[wp].w;
+                    aw[4] |= s_w_or_hi[wp].x; aw[5] |= s_w_or_hi[wp].y;
+                    aw[6] |= s_w_or_hi[wp].z; aw[7] |= s_w_or_hi[wp].w;
+                }
+                if (pop == 0u) {
+                    d_out_patho[meta.orig_idx] = 1u;
+                    s_status = 1u;
+                } else {
+                    int bx0 = 256, bx1 = -1;
+                    #pragma unroll
+                    for (int w = 0; w < 8; ++w) {
+                        if (aw[w] != 0u) {
+                            bx0 = min(bx0, w * 32 + (__ffs(static_cast<int>(aw[w])) - 1));
+                            bx1 = max(bx1, w * 32 + (31 - __clz(static_cast<int>(aw[w]))));
+                        }
+                    }
+                    const uint32_t bw = static_cast<uint32_t>(bx1 - bx0 + 1);
+                    const uint32_t bh = static_cast<uint32_t>(by1 - by0 + 1);
+                    if (pop == meta.gen0_pop && bw == meta.gen0_w && bh == meta.gen0_h) {
+                        s_status = 2u;
+                    } else if (detect_linear && ash_check_linear(t, pop, bw + bh, meta.gen0_pop, hist, coarse)) {
+                        s_status = 2u;
+                    } else if (t == max_period) {
+                        d_out_patho[meta.orig_idx] = 1u;
+                        s_status = 1u;
+                    } else if (bor_any != 0u) {
+                        const uint32_t slot4 = atomicAdd(&d_cnt->n_s4_in, 1u);
+                        s_slot4 = slot4;
+                        if (slot4 < s4_cap) {
+                            d_s4_meta[slot4] = AshCandMeta{meta.orig_idx, t, meta.gen0_w, meta.gen0_h, meta.gen0_pop};
+                            s_status = 3u;
+                        } else {
+                            s_status = 2u;
+                        }
+                    } else {
+                        s_status = 0u;
+                    }
+                }
+            }
+            __syncthreads();
+            const uint32_t st = s_status;
+            if (st == 3u) {
+                const size_t base4 = static_cast<size_t>(s_slot4) * 512u;
+                d_s4_rows[base4 + static_cast<size_t>(y) * 2u + 0u] = cur_lo;
+                d_s4_rows[base4 + static_cast<size_t>(y) * 2u + 1u] = cur_hi;
+                __syncthreads();
+                break;
+            }
+            if (st != 0u) break;
+        }
+        __syncthreads();
+    }
+}
+
+template <GpuRuleTier Tier>
+__global__ __launch_bounds__(256, 3) void ash_screen_512_kernel(
+    const uint4* __restrict__ d_s4_rows,
+    const AshCandMeta* __restrict__ d_s4_meta,
+    uint32_t* __restrict__ d_s4_work,
+    uint32_t s4_cap,
+    int max_period,
+    AshScreenCounters* __restrict__ d_cnt,
+    uint2* __restrict__ d_lin_hist,
+    AshLinCoarse* __restrict__ d_lin_coarse,
+    uint8_t* __restrict__ d_out_patho) {
+    extern __shared__ uint32_t s_dyn_regs[];
+    __shared__ uint32_t s_w_pop[8];
+    __shared__ int s_w_miny[8];
+    __shared__ int s_w_maxy[8];
+    __shared__ uint32_t s_w_or[8][16];
+    __shared__ uint32_t s_w_bor[8];
+    __shared__ uint32_t s_status;
+    __shared__ uint32_t s_work_idx;
+    __shared__ int s_env_y0;
+    __shared__ int s_env_y1;
+    __shared__ int s_env_w0;
+    __shared__ int s_env_w1;
+
+    const uint32_t raw_in = d_cnt->n_s4_in;
+    const uint32_t total_s4 = (raw_in < s4_cap) ? raw_in : s4_cap;
+    if (total_s4 == 0u || blockIdx.x >= kMaxB3WorkBlocks) return;
+
+    const uint32_t tid = threadIdx.x;  // 0..255 -> 2 rows/thread!
+    const int warp_id = static_cast<int>(tid >> 5);
+    const int lane = static_cast<int>(tid & 31u);
+    const int y0 = static_cast<int>(tid) * 2;
+    const int y1 = y0 + 1;
+    const int wy0 = warp_id * 64;
+    const int wy1 = wy0 + 63;
+    const bool detect_linear = (max_period >= 1024);
+
+    using Plane512 = uint32_t[514][16];
+    Plane512* planes = reinterpret_cast<Plane512*>(
+        d_s4_work + static_cast<size_t>(blockIdx.x) * (2u * 514u * 16u));
+
+    while (true) {
+        if (tid == 0u) s_work_idx = atomicAdd(&d_cnt->next_s4, 1u);
+        __syncthreads();
+        const uint32_t s4_idx = s_work_idx;
+        if (s4_idx >= total_s4) break;
+
+        if (tid < 16u) {
+            planes[0][0][tid] = 0u;
+            planes[0][513][tid] = 0u;
+            planes[1][0][tid] = 0u;
+            planes[1][513][tid] = 0u;
+        }
+        if (tid == 0u) {
+            s_env_y0 = 127;
+            s_env_y1 = 384;
+            s_env_w0 = 3;
+            s_env_w1 = 12;
+        }
+        const AshCandMeta meta = d_s4_meta[s4_idx];
+        const uint4* src = d_s4_rows + static_cast<size_t>(s4_idx) * 512u;
+        for (int dr = 0; dr < 2; ++dr) {
+            const int gy = y0 + dr;
+            if (gy >= 128 && gy < 384) {
+                const int sy = gy - 128;
+                const uint4 cl = src[static_cast<size_t>(sy) * 2u + 0u];
+                const uint4 ch = src[static_cast<size_t>(sy) * 2u + 1u];
+                for (int w = 0; w < 4; ++w) {
+                    planes[0][gy + 1][w] = 0u;
+                    planes[0][gy + 1][12 + w] = 0u;
+                }
+                planes[0][gy + 1][4] = cl.x; planes[0][gy + 1][5] = cl.y;
+                planes[0][gy + 1][6] = cl.z; planes[0][gy + 1][7] = cl.w;
+                planes[0][gy + 1][8] = ch.x; planes[0][gy + 1][9] = ch.y;
+                planes[0][gy + 1][10] = ch.z; planes[0][gy + 1][11] = ch.w;
+            } else {
+                for (int w = 0; w < 16; ++w) planes[0][gy + 1][w] = 0u;
+            }
+            for (int w = 0; w < 16; ++w) planes[1][gy + 1][w] = 0u;
+        }
+        __syncthreads();
+
+        uint2* hist = d_lin_hist + static_cast<size_t>(meta.orig_idx) * 512u;
+        AshLinCoarse& coarse = d_lin_coarse[meta.orig_idx];
+        int buf = 0;
+
+        for (int t = meta.start_gen + 1; t <= max_period; ++t) {
+            const int nxt_b = buf ^ 1;
+            const int ey0 = s_env_y0;
+            const int ey1 = s_env_y1;
+            const int ew0 = s_env_w0;
+            const int ew1 = s_env_w1;
+
+            if (lane < 16) s_w_or[warp_id][lane] = 0u;
+            __syncwarp();
+
+            if (wy1 < ey0 || wy0 > ey1) {
+                if (lane == 0) {
+                    s_w_pop[warp_id] = 0u;
+                    s_w_miny[warp_id] = 512;
+                    s_w_maxy[warp_id] = -1;
+                    s_w_bor[warp_id] = 0u;
+                }
+            } else {
+                uint32_t lpop = 0u, or0 = 0u, or1 = 0u, col_b = 0u;
+                detail::eval_row_stream_stats_tier<Tier, 16>(
+                    c_ash_plan, s_dyn_regs, 256u, tid, lane, ew0, ew1,
+                    planes[buf][y0], planes[buf][y0 + 1], planes[buf][y0 + 2],
+                    planes[nxt_b][y0 + 1], lpop, or0, col_b, s_w_or[warp_id]);
+                detail::eval_row_stream_stats_tier<Tier, 16>(
+                    c_ash_plan, s_dyn_regs, 256u, tid, lane, ew0, ew1,
+                    planes[buf][y1], planes[buf][y1 + 1], planes[buf][y1 + 2],
+                    planes[nxt_b][y1 + 1], lpop, or1, col_b, s_w_or[warp_id]);
+
+                int lmin = (or0 != 0u) ? y0 : ((or1 != 0u) ? y1 : 512);
+                int lmax = (or1 != 0u) ? y1 : ((or0 != 0u) ? y0 : -1);
+                const bool lbor = (col_b != 0u) ||
+                                  (y0 <= 1 && or0 != 0u) || (y1 <= 1 && or1 != 0u) ||
+                                  (y0 >= 510 && or0 != 0u) || (y1 >= 510 && or1 != 0u);
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) {
+                    lpop += __shfl_xor_sync(0xFFFFFFFFu, lpop, off);
+                    lmin = min(lmin, __shfl_xor_sync(0xFFFFFFFFu, lmin, off));
+                    lmax = max(lmax, __shfl_xor_sync(0xFFFFFFFFu, lmax, off));
+                }
+                const uint32_t wbor = __any_sync(0xFFFFFFFFu, lbor) ? 1u : 0u;
+                if (lane == 0) {
+                    s_w_pop[warp_id] = lpop;
+                    s_w_miny[warp_id] = lmin;
+                    s_w_maxy[warp_id] = lmax;
+                    s_w_bor[warp_id] = wbor;
+                }
+            }
+            buf = nxt_b;
+            __syncthreads();
+
+            if (tid == 0u) {
+                uint32_t pop = 0u, bor_any = 0u;
+                int by0 = 512, by1 = -1;
+                #pragma unroll
+                for (int wp = 0; wp < 8; ++wp) {
+                    pop += s_w_pop[wp];
+                    bor_any |= s_w_bor[wp];
+                    by0 = min(by0, s_w_miny[wp]);
+                    by1 = max(by1, s_w_maxy[wp]);
+                }
+                if (pop == 0u) {
+                    d_out_patho[meta.orig_idx] = 1u;
+                    s_status = 1u;
+                } else {
+                    int bx0 = 512, bx1 = -1;
+                    for (int w = ew0; w <= ew1; ++w) {
+                        const uint32_t aw =
+                            s_w_or[0][w] | s_w_or[1][w] | s_w_or[2][w] | s_w_or[3][w] |
+                            s_w_or[4][w] | s_w_or[5][w] | s_w_or[6][w] | s_w_or[7][w];
+                        if (aw != 0u) {
+                            bx0 = min(bx0, w * 32 + (__ffs(static_cast<int>(aw)) - 1));
+                            bx1 = max(bx1, w * 32 + (31 - __clz(static_cast<int>(aw))));
+                        }
+                    }
+                    s_env_y0 = min(ey0, max(0, by0 - 1));
+                    s_env_y1 = max(ey1, min(511, by1 + 1));
+                    s_env_w0 = min(ew0, max(0, (bx0 - 1) >> 5));
+                    s_env_w1 = max(ew1, min(15, (bx1 + 1) >> 5));
+
+                    const uint32_t bw = static_cast<uint32_t>(bx1 - bx0 + 1);
+                    const uint32_t bh = static_cast<uint32_t>(by1 - by0 + 1);
+                    if (pop == meta.gen0_pop && bw == meta.gen0_w && bh == meta.gen0_h) {
+                        s_status = 2u;
+                    } else if (detect_linear && ash_check_linear(t, pop, bw + bh, meta.gen0_pop, hist, coarse)) {
+                        s_status = 2u;
+                    } else if (t == max_period) {
+                        d_out_patho[meta.orig_idx] = 1u;
+                        s_status = 1u;
+                    } else if (bor_any != 0u) {
+                        s_status = 2u;  // >512x512 -> CPU fallback
+                    } else {
+                        s_status = 0u;
+                    }
+                }
+            }
+            __syncthreads();
+            if (s_status != 0u) break;
+        }
+        __syncthreads();
+    }
+}
+
+struct AshScreenWorkspace {
+    std::mutex mtx;
+    bool initialized = false;
+    cudaStream_t stream = nullptr;
+    AshScreenCounters* d_cnt = nullptr;
+    uint64_t* d_s1_rows = nullptr;
+    AshCandMeta* d_s1_meta = nullptr;
+    uint4* d_s2_rows = nullptr;
+    AshCandMeta* d_s2_meta = nullptr;
+    uint4* d_s3_rows = nullptr;
+    AshCandMeta* d_s3_meta = nullptr;
+    uint4* d_s4_rows = nullptr;
+    AshCandMeta* d_s4_meta = nullptr;
+    uint32_t* d_s4_work = nullptr;
+    uint2* d_lin_hist = nullptr;
+    AshLinCoarse* d_lin_coarse = nullptr;
+    uint8_t* d_out_patho = nullptr;
+
+    uint64_t* h_s1_rows = nullptr;
+    AshCandMeta* h_s1_meta = nullptr;
+    uint4* h_s2_rows = nullptr;
+    AshCandMeta* h_s2_meta = nullptr;
+    uint4* h_s3_rows = nullptr;
+    AshCandMeta* h_s3_meta = nullptr;
+    uint8_t* h_out_patho = nullptr;
+
+    ~AshScreenWorkspace() { destroy(); }
+
+    void destroy() {
+        if (stream) cudaStreamDestroy(stream);
+        if (d_cnt) cudaFree(d_cnt);
+        if (d_s1_rows) cudaFree(d_s1_rows);
+        if (d_s1_meta) cudaFree(d_s1_meta);
+        if (d_s2_rows) cudaFree(d_s2_rows);
+        if (d_s2_meta) cudaFree(d_s2_meta);
+        if (d_s3_rows) cudaFree(d_s3_rows);
+        if (d_s3_meta) cudaFree(d_s3_meta);
+        if (d_s4_rows) cudaFree(d_s4_rows);
+        if (d_s4_meta) cudaFree(d_s4_meta);
+        if (d_s4_work) cudaFree(d_s4_work);
+        if (d_lin_hist) cudaFree(d_lin_hist);
+        if (d_lin_coarse) cudaFree(d_lin_coarse);
+        if (d_out_patho) cudaFree(d_out_patho);
+        if (h_s1_rows) cudaFreeHost(h_s1_rows);
+        if (h_s1_meta) cudaFreeHost(h_s1_meta);
+        if (h_s2_rows) cudaFreeHost(h_s2_rows);
+        if (h_s2_meta) cudaFreeHost(h_s2_meta);
+        if (h_s3_rows) cudaFreeHost(h_s3_rows);
+        if (h_s3_meta) cudaFreeHost(h_s3_meta);
+        if (h_out_patho) cudaFreeHost(h_out_patho);
+        stream = nullptr;
+        d_cnt = nullptr; d_s1_rows = nullptr; d_s1_meta = nullptr;
+        d_s2_rows = nullptr; d_s2_meta = nullptr;
+        d_s3_rows = nullptr; d_s3_meta = nullptr;
+        d_s4_rows = nullptr; d_s4_meta = nullptr; d_s4_work = nullptr;
+        d_lin_hist = nullptr; d_lin_coarse = nullptr; d_out_patho = nullptr;
+        h_s1_rows = nullptr; h_s1_meta = nullptr;
+        h_s2_rows = nullptr; h_s2_meta = nullptr;
+        h_s3_rows = nullptr; h_s3_meta = nullptr;
+        h_out_patho = nullptr;
+        initialized = false;
+    }
+
+    bool ensure_init() {
+        if (initialized) return true;
+        const size_t n_s1 = static_cast<size_t>(kMaxAshBatch) * 64u;
+        const size_t n_s2 = static_cast<size_t>(kMaxAshS2Cap) * 128u;
+        const size_t n_s3 = static_cast<size_t>(kMaxAshS3Cap) * 128u;
+        const size_t n_s4 = static_cast<size_t>(kMaxAshS4Cap) * 512u;
+        const size_t n_w4 = static_cast<size_t>(kMaxB3WorkBlocks) * 2u * 514u * 16u;
+        if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaMalloc(&d_cnt, sizeof(AshScreenCounters)) != cudaSuccess ||
+            cudaMalloc(&d_s1_rows, n_s1 * sizeof(uint64_t)) != cudaSuccess ||
+            cudaMalloc(&d_s1_meta, kMaxAshBatch * sizeof(AshCandMeta)) != cudaSuccess ||
+            cudaMalloc(&d_s2_rows, n_s2 * sizeof(uint4)) != cudaSuccess ||
+            cudaMalloc(&d_s2_meta, kMaxAshS2Cap * sizeof(AshCandMeta)) != cudaSuccess ||
+            cudaMalloc(&d_s3_rows, n_s3 * sizeof(uint4)) != cudaSuccess ||
+            cudaMalloc(&d_s3_meta, kMaxAshS3Cap * sizeof(AshCandMeta)) != cudaSuccess ||
+            cudaMalloc(&d_s4_rows, n_s4 * sizeof(uint4)) != cudaSuccess ||
+            cudaMalloc(&d_s4_meta, kMaxAshS4Cap * sizeof(AshCandMeta)) != cudaSuccess ||
+            cudaMalloc(&d_s4_work, n_w4 * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&d_lin_hist, static_cast<size_t>(kMaxAshBatch) * 512u * sizeof(uint2)) != cudaSuccess ||
+            cudaMalloc(&d_lin_coarse, kMaxAshBatch * sizeof(AshLinCoarse)) != cudaSuccess ||
+            cudaMalloc(&d_out_patho, kMaxAshBatch * sizeof(uint8_t)) != cudaSuccess ||
+            cudaHostAlloc(&h_s1_rows, n_s1 * sizeof(uint64_t), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&h_s1_meta, kMaxAshBatch * sizeof(AshCandMeta), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&h_s2_rows, static_cast<size_t>(kMaxAshHostDirect) * 128u * sizeof(uint4), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&h_s2_meta, kMaxAshHostDirect * sizeof(AshCandMeta), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&h_s3_rows, static_cast<size_t>(kMaxAshHostDirect) * 128u * sizeof(uint4), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&h_s3_meta, kMaxAshHostDirect * sizeof(AshCandMeta), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&h_out_patho, kMaxAshBatch * sizeof(uint8_t), cudaHostAllocDefault) != cudaSuccess) {
+            destroy();
+            return false;
+        }
+        initialized = true;
+        return true;
+    }
+};
+
+AshScreenWorkspace& ash_screen_ws() {
+    static AshScreenWorkspace ws;
+    return ws;
+}
+
+template <GpuRuleTier Tier>
+bool launch_ash_screen_tier(AshScreenWorkspace& ws,
+                            const GpuRulePlan& plan,
+                            uint32_t n_s1,
+                            uint32_t n_s2_direct,
+                            uint32_t n_s3_direct,
+                            int max_period) {
+    const bool need_regs = (Tier == GpuRuleTier::IntPatch || Tier == GpuRuleTier::Robdd3Lut);
+    const uint32_t extra_regs = (need_regs && plan.num_regs > detail::kFastRegCount)
+        ? (static_cast<uint32_t>(plan.num_regs) - detail::kFastRegCount) : 0u;
+    const size_t dyn_128 = static_cast<size_t>(extra_regs) * 128u * sizeof(uint32_t);
+    const size_t dyn_256 = static_cast<size_t>(extra_regs) * 256u * sizeof(uint32_t);
+
+    static bool s_ash_smem_configured = false;
+    if (!s_ash_smem_configured) {
+        s_ash_smem_configured = true;
+        if constexpr (Tier == GpuRuleTier::IntPatch || Tier == GpuRuleTier::Robdd3Lut) {
+            (void)cudaFuncSetAttribute(ash_screen_64_kernel<Tier>,
+                                       cudaFuncAttributePreferredSharedMemoryCarveout,
+                                       cudaSharedmemCarveoutMaxShared);
+            (void)cudaFuncSetAttribute(ash_screen_128_kernel<Tier>,
+                                       cudaFuncAttributePreferredSharedMemoryCarveout,
+                                       cudaSharedmemCarveoutMaxShared);
+            (void)cudaFuncSetAttribute(ash_screen_256_kernel<Tier>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+            (void)cudaFuncSetAttribute(ash_screen_256_kernel<Tier>,
+                                       cudaFuncAttributePreferredSharedMemoryCarveout,
+                                       cudaSharedmemCarveoutMaxShared);
+            (void)cudaFuncSetAttribute(ash_screen_512_kernel<Tier>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+            (void)cudaFuncSetAttribute(ash_screen_512_kernel<Tier>,
+                                       cudaFuncAttributePreferredSharedMemoryCarveout,
+                                       cudaSharedmemCarveoutMaxShared);
+        }
+    }
+
+    if (n_s1 > 0u) {
+        const uint32_t b1 = std::min<uint32_t>((n_s1 + 3u) / 4u, 512u);
+        ash_screen_64_kernel<Tier><<<b1, 128, dyn_128, ws.stream>>>(
+            ws.d_s1_rows, ws.d_s1_meta, n_s1, max_period, kMaxAshS2Cap,
+            ws.d_cnt, ws.d_s2_rows, ws.d_s2_meta,
+            ws.d_lin_hist, ws.d_lin_coarse, ws.d_out_patho);
+        if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    if (n_s1 > 0u || n_s2_direct > 0u) {
+        const uint32_t b2 = std::min<uint32_t>(n_s1 + n_s2_direct, 512u);
+        ash_screen_128_kernel<Tier><<<b2, 128, dyn_128, ws.stream>>>(
+            ws.d_s2_rows, ws.d_s2_meta, kMaxAshS2Cap, max_period, kMaxAshS3Cap,
+            ws.d_cnt, ws.d_s3_rows, ws.d_s3_meta,
+            ws.d_lin_hist, ws.d_lin_coarse, ws.d_out_patho);
+        if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    if (n_s1 > 0u || n_s2_direct > 0u || n_s3_direct > 0u) {
+        const uint32_t b3 = std::min<uint32_t>(n_s1 + n_s2_direct + n_s3_direct, 256u);
+        ash_screen_256_kernel<Tier><<<b3, 256, dyn_256, ws.stream>>>(
+            ws.d_s3_rows, ws.d_s3_meta, kMaxAshS3Cap, max_period, kMaxAshS4Cap,
+            ws.d_cnt, ws.d_s4_rows, ws.d_s4_meta,
+            ws.d_lin_hist, ws.d_lin_coarse, ws.d_out_patho);
+        if (cudaGetLastError() != cudaSuccess) return false;
+
+        ash_screen_512_kernel<Tier><<<kMaxB3WorkBlocks, 256, dyn_256, ws.stream>>>(
+            ws.d_s4_rows, ws.d_s4_meta, ws.d_s4_work, kMaxAshS4Cap, max_period,
+            ws.d_cnt, ws.d_lin_hist, ws.d_lin_coarse, ws.d_out_patho);
+        if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool screen_ash_periods_cuda(const GpuRulePlan& plan,
+                             int max_period,
+                             const std::vector<const Pattern2D*>& cands,
+                             std::vector<uint8_t>& out_pathological) {
+    out_pathological.assign(cands.size(), 0u);
+    if (cands.empty() || !is_cuda_available()) return false;
+    if ((plan.lut_words[0] & 1u) != 0u) return false;
+
+    AshScreenWorkspace& ws = ash_screen_ws();
+    std::lock_guard<std::mutex> lk(ws.mtx);
+    if (!ws.ensure_init()) return false;
+
+    if (cudaMemcpyToSymbolAsync(c_ash_plan, &plan, sizeof(GpuRulePlan),
+                                0, cudaMemcpyHostToDevice, ws.stream) != cudaSuccess) {
+        return false;
+    }
+
+    const int limit = std::max(1, max_period);
+    for (size_t base = 0; base < cands.size(); base += kMaxAshBatch) {
+        const uint32_t chunk_n = static_cast<uint32_t>(std::min<size_t>(kMaxAshBatch, cands.size() - base));
+        uint32_t n_s1 = 0u;
+        uint32_t n_s2 = 0u;
+        uint32_t n_s3 = 0u;
+
+        for (uint32_t i = 0u; i < chunk_n; ++i) {
+            const Pattern2D* pat = cands[base + i];
+            if (!pat || pat->cells.empty() || pat->width <= 0 || pat->height <= 0 ||
+                pat->width > 128 || pat->height > 128) {
+                continue;
+            }
+            const int w = pat->width;
+            const int h = pat->height;
+            const uint32_t pop = static_cast<uint32_t>(pat->cells.size());
+            if (w <= 48 && h <= 48) {
+                uint64_t* dst = ws.h_s1_rows + static_cast<size_t>(n_s1) * 64u;
+                std::memset(dst, 0, 64u * sizeof(uint64_t));
+                const int ox = (64 - w) / 2;
+                const int oy = (64 - h) / 2;
+                for (const auto& cell : pat->cells) {
+                    const int x = ox + cell.first;
+                    const int y = oy + cell.second;
+                    if (x >= 0 && x < 64 && y >= 0 && y < 64) {
+                        dst[y] |= (1ULL << x);
+                    }
+                }
+                ws.h_s1_meta[n_s1] = AshCandMeta{i, 0, static_cast<uint16_t>(w), static_cast<uint16_t>(h), pop};
+                ++n_s1;
+            } else if (w <= 112 && h <= 112 && n_s2 < kMaxAshHostDirect) {
+                uint4* dst = ws.h_s2_rows + static_cast<size_t>(n_s2) * 128u;
+                std::memset(dst, 0, 128u * sizeof(uint4));
+                const int ox = (128 - w) / 2;
+                const int oy = (128 - h) / 2;
+                for (const auto& cell : pat->cells) {
+                    const int x = ox + cell.first;
+                    const int y = oy + cell.second;
+                    if (x >= 0 && x < 128 && y >= 0 && y < 128) {
+                        uint32_t* rw = reinterpret_cast<uint32_t*>(&dst[y]);
+                        rw[x >> 5] |= (1u << (x & 31));
+                    }
+                }
+                ws.h_s2_meta[n_s2] = AshCandMeta{i, 0, static_cast<uint16_t>(w), static_cast<uint16_t>(h), pop};
+                ++n_s2;
+            } else if (n_s3 < kMaxAshHostDirect) {
+                uint4* dst = ws.h_s3_rows + static_cast<size_t>(n_s3) * 128u;
+                std::memset(dst, 0, 128u * sizeof(uint4));
+                const int ox = (128 - w) / 2;
+                const int oy = (128 - h) / 2;
+                for (const auto& cell : pat->cells) {
+                    const int x = ox + cell.first;
+                    const int y = oy + cell.second;
+                    if (x >= 0 && x < 128 && y >= 0 && y < 128) {
+                        uint32_t* rw = reinterpret_cast<uint32_t*>(&dst[y]);
+                        rw[x >> 5] |= (1u << (x & 31));
+                    }
+                }
+                ws.h_s3_meta[n_s3] = AshCandMeta{i, 0, static_cast<uint16_t>(w), static_cast<uint16_t>(h), pop};
+                ++n_s3;
+            }
+        }
+
+        if (n_s1 == 0u && n_s2 == 0u && n_s3 == 0u) continue;
+
+        AshScreenCounters init_cnt{0u, n_s2, n_s3, 0u, 0u, 0u, 0u, 0u};
+        if (cudaMemcpyAsync(ws.d_cnt, &init_cnt, sizeof(AshScreenCounters), cudaMemcpyHostToDevice, ws.stream) != cudaSuccess ||
+            cudaMemsetAsync(ws.d_out_patho, 0, chunk_n * sizeof(uint8_t), ws.stream) != cudaSuccess) {
+            return false;
+        }
+        if (n_s1 > 0u) {
+            if (cudaMemcpyAsync(ws.d_s1_rows, ws.h_s1_rows, static_cast<size_t>(n_s1) * 64u * sizeof(uint64_t),
+                                cudaMemcpyHostToDevice, ws.stream) != cudaSuccess ||
+                cudaMemcpyAsync(ws.d_s1_meta, ws.h_s1_meta, static_cast<size_t>(n_s1) * sizeof(AshCandMeta),
+                                cudaMemcpyHostToDevice, ws.stream) != cudaSuccess) {
+                return false;
+            }
+        }
+        if (n_s2 > 0u) {
+            if (cudaMemcpyAsync(ws.d_s2_rows, ws.h_s2_rows, static_cast<size_t>(n_s2) * 128u * sizeof(uint4),
+                                cudaMemcpyHostToDevice, ws.stream) != cudaSuccess ||
+                cudaMemcpyAsync(ws.d_s2_meta, ws.h_s2_meta, static_cast<size_t>(n_s2) * sizeof(AshCandMeta),
+                                cudaMemcpyHostToDevice, ws.stream) != cudaSuccess) {
+                return false;
+            }
+        }
+        if (n_s3 > 0u) {
+            if (cudaMemcpyAsync(ws.d_s3_rows, ws.h_s3_rows, static_cast<size_t>(n_s3) * 128u * sizeof(uint4),
+                                cudaMemcpyHostToDevice, ws.stream) != cudaSuccess ||
+                cudaMemcpyAsync(ws.d_s3_meta, ws.h_s3_meta, static_cast<size_t>(n_s3) * sizeof(AshCandMeta),
+                                cudaMemcpyHostToDevice, ws.stream) != cudaSuccess) {
+                return false;
+            }
+        }
+
+        bool ok = false;
+        switch (plan.tier) {
+            case GpuRuleTier::B3S23Fast:
+                ok = launch_ash_screen_tier<GpuRuleTier::B3S23Fast>(ws, plan, n_s1, n_s2, n_s3, limit); break;
+            case GpuRuleTier::TotalisticBS:
+                ok = launch_ash_screen_tier<GpuRuleTier::TotalisticBS>(ws, plan, n_s1, n_s2, n_s3, limit); break;
+            case GpuRuleTier::IntPatch:
+                ok = launch_ash_screen_tier<GpuRuleTier::IntPatch>(ws, plan, n_s1, n_s2, n_s3, limit); break;
+            case GpuRuleTier::Robdd3Lut:
+                ok = launch_ash_screen_tier<GpuRuleTier::Robdd3Lut>(ws, plan, n_s1, n_s2, n_s3, limit); break;
+            case GpuRuleTier::Lut512Fallback:
+            default:
+                ok = launch_ash_screen_tier<GpuRuleTier::Lut512Fallback>(ws, plan, n_s1, n_s2, n_s3, limit); break;
+        }
+        if (!ok) return false;
+
+        if (cudaMemcpyAsync(ws.h_out_patho, ws.d_out_patho, chunk_n * sizeof(uint8_t),
+                            cudaMemcpyDeviceToHost, ws.stream) != cudaSuccess ||
+            cudaStreamSynchronize(ws.stream) != cudaSuccess) {
+            return false;
+        }
+        std::memcpy(out_pathological.data() + base, ws.h_out_patho, chunk_n);
+    }
     return true;
 }
 

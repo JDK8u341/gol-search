@@ -9,9 +9,9 @@
 `golx` 是一套面向生命游戏社区的生产级 C++20 / CUDA 多规则细胞自动机通用搜索工具与基础库，原生支持康威生命游戏（`B3/S23`）、任意外全同（Outer-Totalistic `B.../S...`）规则、完整 Hensel **各向同性非全同（INT）**规则（覆盖邻域数 `0..8` 的全部 102 个各向同性轨道类）、Golly **512 项 3×3 Moore 邻域（`MAP`）**规则及 **128 位十六进制 LUT**——全部在**运行时即时编译，无需重新编译二进制程序**，同时支持 **CPU（AVX-512 / AVX2 / 标量）**与 **NVIDIA CUDA GPU（`-DGOLX_ENABLE_CUDA=ON`）**。
 
 `golx` 采用**两层混合架构**：
-1. **共享多规则编译、位切片代数与 CUDA 层（`rules/` + `core/` + `solver/` + `cuda/`）**：运行时三层 SIMD 内核合成器（`B3S23Fast`、`TotalisticBS`、`IntPatch` / `Robdd3Lut`）、通用 PTX `lop3.b32` 设备计划 `GpuRulePlan`（零溢出无 bank 冲突 `s_regs[32][128]` + `Lut512Fallback`）、惰性 `262K` 项 $O(3^9)$ 三态弧相容查表（`TriRuleTables::tri_ac`）、素蕴含项 / Tseitin-CNF 编码器、`BatchGrid8x64`、`SparseTileGrid` 与 `MiniCDCL`。
+1. **共享多规则编译、位切片代数与 CUDA 层（`rules/` + `core/` + `solver/` + `cuda/`）**：运行时三层 SIMD 内核合成器（`B3S23Fast`、`TotalisticBS`、`IntPatch` / `Robdd3Lut`）、通用 PTX `lop3.b32` 设备计划 `GpuRulePlan`（按步幅编译期特化的零溢出无 bank 冲突动态共享内存寄存器文件、Ada 架构 100 KiB 共享内存偏好配置与 `Lut512Fallback`）、惰性 `262K` 项 $O(3^9)$ 三态弧相容查表（`TriRuleTables::tri_ac`）、素蕴含项 / Tseitin-CNF 编码器、`BatchGrid8x64`、`SparseTileGrid` 与 `MiniCDCL`。
 2. **四大专用混合搜索引擎（`engines/`）**：
-   - **`golx soup`**（对标 `apgsearch`/`apgmera`）：L1 驻留 8 路 AVX-512 / 4 路 AVX2 批处理 SIMD 随机汤演化、`FastSparseGrid24`/`48`、精确 1 格 Moore 晕环分离、`FastAshCache`、Catagolue `hashsoup` 完全兼容，以及**持久化双缓冲 CUDA GPU+CPU 异步管线**（`--gpu`、`--backend gpu|auto`、`--gpu-baseline`），完整支持 `B/S`、全部 102 类 `INT`、`MAP` 与 `128-hex` 规则并支持自动无感回退 CPU。
+   - **`golx soup`**（对标 `apgsearch`/`apgmera`）：L1 驻留 8 路 AVX-512 / 4 路 AVX2 批处理 SIMD 随机汤演化、`FastSparseGrid24`/`48`、精确 1 格 Moore 晕环分离、`FastAshCache`、Catagolue `hashsoup` 完全兼容，以及**四级（`64² → 128² → 256² → 512²`）持久化工作窃取 CUDA GPU+CPU 极限异步管线**（`--gpu`、`--backend gpu|auto`、`--gpu-baseline`），集成 warp-shuffle 全寄存器驻留 `128²`/`256²` 内核、确定性多飞船边缘剥离与 `FastSparseGrid24` 无缝移交、GPU 8 类常见灰烬剥离、128 位网格哈希周期检测及四级 GPU 灰烬周期/静物直通筛查器，完整支持 `B/S`、全部 102 类 `INT`、`MAP` 与 `128-hex` 规则并支持自动无感回退 CPU。
    - **`golx ship`**（对标 `ikpx2`）：字并行 `TriStateLookahead` 求解器，支持显式斜向/对角剪切 3×3 前驱坐标映射、精确 `P` 相位斜向局部续搜（`almost.rle` / Sir Robin 恢复）、无锁 Zobrist 前沿禁手缓存、自适应宽度扩展、增量 `MiniCDCL` 升级、Bandit 自适应路由以及最佳局部导出（`--partial-out`、`--show-partials`）。
    - **`golx react`**（对标 `dr`/`drift`）：位切片差分波前漂移引擎（`64×64` 与 `128×128`）、字并行三值规则加速器 `RuleAccel`、4 级零排序位掩码 MRV 分支、经典 `dr` / `drift.cfg` / RLE / LifeHistory 解析、`MiniCDCL` 有限静物背景补全（`--complete 1`），以及 **CPU + GPU 批处理 XOR 差分催化剂搜索**（`--mode catalyst --gpu`）。
    - **`golx gun`**：高性能 **CPU 与 CUDA GPU 周期滑翔机/飞船枪搜索引擎**，同时提供 `--mode soup`（`hashsoup` 或 `splitmix64`）与 `--mode reaction`（活跃核心 + 自定义催化剂库或规则过滤微扰目录），并配备**零误报 3 周期 + 向外多飞船校验器**（`golx verify --gun` 与 `tests/verify_results.py --mode gun`）。
@@ -199,13 +199,13 @@ GOL_DESKTOP_PROGRESS=1 ./build/golx rule-info --rule B3/S23
 3. **RTX 4060 GPU 实测基准亮点（`python scripts/run_benchmarks.py --mode gpu-bench`）**：
    实测硬件为 **AMD Ryzen 7 8745H**（`T=8`，AVX-512）+ **NVIDIA GeForce RTX 4060 Laptop GPU**（`8188 MiB`，SM `8.9`，CUDA `12.8`），3 次计时取中位数且 100% 通过 `verify_results.py`：
    - **`golx soup`（`--gpu` vs. 8 线程 CPU 与 `--gpu-baseline`）**：
-     - `B3/S23`（`100k`）：**`49,277.3 soups/s`** —— 相对 8 线程 CPU **`1.012x`**、相对 `--gpu-baseline` **`24.497x`**（同时修复旧版基线奇相位漏检缺陷）；
-     - `B3/S2-i34q`（`50k`）：**`34,120.8 soups/s`** —— 相对 8 线程 CPU **`1.539x`**、相对 `--gpu-baseline` **`9.466x`**；
-     - `B2e3-jnqr8/S234cijrty`（`2k`，`max_gen=1000`）：**`347.5 soups/s`** —— 相对 8 线程 CPU **`1.159x`**、相对 `--gpu-baseline` **`6.818x`**。
-   - **`golx gun`（`--backend gpu` vs. 8 线程 `--backend cpu`，输出完全一致）**：
-     - `B3/S2-i34q` `--mode soup`（`D2_+1`，`32,768` 汤，发现 **`47` 个验证枪**）：**`10,381.2 cands/s`**（相对 8 线程 CPU **`1.643x`**）；
-     - `B3/S23` `--mode soup`（`C1`，`32,768` 汤）：**`2,274.1 cands/s`**（相对 8 线程 CPU **`1.075x`**）；
-     - `B3/S23` `--mode reaction`（`C1`，Gosper 残缺组件，发现 **`6` 个验证 `p=30` 枪**）：**`3,493.6 cands/s`**（相对 8 线程 CPU **`1.067x`**）。
+     - `B3/S23`（`100k`，`max_gen=25000`）：**`108,302.2 soups/s`**（`0.923s`，峰值 `117,090.3`）—— 相对 8 线程 CPU **`2.628x`**、相对 `--gpu-baseline` **`41.29x`**（同时修复旧版基线奇相位漏检缺陷）；
+     - `B3/S2-i34q`（`50k`，`max_gen=25000`）：**`118,041.1 soups/s`**（`0.424s`，峰值 `118,873.4`）—— 相对 8 线程 CPU **`4.475x`**、相对 `--gpu-baseline` **`21.485x`**；
+     - `B2e3-jnqr8/S234cijrty`（`2k`，`max_gen=1000`）：**`863.4 soups/s`**（`2.316s`，峰值 `870.9`）—— 相对 8 线程 CPU **`2.270x`**、相对 `--gpu-baseline` **`13.214x`**。
+   - **`golx gun`（`--backend gpu` vs. 8 线程 `--backend cpu`，检出枪集合完全一致）**：
+     - `B3/S2-i34q` `--mode soup`（`D2_+1`，`32,768` 汤，发现 **`47` 个验证枪**）：**`98,337.2 cands/s`**（`0.333s`，相对 8 线程 CPU **`13.623x`**）；
+     - `B3/S23` `--mode soup`（`C1`，`32,768` 汤）：**`15,137.9 cands/s`**（`2.165s`，相对 8 线程 CPU **`5.565x`**）；
+     - `B3/S23` `--mode reaction`（`C1`，Gosper 残缺组件，发现 **`6` 个验证 `p=30` 枪**）：**`36,574.5 cands/s`**（`1.035s`，相对 8 线程 CPU **`8.867x`**）。
 4. **Gate-1 CPU 对等基准测试（`B1`–`B7`，提交 `aee53cb`）**：请参阅 [docs/BENCHMARKS.zh-CN.md](docs/BENCHMARKS.zh-CN.md) 获取同线程 CPU 对比详情（INT `soup` `7.09x`–`7.52x`、窄/中宽度 `ship` `28.33x`–`59.75x`、`react` `1.40x`–`10.65x`，以及客观的 `(2,1)c/6` 宽骑士船适用边界说明）。
 5. **核心算法原理**：请参阅 [docs/ALGORITHM.zh-CN.md](docs/ALGORITHM.zh-CN.md) 了解通用多规则编译器、四大搜索引擎与 CUDA GPU 内核设计。
 

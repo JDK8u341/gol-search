@@ -55,16 +55,12 @@
 `build_gpu_rule_plan()`（`src/cuda/gpu_rule_plan.cpp`）将 `CompiledRule` 编译为 4 字节对齐的轻量设备计划 `GpuRulePlan`，支持全部五档执行路径（`GpuRuleTier`）：
 - **`B3S23Fast`**：硬件 PTX `lop3.b32` 3:2 进位保留加法器（`eval_b3s23_word`），零共享内存寄存器开销；
 - **`TotalisticBS`**：8 邻域 CSA 计数器 `(s3, s2, s1, s0)` + 无分支 8 位 `birth_mask`/`surv_mask` 多路选择（`eval_totalistic_word`）；
-- **`IntPatch` 与 `Robdd3Lut`**：将 `CompiledRule::exec_ops()`（上限 `kMaxGpuOps = 256`、`kMaxGpuRegs = 32`，其中寄存器 `0..8` 对应 `se..nw, c`，`9..31` 为临时寄存器）编译为 `GpuLut3Op` 序列，在设备上通过统一无分歧的 `eval_lop3_switch(op.imm8, a, b, c)` 映射至硬件 PTX `lop3.b32`；
+- **`IntPatch` 与 `Robdd3Lut`**：将 `CompiledRule::exec_ops()`（上限 `kMaxGpuOps = 256`、`kMaxGpuRegs = 32`，其中寄存器 `0..8` 对应 `se..nw, c`，`9..31` 为临时寄存器）编译为 `GpuLut3Op` 序列，通过按步幅编译期特化的 `__noinline__` 执行器（`eval_ops_word_dyn_t<128|256>`）求值，内置 `0xCA` MUX 快速路径与覆盖全部常见 ROBDD/INT 操作码的单周期硬件 `lop3.b32` 分发（任意罕见 `imm8` 走无分支 7 条 `lop3` 回退），并在 `lut[0] == 0` 时启用字级与行级全零跳过；
 - **`Lut512Fallback`**：当 `exec_ops.size() > 256` 或 `exec_num_regs > 32` 时自动退化为基于 `plan.lut_words[16]`（512 位真值表）的零溢出查表。
 
 ### 3.2 零寄存器溢出、无 Bank 冲突的共享内存布局（`gpu_kernels_common.cuh`）
-- **32 位 SIMT 字并行步进**：GPU 内核统一按 32 位 `uint32_t` 字组织行数据（64 列使用 `uint2`，128 列使用 `uint4`），利用 `__funnelshift_r` / `__funnelshift_l` 处理跨字水平边界进位，并在 `64×64` 内核中使用 warp 洗牌（`__shfl_up_sync` / `__shfl_down_sync`）完成行间通信。
-- **无 Bank 冲突静态共享内存寄存器文件（`s_regs[32][128]`）**：由于运行期动态索引的线程私有数组（`uint32_t regs[32]`）会导致 `nvcc` 将寄存器溢出至高延迟局部内存（local memory），`golx` 将线程块规模固定为 **4 个 warp = 128 线程/块**，并分配静态共享内存：
-  ```cpp
-  __shared__ uint32_t s_regs[GpuRulePlan::kMaxGpuRegs][128]; // 16,384 字节 (16 KiB)
-  ```
-  线程 `tid = threadIdx.x` 访问 `s_regs[reg][tid]`，同一 warp 的 32 个线程命中 32 个互异共享内存 bank（**0 bank 冲突、0 局部内存溢出**）。在 `128×128` Stage B 内核中，行晕环交换区 `s_plane[130][4]` 仅占 `2,080 B`，总静态共享内存仅 `~18.0 KiB <= 32 KiB`。
+- **32 位 SIMT 字并行步进**：GPU 内核统一按 32 位 `uint32_t` 字组织行数据（64 列使用 `uint2`、128 列使用 `uint4`、256 列使用双 `uint4`、512 列使用 16 字流式行），利用 `__funnelshift_r` / `__funnelshift_l` 处理跨字水平进位，并结合 warp 洗牌（`__shfl_up_sync` / `__shfl_down_sync`）完成相邻行交换。
+- **动态无 Bank 冲突共享内存寄存器文件**：运行期动态索引的线程私有数组（`uint32_t regs[32]`）会导致 `nvcc` 溢出至高延迟局部内存。`golx` 改为按当前规则实际所需寄存器数分配动态共享内存 `extern __shared__ uint32_t s_dyn_regs[]`（大小为 `plan.num_regs × blockDim.x × 4 B`，`B3S23Fast` 与 `TotalisticBS` 占用 0 字节），在 `IntPatch`/`Robdd3Lut` 下启用 `cudaSharedmemCarveoutMaxShared`（Ada Lovelace `sm_89` 达 `100 KiB`/SM），并以 `base[reg * Stride]`（`base = s_dyn_regs + tid`，编译期常量 `Stride ∈ {128, 256}`）访问，使同一 warp 32 个线程命中 32 个互异 bank（**0 bank 冲突、0 局部内存溢出**）。
 - **GPU 多块 FIPS 180-4 SHA-256 `hashsoup` 与 `splitmix64`**：`gpu_kernels_common.cuh` 完整实现支持任意长度前缀（含 `prefix.size() + digits >= 56` 多块填充）的设备端 SHA-256 `hashsoup`，并与 CPU 的 `C1`、`D2_*`、`C2_*`、`D4_*`、`D8_*`、`10x10`、`D2_x` 及 `C2_2`（`l_` 前缀）对齐细节逐比特等价；仅对极少数条带/膨胀对称性（`8x32`、`i*` 或超长前缀 `> 1024 B`）回退至主机端上传种子。
 
 ---
@@ -76,15 +72,18 @@
 2. **Stage B —— `FastSparseGrid24` / `FastSparseGrid48` / `SparseTileGrid`**：采用 AVX-512/AVX2 `Tile24`（`rim_wm` 预唤醒、`glider_ray` 清理）与活跃块脏标记跳过机制，确保 INT 与 `MAP` 规则在 Stage B 同样保持全向量化演化。
 3. **Stage C —— Moore 晕环分离与 `FastAshCache`**：通过切比雪夫距离 $\le 2$ 位板泛洪分离连通分量并拆分伪物体，在 `RuleSpec::sym` 允许的 D8 子群内编码规范 `apgcode`，常见灰烬由 `FastAshCache` 在约 `5 ns` 内命中。
 
-### 4.2 持久化双缓冲 GPU+CPU 混合管线（`--gpu` / `--backend gpu`）
-1. **持久化锁页上下文（`PipelineWorkspace`）**：每次搜索仅初始化一次双非阻塞 CUDA 流与 `cudaHostAlloc` 锁页缓冲区（每批 `16,384` 颗汤），彻底消除旧版基线原型 `soup_cuda_baseline.cu` 中每批同步 `cudaMalloc`/`cudaFree` 与全量拷贝开销。
-2. **GPU 种子生成 + Stage A（`64×64` 单 Warp 负责 1 汤，每块 4 Warp）**：
-   - 严格先检查 2 格边界 `border` 再检查 `p2_eq`，与 CPU 语义完全一致；
-   - 在 `p2_eq && !border && gen >= 4` 时执行 **`p1 == p3` 奇偶相位判别**（修复了 `--gpu-baseline` 原型遗漏奇相位检查的缺陷）；
-   - 空汤（`empty_ok`）仅在 GPU 端原子累加 `empty_stage_a`，**0 字节 D2H 回传**（除非 `soup_idx < sample_count`）。
-3. **GPU Stage B（`128×128` 单 Block 负责 1 汤，128 线程/块）**：
-   - 直接接管 Stage A 晋升汤（或在 `eff_stage_a_max < 2` 时从 `gen = 0` 直接进入 Stage B），演化至 `min(max_gen, eff_stage_a_max + 768)`，每 64 代检测 `pop_hist` 周期性，并在 `max_gen` 为奇数时执行精确单步收尾；
-   - 仅回传压缩非零行区间 `[min_y .. max_y]`（`uint4` 行数据），并通过双缓冲流 `s ^ 1` 与 `cfg.threads` 个 CPU Stage B/C 工作线程（`load_128x128` + `extract_ash_128x128`）完全重叠执行。
+### 4.2 四级持久化工作窃取 GPU+CPU 混合管线（`--gpu` / `--backend gpu`）
+1. **持久化锁页双缓冲上下文（`PipelineWorkspace`）**：每次搜索仅初始化一次双非阻塞 CUDA 流与 `cudaHostAlloc` 锁页缓冲区（快速规则每批 `16,384` 颗汤，`Robdd3Lut` 每批 `1,024` 颗），使批次 `k` 的 GPU 演化与批次 `k - 1` 的多线程 CPU 收尾完全异步重叠。
+2. **Stage A（`64×64` 单 Warp 负责 1 汤，每块 4 Warp）**：
+   - 严格先检查 2 格边界 `border` 再检查 `p2_eq`，并在 `p2_eq && !border && gen >= 4` 时执行 **`p1 == p3` 奇偶相位判别**（修复了 `--gpu-baseline` 原型遗漏奇相位检查的缺陷）；
+   - 直接在共享内存中完成**精确 8 类常见灰烬 GPU 原位剥离**（方块、闪烁器、蜂巢、面包、小船、浴缸、帆船、池塘，经 `build_gpu_ash_strip_plan` 按当前规则合法性验证），被完全剥离或灭绝的空汤仅原子累加计数，实现 **0 字节 D2H 回传**。
+3. **Stage B（`128×128`，128 线程/块）与 Stage B2（`256×256`，256 线程/块）—— Warp-Shuffle 全寄存器驻留**：
+   - 将整张 `cur` 与 `p1` 网格常驻线程寄存器（每线程 1 行），通过 warp 内 `__shfl_up/down_sync` 与极小双缓冲 `s_halo`（`128 B` / `512 B`）交换上下行；将 `s_halo` 发布与乒乓 `atomicOr` 标志规约融合，使每 2 代的 `__syncthreads()` 同步屏障减半（由 4 次降至 2 次），并通过持久化工作窃取（`next_b` / `next_b2`）彻底消除长寿命玛士撒拉造成的尾波负载不均。
+   - **确定性多飞船边缘剥离与无缝 CPU 移交**：每 8 代剥离经 `build_gpu_ship_peel_table` 规则校验的向外飞船（`<= 6×6`，单汤至多 `24` 艘），并每 4 代执行光速象限射线净空校验。`128×128` 触边溢出时携带已剥离飞船晋升至 `256×256`；若 `128×128` 发生射线冲突中止，则将精确未剥离的 Stage A 快照（`n_peeled = 0`）无损晋升至更宽敞的 `256×256`；`B3/S23` 移交 CPU 时将已干净剥离的滑翔机直接注入 `FastSparseGrid24`，零近似且免重演。
+   - **32 槽 8 代步长 128 位网格哈希周期检测 + 最小人口相位寻优**：在 GPU 端直接捕获 `p > 2` 有限振荡器（覆盖 `p = 3, 4, 5, 6, 8, 10, 12, 14, 15, 16, 20, 24, 30, 32, ...`）并自动步进至单周期内人口最少的规范相位后移交。
+4. **Stage B3（`512×512`，128 线程/块，`max_gen <= 2048`）与四级 GPU 灰烬周期筛查器（`64² → 128² → 256² → 512²`）**：
+   - 半爆炸规则（`Robdd3Lut`，如 `B2e3-jnqr8/S234cijrty`）将 `256×256` 触边汤继续晋升至 `stage_b3_512_kernel`（100% 样本全程在 GPU 终结，CPU 模拟耗时为 `0.000s`），并将跨线程去重后的灰烬分量送入 `screen_ash_periods_cuda`（`ash_screen_64/128/256/512_kernel`，其中 `512²` 启用单调扩展活性包围盒跳过以大幅削减空区计算）。
+   - `ash_screen_64_kernel` 在 `t = 1` 原位精确认证周期 1 静物并直接走 `encode_wechsler`（跳过 CPU `SparseTileGrid` 模拟），同时沿 `64² → 128² → 256² → 512²` 逐级以与 CPU 逐比特一致的线性增长判定快速筛除 `PATHOLOGICAL` 病态分量。
 
 ---
 
@@ -116,9 +115,9 @@
 - **`--mode soup`**：在 `16×16`（或 `--size WxH`，`1 <= W, H <= 48`）区域生成 Catagolue `hashsoup` 或 `splitmix64` 伪随机汤（支持 `C1` 与 `D2_+1`、`D4_+1` 等对称群）。
 - **`--mode reaction`**：需通过 `--input <file.rle>` 指定活跃核心。在 `64×64` 上预演化活跃轨迹（上限 `min(max(screen_gen, 64), 256)` 代）并计算晕环膨胀并集，按指定对称性（`C1`、`D2_+1`、`D2_+2`、`C2_1`、`C2_2`、`C2_4`）遍历摆放 `--catalysts` 库或内置**规则动态过滤目录**（先用 `step(pat, rule) == pat` 筛选当前规则下合法的常见小静物，再补充系统性 `1..4`-格微扰团簇）。
 
-### 7.2 高召回 CPU / GPU 筛选管线（`gun_cuda.cu` + `gun_engine.cpp`）
-- CPU（`screen_single_64x64_cpu`）与 GPU（`gun_stage_a_kernel` `64×64` + `gun_stage_b_kernel` `128×128`）在 `screen_gen`（默认 `512`）步内**仅剔除已灭绝（`pop == 0`）或严格界内周期 $\le 2$ 稳定（`p2_eq && !border`）的平凡候选**；所有在 `screen_gen` 仍活跃或触及 `128×128` 边界的候选均送交多线程 CPU `extract_and_verify_gun` 精确提取验证，确保 **100% 召回率**与 CPU/GPU 结果完全一致。
-- 最终输出按 `(source_index, apgcode)` 确定性排序并按规范 `apgcode` 去重。
+### 7.2 高召回三级 GPU / CPU 筛选管线（`gun_cuda.cu` + `gun_engine.cpp`）
+- CPU（`screen_single_64x64_cpu`）在 `64×64` 上演化至 `screen_gen`（默认 `512`）进行筛选；GPU 筛选器（`gun_cuda.cu`）则运行**三级 `64² → 128² → 256²` 持久化管线**（`gun_stage_a_kernel`、`gun_stage_b_kernel`、`gun_stage_b2_256_kernel`），结合精确 128 位网格哈希周期检测与保守边缘飞船剥离/活性判定，在设备端**额外剔除 30x–55x 的非枪假阳性**（灭绝、`p <= 2` 与 `p > 2` 有限周期及有限爆炸稳定态），同时保证 **100% 召回率**与 CPU **完全一致的最终验证枪集合**。
+- 筛出的候选直接交由多线程 CPU `extract_and_verify_gun` 精确提取验证，最终输出按 `(source_index, apgcode)` 确定性排序并按规范 `apgcode` 去重。
 
 ### 7.3 零误报 3 周期与向外多飞船无碰撞校验不变量
 每条产出的枪记录（以及 `golx verify --gun` 与 `tests/verify_results.py --mode gun`）均严格强制执行以下数学校验：

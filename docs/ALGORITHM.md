@@ -55,16 +55,12 @@ All headers in `include/golx/cuda/*.hpp` (`gpu_rule_plan.hpp`, `soup_cuda.hpp`, 
 `build_gpu_rule_plan()` (`src/cuda/gpu_rule_plan.cpp`) translates `CompiledRule` into a compact, 4-byte-aligned device struct `GpuRulePlan` covering all rule tiers (`GpuRuleTier`):
 - **`B3S23Fast`**: Hardware PTX `lop3.b32` 3:2 carry-save adder (`eval_b3s23_word`), zero shared-memory register file needed.
 - **`TotalisticBS`**: 8-neighbor CSA `(s3, s2, s1, s0)` + branchless 8-bit `birth_mask`/`surv_mask` `lop3` mux (`eval_totalistic_word`), zero shared-memory register file needed.
-- **`IntPatch` & `Robdd3Lut`**: Compiles `CompiledRule::exec_ops()` (up to `kMaxGpuOps = 256`, `kMaxGpuRegs = 32` where `0..8` hold `se..nw, c` and `9..31` hold temporaries) into `GpuLut3Op` sequences executed via uniform `eval_lop3_switch(op.imm8, a, b, c)` -> PTX `lop3.b32`.
+- **`IntPatch` & `Robdd3Lut`**: Compiles `CompiledRule::exec_ops()` (up to `kMaxGpuOps = 256`, `kMaxGpuRegs = 32` where `0..8` hold `se..nw, c` and `9..31` hold temporaries) into `GpuLut3Op` sequences executed via a compact `__noinline__` stride-specialized evaluator (`eval_ops_word_dyn_t<128|256>`) with an `0xCA` MUX fast path and complete inline hardware `lop3.b32` coverage across all common ROBDD/INT opcodes (plus a branchless 7-`lop3` fallback for arbitrary `imm8`) and word/row-level zero skipping when `lut[0] == 0`.
 - **`Lut512Fallback`**: Activated automatically if `exec_ops.size() > 256` or `exec_num_regs > 32`, evaluating directly from `plan.lut_words[16]` (512-bit truth table) with zero local-memory spill.
 
 ### 3.2 Zero-Spill, Bank-Conflict-Free Device Execution (`gpu_kernels_common.cuh`)
-- **32-Bit SIMT Word Steppers**: All device grids operate on 32-bit `uint32_t` words (`uint2` per 64-cell row, `uint4` per 128-cell row) using `__funnelshift_r` / `__funnelshift_l` horizontal boundary carries and warp shuffles (`__shfl_up_sync` / `__shfl_down_sync`) in `64×64` kernels.
-- **Bank-Conflict-Free Shared-Memory Register File (`s_regs[32][128]`)**: Runtime-indexed thread-local arrays (`uint32_t regs[32]`) force `nvcc` to spill to off-chip local memory. Instead, `golx` fixes block size at **4 warps = 128 threads/block** and allocates:
-  ```cpp
-  __shared__ uint32_t s_regs[GpuRulePlan::kMaxGpuRegs][128]; // 16,384 bytes (16 KiB)
-  ```
-  Thread `tid = threadIdx.x` accesses `s_regs[reg][tid]`, hitting 32 distinct banks per warp (**0 bank conflicts**, **0 local-memory spills**). In `128×128` Stage B kernels, row halo exchange adds `s_plane[130][4]` (`2,080 B`), keeping static shared memory at `~18.0 KiB <= 32 KiB`.
+- **32-Bit SIMT Word Steppers**: All device grids operate on 32-bit `uint32_t` words (`uint2` per 64-cell row, `uint4` per 128-cell row, `2×uint4` per 256-cell row, streaming 16-word rows for `512×512`) using `__funnelshift_r` / `__funnelshift_l` horizontal boundary carries and warp shuffles (`__shfl_up_sync` / `__shfl_down_sync`).
+- **Dynamic Bank-Conflict-Free Shared-Memory Register File**: Runtime-indexed thread-local arrays (`uint32_t regs[32]`) force `nvcc` to spill to off-chip local memory. Instead, `golx` allocates exact per-rule dynamic shared memory `extern __shared__ uint32_t s_dyn_regs[]` sized to `plan.num_regs × blockDim.x × 4 B` (zero bytes on `B3S23Fast` and `TotalisticBS`!), configures `cudaSharedmemCarveoutMaxShared` (`100 KiB` shared memory / SM on Ada Lovelace `sm_89`) for `IntPatch`/`Robdd3Lut`, and indexes `base[reg * Stride]` (`base = s_dyn_regs + tid`, compile-time `Stride ∈ {128, 256}`) so every warp hits 32 distinct banks (**0 bank conflicts**, **0 local-memory spills**).
 - **GPU Multi-Block SHA-256 `hashsoup` & `splitmix64`**: `gpu_kernels_common.cuh` implements full multi-block FIPS 180-4 SHA-256 (`sha256_hashsoup_msg_dev`, handling arbitrary `prefix.size() + digits >= 56` byte boundaries) plus exact symmetry centering (`C1`, `D2_*`, `C2_*`, `D4_*`, `D8_*`, `10x10`, `D2_x`, `C2_2` `l_` prefix handling), falling back to host `hashsoup` upload only for exotic strip/inflated symmetries (`8x32`, `i*`, or prefix `> 1024` bytes).
 
 ---
@@ -76,15 +72,18 @@ All headers in `include/golx/cuda/*.hpp` (`gpu_rule_plan.hpp`, `soup_cuda.hpp`, 
 2. **Stage B — `FastSparseGrid24` / `FastSparseGrid48` / `SparseTileGrid`**: Evolves active or border-touching soups using AVX-512/AVX2 `Tile24` (`rim_wm` pre-wake and `glider_ray` clearance) and sparse dirty-tile tracking while keeping INT and `MAP` rules vectorized.
 3. **Stage C — Moore Halo Separation & `FastAshCache`**: Extracts Chebyshev `<= 2` components (with pseudo-object splitting), canonicalizes over only the D8 subgroup permitted by `RuleSpec::sym`, and resolves common ash in `~5 ns` via thread-local 2-way set-associative `FastAshCache`.
 
-### 4.2 Persistent Double-Buffered GPU+CPU Pipeline (`--gpu` / `--backend gpu`)
-1. **Persistent Pinned Workspace (`PipelineWorkspace`)**: Allocates 2 non-blocking CUDA streams and pinned host buffers (`cudaHostAlloc`) once per search (`16,384` soups/batch), eliminating per-batch `cudaMalloc`/`cudaMemcpy` overhead (compared to the legacy `--gpu-baseline` prototype in `soup_cuda_baseline.cu`).
-2. **GPU Seed Gen + Stage A (`64×64` Warp-Per-Soup, 4 Warps/Block)**:
-   - Checks `border` (2-cell outer margin) before `p2_eq`, matching CPU precedence identically.
-   - Evaluates the `p1 == p3` **odd-phase parity tie-break** when `p2_eq && !border && gen >= 4` (fixing a correctness gap present in `--gpu-baseline`).
-   - Empty soups (`empty_ok`) increment GPU atomic counter `empty_stage_a` with **0 bytes copied D2H** (unless `soup_idx < sample_count`).
-3. **GPU Stage B (`128×128` Block-Per-Soup, 128 Threads/Block)**:
-   - Directly continues soups promoted from Stage A (or starting at `gen = 0` when `eff_stage_a_max < 2`) up to `min(max_gen, eff_stage_a_max + 768)`, checking `border_128`, `p2_eq`, `pop_hist` periodicity every 64 gens, and exact single-step final parity when `max_gen` is odd.
-   - Compacts active row spans `[min_y .. max_y]` (`uint4` rows) and streams remaining non-empty/border soups asynchronously to `cfg.threads` CPU Stage B/C workers (`load_128x128` + `extract_ash_128x128`) overlapped with stream `s ^ 1`.
+### 4.2 4-Stage Persistent Work-Stealing GPU+CPU Pipeline (`--gpu` / `--backend gpu`)
+1. **Persistent Pinned Double-Buffered Workspace (`PipelineWorkspace`)**: Allocates 2 non-blocking CUDA streams and pinned host buffers (`cudaHostAlloc`) once per search (`16,384` soups/batch for fast tiers, `1,024` for `Robdd3Lut`), overlapping chunk `k` GPU evolution with chunk `k - 1` multi-threaded CPU finishing.
+2. **Stage A (`64×64` Warp-Per-Soup, 4 Warps/Block)**:
+   - Checks `border` (2-cell outer margin) before `p2_eq`, matching CPU precedence identically, and evaluates the `p1 == p3` **odd-phase parity tie-break** when `p2_eq && !border && gen >= 4` (fixing a correctness gap present in `--gpu-baseline`).
+   - Performs **GPU-side exact 8-shape ash stripping** (block, blinker, beehive, loaf, boat, tub, ship, pond — rule-validated via `build_gpu_ash_strip_plan`) directly in shared memory, turning fully-stripped or empty soups into zero-D2H atomic counters.
+3. **Stage B (`128×128`, 128t/Block) & Stage B2 (`256×256`, 256t/Block) — Warp-Shuffle Register-Resident**:
+   - Hold the entire `cur` and `p1` grids in registers (`1 row/thread`), exchanging north/south row neighbors via intra-warp `__shfl_up/down_sync` + tiny ping-pong `s_halo` (`128 B` / `512 B`), fusing `s_halo` publishing with ping-pong `atomicOr` loop flags to halve `__syncthreads()` barriers (`2` barriers per `2` gens), and using persistent work-stealing (`next_b` / `next_b2`) to eliminate heavy-tail straggler imbalance.
+   - **Deterministic Multi-Ship Rim Peeling & Seamless CPU Handoff**: Dynamically peels verified outward spaceships (`<= 6×6`, up to `24` per soup, rule-validated via `build_gpu_ship_peel_table`) with strict speed-of-light quadrant ray clearance every 4 gens. If a `128×128` soup overflows cleanly, it promotes to `256×256` carrying peeled ships; if `128×128` ray clearance aborts, it promotes the exact unpeeled Stage-A snapshot (`n_peeled = 0`) to `256×256` for 2× wider clearance; on `B3/S23` exit to CPU, cleanly peeled gliders export directly into `FastSparseGrid24` without re-simulation (zero approximation).
+   - **32-Slot 8-Gen 128-Bit Grid-Hash Periodicity + Min-Pop Phase Seek**: Detects `p > 2` bounded oscillators (`p = 3, 4, 5, 6, 8, 10, 12, 14, 15, 16, 20, 24, 30, 32, ...`) directly on GPU and seeks the minimum-population phase over one cycle before handoff.
+4. **Stage B3 (`512×512`, 128t/Block, `max_gen <= 2048`) & 4-Stage GPU Ash-Period Screener (`64² → 128² → 256² → 512²`)**:
+   - Semi-explosive rules (`Robdd3Lut`, e.g., `B2e3-jnqr8/S234cijrty`) promote `256×256` border overflows to `stage_b3_512_kernel` (finishing 100% of soups on-device with zero CPU simulation) and route deduplicated ash components to `screen_ash_periods_cuda` (`ash_screen_64/128/256/512_kernel` with monotonic active bounding-box skipping in `512²`).
+   - `ash_screen_64_kernel` directly certifies exact period-1 still lifes at `t = 1` (bypassing CPU `SparseTileGrid` simulation straight to `encode_wechsler`), while proving `PATHOLOGICAL` components across `64² → 128² → 256² → 512²` with bit-exact CPU linear-growth parity.
 
 ---
 
@@ -123,10 +122,9 @@ All headers in `include/golx/cuda/*.hpp` (`gpu_rule_plan.hpp`, `soup_cuda.hpp`, 
 - **`--mode soup`**: Generates `16×16` (or `--size WxH`, `1 <= W, H <= 48`) Catagolue `hashsoup` seeds or `splitmix64` PRNG soups across `C1` and symmetric groups (`D2_+1`, `D4_+1`, etc.).
 - **`--mode reaction`**: Requires `--input <file.rle>`. Simulates the active pattern up to `min(max(screen_gen, 64), 256)` generations on `64×64`, dilates its trajectory halo, and generates symmetry-constrained placements from either `--catalysts <lib.rle>` or a built-in **rule-filtered catalog** (standard small still-lifes filtered dynamically via `step(pat, rule) == pat` under the active rule + systematic `1..4`-cell cluster perturbations).
 
-### 7.2 High-Recall CPU & GPU Screening (`gun_cuda.cu` + `gun_engine.cpp`)
-- Both CPU (`screen_single_64x64_cpu`) and GPU (`gun_stage_a_kernel` `64×64` + `gun_stage_b_kernel` `128×128`) screen candidates up to `screen_gen` (`512` default) and **only discard** candidates proven dead (`pop == 0`) or bounded `p2_stable` inside the grid (`p2_eq && !border`).
-- Any candidate remaining active at `screen_gen` or touching the `128×128` border is forwarded to multi-threaded CPU `extract_and_verify_gun`, guaranteeing **100% recall** and exact deterministic parity between `--backend cpu` and `--backend gpu`.
-- Verified results are sorted deterministically by `(source_index, apgcode)` and deduplicated by canonical `apgcode`.
+### 7.2 High-Recall 3-Stage GPU & CPU Screening (`gun_cuda.cu` + `gun_engine.cpp`)
+- CPU (`screen_single_64x64_cpu`) screens candidates on `64×64` up to `screen_gen` (`512` default), while the GPU screener (`gun_cuda.cu`) runs a **3-stage `64² → 128² → 256²` persistent pipeline** (`gun_stage_a_kernel`, `gun_stage_b_kernel`, `gun_stage_b2_256_kernel`) with exact 128-bit grid-hash periodicity detection and conservative rim ship-peeling / activity pruning that discards dead, bounded periodic (`p <= 2` and `p > 2`), and non-gun finite-explosion false positives **30x–55x more aggressively** on-device while preserving **100% recall** and **exact verified gun-set parity** with CPU.
+- Surviving candidates are forwarded directly to multi-threaded CPU `extract_and_verify_gun`; verified results are sorted deterministically by `(source_index, apgcode)` and deduplicated by canonical `apgcode`.
 
 ### 7.3 Zero-False-Positive 3-Cycle & Outward Multi-Ship Verification Invariant
 Every emitted gun (and every `golx verify --gun` / `tests/verify_results.py --mode gun` check) enforces the exact mathematical specification:

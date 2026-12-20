@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -12,7 +13,7 @@ namespace golx::cuda {
 
 struct CudaGunCandidateHit {
     uint64_t source_index = 0;
-    uint8_t reason_flags = 0;  // bit 0: active at screen_gen, bit 1: border_128, bit 2: core_growth
+    uint8_t reason_flags = 0;  // bit 0: active at horizon, bit 1: border_256, bit 2: core_growth
 };
 
 struct CudaGunSoupRequest {
@@ -26,21 +27,35 @@ struct CudaGunSoupRequest {
     int height = 16;
     int density_pct = 50;
     int screen_gen = 512;
+    int max_gen = 0;  // 0 => fallback to screen_gen
     int min_period = 4;
     int max_period = 256;
     const std::vector<SoupSeed>* host_seeds_fallback = nullptr;
+    const GpuShipPeelTable* ship_table = nullptr;
 };
 
 bool screen_guns_soup_cuda(const GpuRulePlan& plan,
                            const CudaGunSoupRequest& req,
                            std::vector<CudaGunCandidateHit>& hits);
 
+bool screen_guns_reaction_cuda_ptr(const GpuRulePlan& plan,
+                                   const std::array<uint64_t, 64>* seeds,
+                                   size_t count,
+                                   int screen_gen,
+                                   int max_gen,
+                                   int min_period,
+                                   int max_period,
+                                   const GpuShipPeelTable* ship_table,
+                                   std::vector<uint8_t>& out_hit_flags);
+
 bool screen_guns_reaction_cuda(const GpuRulePlan& plan,
                                const std::vector<std::array<uint64_t, 64>>& seeds,
                                int screen_gen,
                                int min_period,
                                int max_period,
-                               std::vector<uint8_t>& out_hit_flags);
+                               std::vector<uint8_t>& out_hit_flags,
+                               int max_gen = 0,
+                               const GpuShipPeelTable* ship_table = nullptr);
 
 #ifndef GOLX_HAS_CUDA
 inline bool screen_guns_soup_cuda(const GpuRulePlan&,
@@ -49,12 +64,26 @@ inline bool screen_guns_soup_cuda(const GpuRulePlan&,
     return false;
 }
 
+inline bool screen_guns_reaction_cuda_ptr(const GpuRulePlan&,
+                                          const std::array<uint64_t, 64>*,
+                                          size_t,
+                                          int,
+                                          int,
+                                          int,
+                                          int,
+                                          const GpuShipPeelTable*,
+                                          std::vector<uint8_t>&) {
+    return false;
+}
+
 inline bool screen_guns_reaction_cuda(const GpuRulePlan&,
                                       const std::vector<std::array<uint64_t, 64>>&,
                                       int,
                                       int,
                                       int,
-                                      std::vector<uint8_t>&) {
+                                      std::vector<uint8_t>&,
+                                      int,
+                                      const GpuShipPeelTable*) {
     return false;
 }
 #endif

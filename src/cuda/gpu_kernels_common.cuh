@@ -20,50 +20,92 @@ __device__ __forceinline__ uint32_t lop3(uint32_t a, uint32_t b, uint32_t c) {
     return d;
 }
 
-#define GOLX_CUDA_CASE16(BASE)                                                     \
-    case (BASE) + 0x0: return lop3<(BASE) + 0x0>(a, b, c);                         \
-    case (BASE) + 0x1: return lop3<(BASE) + 0x1>(a, b, c);                         \
-    case (BASE) + 0x2: return lop3<(BASE) + 0x2>(a, b, c);                         \
-    case (BASE) + 0x3: return lop3<(BASE) + 0x3>(a, b, c);                         \
-    case (BASE) + 0x4: return lop3<(BASE) + 0x4>(a, b, c);                         \
-    case (BASE) + 0x5: return lop3<(BASE) + 0x5>(a, b, c);                         \
-    case (BASE) + 0x6: return lop3<(BASE) + 0x6>(a, b, c);                         \
-    case (BASE) + 0x7: return lop3<(BASE) + 0x7>(a, b, c);                         \
-    case (BASE) + 0x8: return lop3<(BASE) + 0x8>(a, b, c);                         \
-    case (BASE) + 0x9: return lop3<(BASE) + 0x9>(a, b, c);                         \
-    case (BASE) + 0xA: return lop3<(BASE) + 0xA>(a, b, c);                         \
-    case (BASE) + 0xB: return lop3<(BASE) + 0xB>(a, b, c);                         \
-    case (BASE) + 0xC: return lop3<(BASE) + 0xC>(a, b, c);                         \
-    case (BASE) + 0xD: return lop3<(BASE) + 0xD>(a, b, c);                         \
-    case (BASE) + 0xE: return lop3<(BASE) + 0xE>(a, b, c);                         \
-    case (BASE) + 0xF: return lop3<(BASE) + 0xF>(a, b, c);
-
-static __device__ __noinline__ uint32_t eval_lop3_switch(uint8_t imm8,
-                                                         uint32_t a,
-                                                         uint32_t b,
-                                                         uint32_t c) {
+// Fast inline 3-LUT evaluator: single-cycle hardware lop3 for common ROBDD/INT
+// opcodes + branchless 7-lop3 inline fallback for arbitrary imm8 (zero call overhead).
+// Note: imm8 is uniform across all threads in a warp, so the switch has zero divergence.
+__device__ __forceinline__ uint32_t eval_lop3_fast(uint8_t imm8,
+                                                   uint32_t a,
+                                                   uint32_t b,
+                                                   uint32_t c) {
+    if (imm8 == 0xCAu) return lop3<0xCA>(a, b, c);
     switch (imm8) {
-        GOLX_CUDA_CASE16(0x00)
-        GOLX_CUDA_CASE16(0x10)
-        GOLX_CUDA_CASE16(0x20)
-        GOLX_CUDA_CASE16(0x30)
-        GOLX_CUDA_CASE16(0x40)
-        GOLX_CUDA_CASE16(0x50)
-        GOLX_CUDA_CASE16(0x60)
-        GOLX_CUDA_CASE16(0x70)
-        GOLX_CUDA_CASE16(0x80)
-        GOLX_CUDA_CASE16(0x90)
-        GOLX_CUDA_CASE16(0xA0)
-        GOLX_CUDA_CASE16(0xB0)
-        GOLX_CUDA_CASE16(0xC0)
-        GOLX_CUDA_CASE16(0xD0)
-        GOLX_CUDA_CASE16(0xE0)
-        GOLX_CUDA_CASE16(0xF0)
+        case 0x00: return 0u;
+        case 0xFF: return 0xFFFFFFFFu;
+        case 0xAC: return lop3<0xAC>(a, b, c);
+        case 0xE8: return lop3<0xE8>(a, b, c);
+        case 0x96: return lop3<0x96>(a, b, c);
+        case 0x80: return lop3<0x80>(a, b, c);
+        case 0xFE: return lop3<0xFE>(a, b, c);
+        case 0xC0: return lop3<0xC0>(a, b, c);
+        case 0xFC: return lop3<0xFC>(a, b, c);
+        case 0x0C: return lop3<0x0C>(a, b, c);
+        case 0xCF: return lop3<0xCF>(a, b, c);
+        case 0xA0: return lop3<0xA0>(a, b, c);
+        case 0xFA: return lop3<0xFA>(a, b, c);
+        case 0x88: return lop3<0x88>(a, b, c);
+        case 0xEE: return lop3<0xEE>(a, b, c);
+        case 0xF0: return a;
+        case 0x0F: return ~a;
+        case 0xCC: return b;
+        case 0x33: return ~b;
+        case 0xAA: return c;
+        case 0x55: return ~c;
+        case 0x01: return lop3<0x01>(a, b, c);
+        case 0x02: return lop3<0x02>(a, b, c);
+        case 0x03: return lop3<0x03>(a, b, c);
+        case 0x04: return lop3<0x04>(a, b, c);
+        case 0x06: return lop3<0x06>(a, b, c);
+        case 0x07: return lop3<0x07>(a, b, c);
+        case 0x08: return lop3<0x08>(a, b, c);
+        case 0x10: return lop3<0x10>(a, b, c);
+        case 0x17: return lop3<0x17>(a, b, c);
+        case 0x18: return lop3<0x18>(a, b, c);
+        case 0x20: return lop3<0x20>(a, b, c);
+        case 0x37: return lop3<0x37>(a, b, c);
+        case 0x3C: return lop3<0x3C>(a, b, c);
+        case 0x3F: return lop3<0x3F>(a, b, c);
+        case 0x40: return lop3<0x40>(a, b, c);
+        case 0x57: return lop3<0x57>(a, b, c);
+        case 0x5A: return lop3<0x5A>(a, b, c);
+        case 0x60: return lop3<0x60>(a, b, c);
+        case 0x66: return lop3<0x66>(a, b, c);
+        case 0x68: return lop3<0x68>(a, b, c);
+        case 0x6A: return lop3<0x6A>(a, b, c);
+        case 0x7E: return lop3<0x7E>(a, b, c);
+        case 0xA8: return lop3<0xA8>(a, b, c);
+        case 0xB8: return lop3<0xB8>(a, b, c);
+        case 0xCE: return lop3<0xCE>(a, b, c);
+        case 0xD8: return lop3<0xD8>(a, b, c);
+        case 0xE2: return lop3<0xE2>(a, b, c);
+        case 0xEA: return lop3<0xEA>(a, b, c);
+        case 0xEC: return lop3<0xEC>(a, b, c);
+        case 0xF8: return lop3<0xF8>(a, b, c);
+        default: {
+            const uint32_t m0 = (imm8 & 0x01u) ? 0xFFFFFFFFu : 0u;
+            const uint32_t m1 = (imm8 & 0x02u) ? 0xFFFFFFFFu : 0u;
+            const uint32_t m2 = (imm8 & 0x04u) ? 0xFFFFFFFFu : 0u;
+            const uint32_t m3 = (imm8 & 0x08u) ? 0xFFFFFFFFu : 0u;
+            const uint32_t m4 = (imm8 & 0x10u) ? 0xFFFFFFFFu : 0u;
+            const uint32_t m5 = (imm8 & 0x20u) ? 0xFFFFFFFFu : 0u;
+            const uint32_t m6 = (imm8 & 0x40u) ? 0xFFFFFFFFu : 0u;
+            const uint32_t m7 = (imm8 & 0x80u) ? 0xFFFFFFFFu : 0u;
+            const uint32_t lo0 = lop3<0xCA>(c, m1, m0);
+            const uint32_t lo1 = lop3<0xCA>(c, m3, m2);
+            const uint32_t hi0 = lop3<0xCA>(c, m5, m4);
+            const uint32_t hi1 = lop3<0xCA>(c, m7, m6);
+            const uint32_t lo = lop3<0xCA>(b, lo1, lo0);
+            const uint32_t hi = lop3<0xCA>(b, hi1, hi0);
+            return lop3<0xCA>(a, hi, lo);
+        }
     }
-    return 0u;
 }
 
-#undef GOLX_CUDA_CASE16
+__device__ __forceinline__ uint32_t eval_lop3_switch(uint8_t imm8,
+                                                     uint32_t a,
+                                                     uint32_t b,
+                                                     uint32_t c) {
+    return eval_lop3_fast(imm8, a, b, c);
+}
 
 __device__ __forceinline__ uint32_t eval_b3s23_from_hshc(uint32_t c,
                                                          uint32_t hsn,
@@ -156,6 +198,54 @@ __device__ __forceinline__ uint32_t eval_totalistic_word(uint32_t birth_mask,
     return eval_totalistic_from_hshc(birth_mask, surv_mask, c, w, e, hsn, hss, hcn, hcs);
 }
 
+static constexpr uint32_t kFastRegCount = 0u;
+
+template <uint32_t Stride>
+static __device__ __noinline__ uint32_t eval_ops_word_dyn_t(
+    const GpuRulePlan& plan,
+    uint32_t* __restrict__ s_regs,
+    uint32_t tid,
+    uint32_t se, uint32_t s, uint32_t sw,
+    uint32_t e,  uint32_t w,
+    uint32_t ne, uint32_t n, uint32_t nw,
+    uint32_t c) {
+    uint32_t* __restrict__ base = s_regs + tid;
+    base[0u * Stride] = se;
+    base[1u * Stride] = s;
+    base[2u * Stride] = sw;
+    base[3u * Stride] = e;
+    base[4u * Stride] = w;
+    base[5u * Stride] = ne;
+    base[6u * Stride] = n;
+    base[7u * Stride] = nw;
+    base[8u * Stride] = c;
+
+    const uint16_t nops = plan.num_ops;
+    for (uint16_t i = 0; i < nops; ++i) {
+        const GpuLut3Op op = plan.ops[i];
+        const uint32_t va = base[static_cast<uint32_t>(op.a) * Stride];
+        const uint32_t vb = base[static_cast<uint32_t>(op.b) * Stride];
+        const uint32_t vc = base[static_cast<uint32_t>(op.c) * Stride];
+        base[static_cast<uint32_t>(op.dst) * Stride] = eval_lop3_fast(op.imm8, va, vb, vc);
+    }
+    return base[static_cast<uint32_t>(plan.out_reg) * Stride];
+}
+
+__device__ __forceinline__ uint32_t eval_ops_word_dyn(
+    const GpuRulePlan& plan,
+    uint32_t* __restrict__ s_regs,
+    uint32_t stride,
+    uint32_t tid,
+    uint32_t se, uint32_t s, uint32_t sw,
+    uint32_t e,  uint32_t w,
+    uint32_t ne, uint32_t n, uint32_t nw,
+    uint32_t c) {
+    if (stride == 256u) {
+        return eval_ops_word_dyn_t<256u>(plan, s_regs, tid, se, s, sw, e, w, ne, n, nw, c);
+    }
+    return eval_ops_word_dyn_t<128u>(plan, s_regs, tid, se, s, sw, e, w, ne, n, nw, c);
+}
+
 __device__ __forceinline__ uint32_t eval_ops_word_shmem(
     const GpuRulePlan& plan,
     uint32_t (&s_regs)[GpuRulePlan::kMaxGpuRegs][128],
@@ -164,24 +254,83 @@ __device__ __forceinline__ uint32_t eval_ops_word_shmem(
     uint32_t e,  uint32_t w,
     uint32_t ne, uint32_t n, uint32_t nw,
     uint32_t c) {
-    s_regs[0][tid] = se;
-    s_regs[1][tid] = s;
-    s_regs[2][tid] = sw;
-    s_regs[3][tid] = e;
-    s_regs[4][tid] = w;
-    s_regs[5][tid] = ne;
-    s_regs[6][tid] = n;
-    s_regs[7][tid] = nw;
-    s_regs[8][tid] = c;
+    return eval_ops_word_dyn(plan, &s_regs[0][0], 128u, tid, se, s, sw, e, w, ne, n, nw, c);
+}
 
-    for (uint16_t i = 0; i < plan.num_ops; ++i) {
-        const GpuLut3Op op = plan.ops[i];
-        const uint32_t va = s_regs[op.a][tid];
-        const uint32_t vb = s_regs[op.b][tid];
-        const uint32_t vc = s_regs[op.c][tid];
-        s_regs[op.dst][tid] = eval_lop3_switch(op.imm8, va, vb, vc);
-    }
-    return s_regs[plan.out_reg][tid];
+// =============================================================================
+// Horizontal-First B3/S23 Helpers (reuses horizontal half-adder across rows!)
+// =============================================================================
+
+__device__ __forceinline__ void row64_hshc(uint2 r, uint2& hs, uint2& hc) {
+    const uint32_t wx = r.x << 1;
+    const uint32_t ex = __funnelshift_r(r.x, r.y, 1);
+    hs.x = lop3<0x96>(wx, r.x, ex);
+    hc.x = lop3<0xE8>(wx, r.x, ex);
+
+    const uint32_t wy = __funnelshift_l(r.x, r.y, 1);
+    const uint32_t ey = r.y >> 1;
+    hs.y = lop3<0x96>(wy, r.y, ey);
+    hc.y = lop3<0xE8>(wy, r.y, ey);
+}
+
+__device__ __forceinline__ uint2 eval_b3s23_row64_from_hshc(
+    uint2 rc, uint2 hsn, uint2 hsc, uint2 hss, uint2 hcn, uint2 hcc, uint2 hcs) {
+    return make_uint2(
+        eval_b3s23_from_hshc(rc.x, hsn.x, hsc.x, hss.x, hcn.x, hcc.x, hcs.x),
+        eval_b3s23_from_hshc(rc.y, hsn.y, hsc.y, hss.y, hcn.y, hcc.y, hcs.y));
+}
+
+__device__ __forceinline__ void row128_hshc(uint4 r, uint4& hs, uint4& hc) {
+    const uint32_t wx = r.x << 1;
+    const uint32_t ex = __funnelshift_r(r.x, r.y, 1);
+    hs.x = lop3<0x96>(wx, r.x, ex);
+    hc.x = lop3<0xE8>(wx, r.x, ex);
+
+    const uint32_t wy = __funnelshift_l(r.x, r.y, 1);
+    const uint32_t ey = __funnelshift_r(r.y, r.z, 1);
+    hs.y = lop3<0x96>(wy, r.y, ey);
+    hc.y = lop3<0xE8>(wy, r.y, ey);
+
+    const uint32_t wz = __funnelshift_l(r.y, r.z, 1);
+    const uint32_t ez = __funnelshift_r(r.z, r.w, 1);
+    hs.z = lop3<0x96>(wz, r.z, ez);
+    hc.z = lop3<0xE8>(wz, r.z, ez);
+
+    const uint32_t ww = __funnelshift_l(r.z, r.w, 1);
+    const uint32_t ew = r.w >> 1;
+    hs.w = lop3<0x96>(ww, r.w, ew);
+    hc.w = lop3<0xE8>(ww, r.w, ew);
+}
+
+__device__ __forceinline__ uint4 eval_b3s23_row128_from_hshc(
+    uint4 rc, uint4 hsn, uint4 hsc, uint4 hss, uint4 hcn, uint4 hcc, uint4 hcs) {
+    return make_uint4(
+        eval_b3s23_from_hshc(rc.x, hsn.x, hsc.x, hss.x, hcn.x, hcc.x, hcs.x),
+        eval_b3s23_from_hshc(rc.y, hsn.y, hsc.y, hss.y, hcn.y, hcc.y, hcs.y),
+        eval_b3s23_from_hshc(rc.z, hsn.z, hsc.z, hss.z, hcn.z, hcc.z, hcs.z),
+        eval_b3s23_from_hshc(rc.w, hsn.w, hsc.w, hss.w, hcn.w, hcc.w, hcs.w));
+}
+
+__device__ __forceinline__ void row256_hshc(uint4 lo, uint4 hi,
+                                            uint4& hs_lo, uint4& hc_lo,
+                                            uint4& hs_hi, uint4& hc_hi) {
+    const uint32_t wx0 = lo.x << 1,                       ex0 = __funnelshift_r(lo.x, lo.y, 1);
+    const uint32_t wx1 = __funnelshift_l(lo.x, lo.y, 1),  ex1 = __funnelshift_r(lo.y, lo.z, 1);
+    const uint32_t wx2 = __funnelshift_l(lo.y, lo.z, 1),  ex2 = __funnelshift_r(lo.z, lo.w, 1);
+    const uint32_t wx3 = __funnelshift_l(lo.z, lo.w, 1),  ex3 = __funnelshift_r(lo.w, hi.x, 1);
+    hs_lo.x = lop3<0x96>(wx0, lo.x, ex0); hc_lo.x = lop3<0xE8>(wx0, lo.x, ex0);
+    hs_lo.y = lop3<0x96>(wx1, lo.y, ex1); hc_lo.y = lop3<0xE8>(wx1, lo.y, ex1);
+    hs_lo.z = lop3<0x96>(wx2, lo.z, ex2); hc_lo.z = lop3<0xE8>(wx2, lo.z, ex2);
+    hs_lo.w = lop3<0x96>(wx3, lo.w, ex3); hc_lo.w = lop3<0xE8>(wx3, lo.w, ex3);
+
+    const uint32_t wx4 = __funnelshift_l(lo.w, hi.x, 1),  ex4 = __funnelshift_r(hi.x, hi.y, 1);
+    const uint32_t wx5 = __funnelshift_l(hi.x, hi.y, 1),  ex5 = __funnelshift_r(hi.y, hi.z, 1);
+    const uint32_t wx6 = __funnelshift_l(hi.y, hi.z, 1),  ex6 = __funnelshift_r(hi.z, hi.w, 1);
+    const uint32_t wx7 = __funnelshift_l(hi.z, hi.w, 1),  ex7 = hi.w >> 1;
+    hs_hi.x = lop3<0x96>(wx4, hi.x, ex4); hc_hi.x = lop3<0xE8>(wx4, hi.x, ex4);
+    hs_hi.y = lop3<0x96>(wx5, hi.y, ex5); hc_hi.y = lop3<0xE8>(wx5, hi.y, ex5);
+    hs_hi.z = lop3<0x96>(wx6, hi.z, ex6); hc_hi.z = lop3<0xE8>(wx6, hi.z, ex6);
+    hs_hi.w = lop3<0x96>(wx7, hi.w, ex7); hc_hi.w = lop3<0xE8>(wx7, hi.w, ex7);
 }
 
 __device__ __forceinline__ uint32_t eval_lut512_word(const uint32_t lut_words[16],
@@ -206,6 +355,697 @@ __device__ __forceinline__ uint32_t eval_lut512_word(const uint32_t lut_words[16
         out |= (res << bit);
     }
     return out;
+}
+
+template <GpuRuleTier Tier>
+__device__ __forceinline__ uint32_t eval_rule_word_tier(
+    const GpuRulePlan& plan,
+    uint32_t* __restrict__ s_regs,
+    uint32_t stride,
+    uint32_t tid,
+    uint32_t se, uint32_t s, uint32_t sw,
+    uint32_t e,  uint32_t w,
+    uint32_t ne, uint32_t n, uint32_t nw,
+    uint32_t c) {
+    if constexpr (Tier == GpuRuleTier::B3S23Fast) {
+        return eval_b3s23_word(se, s, sw, e, w, ne, n, nw, c);
+    } else if constexpr (Tier == GpuRuleTier::TotalisticBS) {
+        return eval_totalistic_word(plan.birth_mask, plan.surv_mask,
+                                    se, s, sw, e, w, ne, n, nw, c);
+    } else if constexpr (Tier == GpuRuleTier::IntPatch) {
+        if (((plan.lut_words[0] & 1u) == 0u) &&
+            ((se | s | sw | e | w | ne | n | nw | c) == 0u)) {
+            return 0u;
+        }
+        const uint32_t base = eval_totalistic_word(plan.birth_mask, plan.surv_mask,
+                                                   se, s, sw, e, w, ne, n, nw, c);
+        const uint32_t patch = eval_ops_word_dyn(plan, s_regs, stride, tid,
+                                                 se, s, sw, e, w, ne, n, nw, c);
+        return base ^ patch;
+    } else if constexpr (Tier == GpuRuleTier::Robdd3Lut) {
+        if (((plan.lut_words[0] & 1u) == 0u) &&
+            ((se | s | sw | e | w | ne | n | nw | c) == 0u)) {
+            return 0u;
+        }
+        return eval_ops_word_dyn(plan, s_regs, stride, tid, se, s, sw, e, w, ne, n, nw, c);
+    } else {
+        if (((plan.lut_words[0] & 1u) == 0u) &&
+            ((se | s | sw | e | w | ne | n | nw | c) == 0u)) {
+            return 0u;
+        }
+        return eval_lut512_word(plan.lut_words, se, s, sw, e, w, ne, n, nw, c);
+    }
+}
+
+template <GpuRuleTier Tier>
+__device__ __forceinline__ uint2 eval_rule_row64_tier(
+    const GpuRulePlan& plan,
+    uint32_t* __restrict__ s_regs,
+    uint32_t stride,
+    uint32_t tid,
+    uint2 rn, uint2 rc, uint2 rs) {
+    if (((plan.lut_words[0] & 1u) == 0u) &&
+        ((rn.x | rn.y | rc.x | rc.y | rs.x | rs.y) == 0u)) {
+        return make_uint2(0u, 0u);
+    }
+    uint2 out;
+    out.x = eval_rule_word_tier<Tier>(
+        plan, s_regs, stride, tid,
+        __funnelshift_r(rs.x, rs.y, 1), rs.x, rs.x << 1,
+        __funnelshift_r(rc.x, rc.y, 1), rc.x << 1,
+        __funnelshift_r(rn.x, rn.y, 1), rn.x, rn.x << 1,
+        rc.x);
+    out.y = eval_rule_word_tier<Tier>(
+        plan, s_regs, stride, tid,
+        rs.y >> 1, rs.y, __funnelshift_l(rs.x, rs.y, 1),
+        rc.y >> 1, __funnelshift_l(rc.x, rc.y, 1),
+        rn.y >> 1, rn.y, __funnelshift_l(rn.x, rn.y, 1),
+        rc.y);
+    return out;
+}
+
+template <GpuRuleTier Tier>
+__device__ __forceinline__ uint4 eval_rule_row128_tier(
+    const GpuRulePlan& plan,
+    uint32_t* __restrict__ s_regs,
+    uint32_t stride,
+    uint32_t tid,
+    uint4 rn, uint4 rc, uint4 rs) {
+    if ((rn.x | rn.y | rn.z | rn.w | rc.x | rc.y | rc.z | rc.w | rs.x | rs.y | rs.z | rs.w) == 0u) {
+        return make_uint4(0u, 0u, 0u, 0u);
+    }
+    uint4 out;
+    out.x = eval_rule_word_tier<Tier>(
+        plan, s_regs, stride, tid,
+        __funnelshift_r(rs.x, rs.y, 1), rs.x, rs.x << 1,
+        __funnelshift_r(rc.x, rc.y, 1), rc.x << 1,
+        __funnelshift_r(rn.x, rn.y, 1), rn.x, rn.x << 1,
+        rc.x);
+    out.y = eval_rule_word_tier<Tier>(
+        plan, s_regs, stride, tid,
+        __funnelshift_r(rs.y, rs.z, 1), rs.y, __funnelshift_l(rs.x, rs.y, 1),
+        __funnelshift_r(rc.y, rc.z, 1), __funnelshift_l(rc.x, rc.y, 1),
+        __funnelshift_r(rn.y, rn.z, 1), rn.y, __funnelshift_l(rn.x, rn.y, 1),
+        rc.y);
+    out.z = eval_rule_word_tier<Tier>(
+        plan, s_regs, stride, tid,
+        __funnelshift_r(rs.z, rs.w, 1), rs.z, __funnelshift_l(rs.y, rs.z, 1),
+        __funnelshift_r(rc.z, rc.w, 1), __funnelshift_l(rc.y, rc.z, 1),
+        __funnelshift_r(rn.z, rn.w, 1), rn.z, __funnelshift_l(rn.y, rn.z, 1),
+        rc.z);
+    out.w = eval_rule_word_tier<Tier>(
+        plan, s_regs, stride, tid,
+        rs.w >> 1, rs.w, __funnelshift_l(rs.z, rs.w, 1),
+        rc.w >> 1, __funnelshift_l(rc.z, rc.w, 1),
+        rn.w >> 1, rn.w, __funnelshift_l(rn.z, rn.w, 1),
+        rc.w);
+    return out;
+}
+
+template <GpuRuleTier Tier>
+__device__ __forceinline__ void eval_rule_row256_tier(
+    const GpuRulePlan& plan,
+    uint32_t* __restrict__ s_regs,
+    uint32_t stride,
+    uint32_t tid,
+    const uint32_t rn[8],
+    const uint32_t rc[8],
+    const uint32_t rs[8],
+    uint32_t out[8]) {
+    #pragma unroll 2
+    for (int w = 0; w < 8; ++w) {
+        const uint32_t se = (w < 7) ? __funnelshift_r(rs[w], rs[w + 1], 1) : (rs[w] >> 1);
+        const uint32_t sw = (w > 0) ? __funnelshift_l(rs[w - 1], rs[w], 1) : (rs[w] << 1);
+        const uint32_t e  = (w < 7) ? __funnelshift_r(rc[w], rc[w + 1], 1) : (rc[w] >> 1);
+        const uint32_t wl = (w > 0) ? __funnelshift_l(rc[w - 1], rc[w], 1) : (rc[w] << 1);
+        const uint32_t ne = (w < 7) ? __funnelshift_r(rn[w], rn[w + 1], 1) : (rn[w] >> 1);
+        const uint32_t nw = (w > 0) ? __funnelshift_l(rn[w - 1], rn[w], 1) : (rn[w] << 1);
+        out[w] = eval_rule_word_tier<Tier>(plan, s_regs, stride, tid,
+                                           se, rs[w], sw, e, wl, ne, rn[w], nw, rc[w]);
+    }
+}
+
+template <GpuRuleTier Tier>
+__device__ __forceinline__ void eval_rule_row512_tier(
+    const GpuRulePlan& plan,
+    uint32_t* __restrict__ s_regs,
+    uint32_t stride,
+    uint32_t tid,
+    const uint32_t rn[16],
+    const uint32_t rc[16],
+    const uint32_t rs[16],
+    uint32_t out[16]) {
+    #pragma unroll 2
+    for (int w = 0; w < 16; ++w) {
+        const uint32_t se = (w < 15) ? __funnelshift_r(rs[w], rs[w + 1], 1) : (rs[w] >> 1);
+        const uint32_t sw = (w > 0) ? __funnelshift_l(rs[w - 1], rs[w], 1) : (rs[w] << 1);
+        const uint32_t e  = (w < 15) ? __funnelshift_r(rc[w], rc[w + 1], 1) : (rc[w] >> 1);
+        const uint32_t wl = (w > 0) ? __funnelshift_l(rc[w - 1], rc[w], 1) : (rc[w] << 1);
+        const uint32_t ne = (w < 15) ? __funnelshift_r(rn[w], rn[w + 1], 1) : (rn[w] >> 1);
+        const uint32_t nw = (w > 0) ? __funnelshift_l(rn[w - 1], rn[w], 1) : (rn[w] << 1);
+        out[w] = eval_rule_word_tier<Tier>(plan, s_regs, stride, tid,
+                                           se, rs[w], sw, e, wl, ne, rn[w], nw, rc[w]);
+    }
+}
+
+// Zero-stack streaming row evaluator for W_WORDS = 8 (256x256) or 16 (512x512).
+// Eliminates all local-memory uint32_t[8]/[16] stack arrays, skips all-zero 3x3 words,
+// and fuses diff/or/col-border/edge-diff tracking in a single shared-memory/L2 pass.
+template <GpuRuleTier Tier, int W_WORDS>
+__device__ __forceinline__ void eval_row_stream_tier(
+    const GpuRulePlan& plan,
+    uint32_t* __restrict__ s_regs,
+    uint32_t stride,
+    uint32_t tid,
+    const uint32_t* __restrict__ rn,
+    const uint32_t* __restrict__ rc,
+    const uint32_t* __restrict__ rs,
+    uint32_t* __restrict__ dst,
+    uint32_t& out_diff,
+    uint32_t& out_or,
+    uint32_t& out_col_border,
+    uint32_t& out_edge_diff) {
+    uint32_t nl = 0u, nc = rn[0];
+    uint32_t cl = 0u, cc = rc[0];
+    uint32_t sl = 0u, sc = rs[0];
+    #pragma unroll 1
+    for (int w = 0; w < W_WORDS; ++w) {
+        const uint32_t nr = (w + 1 < W_WORDS) ? rn[w + 1] : 0u;
+        const uint32_t cr = (w + 1 < W_WORDS) ? rc[w + 1] : 0u;
+        const uint32_t sr = (w + 1 < W_WORDS) ? rs[w + 1] : 0u;
+
+        uint32_t nv = 0u;
+        if ((nl | nc | nr | cl | cc | cr | sl | sc | sr) != 0u) {
+            const uint32_t se = (w + 1 < W_WORDS) ? __funnelshift_r(sc, sr, 1) : (sc >> 1);
+            const uint32_t sw = (w > 0) ? __funnelshift_l(sl, sc, 1) : (sc << 1);
+            const uint32_t e  = (w + 1 < W_WORDS) ? __funnelshift_r(cc, cr, 1) : (cc >> 1);
+            const uint32_t wl = (w > 0) ? __funnelshift_l(cl, cc, 1) : (cc << 1);
+            const uint32_t ne = (w + 1 < W_WORDS) ? __funnelshift_r(nc, nr, 1) : (nc >> 1);
+            const uint32_t nw = (w > 0) ? __funnelshift_l(nl, nc, 1) : (nc << 1);
+            nv = eval_rule_word_tier<Tier>(plan, s_regs, stride, tid,
+                                           se, sc, sw, e, wl, ne, nc, nw, cc);
+        }
+        const uint32_t old_v = dst[w];
+        const uint32_t dv = nv ^ old_v;
+        out_diff |= dv;
+        out_or |= nv;
+        if (w == 0) {
+            out_col_border |= (nv & 0x00000003u);
+            out_edge_diff |= (dv & 0x0FFFFFF0u);
+        } else if (w == W_WORDS - 1) {
+            out_col_border |= (nv & 0xC0000000u);
+            out_edge_diff |= (dv & 0x0FFFFFF0u);
+        }
+        dst[w] = nv;
+
+        nl = nc; nc = nr;
+        cl = cc; cc = cr;
+        sl = sc; sc = sr;
+    }
+}
+
+// Register-resident 256-bit row evaluator (2 x uint4) with exact half-row zero skip.
+template <GpuRuleTier Tier>
+__device__ __forceinline__ void eval_rule_row256_regs_tier(
+    const GpuRulePlan& plan,
+    uint32_t* __restrict__ s_regs,
+    uint32_t stride,
+    uint32_t tid,
+    uint4 rn_lo, uint4 rn_hi,
+    uint4 rc_lo, uint4 rc_hi,
+    uint4 rs_lo, uint4 rs_hi,
+    uint4& out_lo, uint4& out_hi) {
+    const uint32_t lo_nz =
+        rn_lo.x | rn_lo.y | rn_lo.z | rn_lo.w |
+        rc_lo.x | rc_lo.y | rc_lo.z | rc_lo.w |
+        rs_lo.x | rs_lo.y | rs_lo.z | rs_lo.w |
+        ((rn_hi.x | rc_hi.x | rs_hi.x) & 1u);
+    if (lo_nz == 0u) {
+        out_lo = make_uint4(0u, 0u, 0u, 0u);
+    } else {
+        out_lo.x = eval_rule_word_tier<Tier>(
+            plan, s_regs, stride, tid,
+            __funnelshift_r(rs_lo.x, rs_lo.y, 1), rs_lo.x, rs_lo.x << 1,
+            __funnelshift_r(rc_lo.x, rc_lo.y, 1), rc_lo.x << 1,
+            __funnelshift_r(rn_lo.x, rn_lo.y, 1), rn_lo.x, rn_lo.x << 1,
+            rc_lo.x);
+        out_lo.y = eval_rule_word_tier<Tier>(
+            plan, s_regs, stride, tid,
+            __funnelshift_r(rs_lo.y, rs_lo.z, 1), rs_lo.y, __funnelshift_l(rs_lo.x, rs_lo.y, 1),
+            __funnelshift_r(rc_lo.y, rc_lo.z, 1), __funnelshift_l(rc_lo.x, rc_lo.y, 1),
+            __funnelshift_r(rn_lo.y, rn_lo.z, 1), rn_lo.y, __funnelshift_l(rn_lo.x, rn_lo.y, 1),
+            rc_lo.y);
+        out_lo.z = eval_rule_word_tier<Tier>(
+            plan, s_regs, stride, tid,
+            __funnelshift_r(rs_lo.z, rs_lo.w, 1), rs_lo.z, __funnelshift_l(rs_lo.y, rs_lo.z, 1),
+            __funnelshift_r(rc_lo.z, rc_lo.w, 1), __funnelshift_l(rc_lo.y, rc_lo.z, 1),
+            __funnelshift_r(rn_lo.z, rn_lo.w, 1), rn_lo.z, __funnelshift_l(rn_lo.y, rn_lo.z, 1),
+            rc_lo.z);
+        out_lo.w = eval_rule_word_tier<Tier>(
+            plan, s_regs, stride, tid,
+            __funnelshift_r(rs_lo.w, rs_hi.x, 1), rs_lo.w, __funnelshift_l(rs_lo.z, rs_lo.w, 1),
+            __funnelshift_r(rc_lo.w, rc_hi.x, 1), __funnelshift_l(rc_lo.z, rc_lo.w, 1),
+            __funnelshift_r(rn_lo.w, rn_hi.x, 1), rn_lo.w, __funnelshift_l(rn_lo.z, rn_lo.w, 1),
+            rc_lo.w);
+    }
+
+    const uint32_t hi_nz =
+        rn_hi.x | rn_hi.y | rn_hi.z | rn_hi.w |
+        rc_hi.x | rc_hi.y | rc_hi.z | rc_hi.w |
+        rs_hi.x | rs_hi.y | rs_hi.z | rs_hi.w |
+        ((rn_lo.w | rc_lo.w | rs_lo.w) & 0x80000000u);
+    if (hi_nz == 0u) {
+        out_hi = make_uint4(0u, 0u, 0u, 0u);
+    } else {
+        out_hi.x = eval_rule_word_tier<Tier>(
+            plan, s_regs, stride, tid,
+            __funnelshift_r(rs_hi.x, rs_hi.y, 1), rs_hi.x, __funnelshift_l(rs_lo.w, rs_hi.x, 1),
+            __funnelshift_r(rc_hi.x, rc_hi.y, 1), __funnelshift_l(rc_lo.w, rc_hi.x, 1),
+            __funnelshift_r(rn_hi.x, rn_hi.y, 1), rn_hi.x, __funnelshift_l(rn_lo.w, rn_hi.x, 1),
+            rc_hi.x);
+        out_hi.y = eval_rule_word_tier<Tier>(
+            plan, s_regs, stride, tid,
+            __funnelshift_r(rs_hi.y, rs_hi.z, 1), rs_hi.y, __funnelshift_l(rs_hi.x, rs_hi.y, 1),
+            __funnelshift_r(rc_hi.y, rc_hi.z, 1), __funnelshift_l(rc_hi.x, rc_hi.y, 1),
+            __funnelshift_r(rn_hi.y, rn_hi.z, 1), rn_hi.y, __funnelshift_l(rn_hi.x, rn_hi.y, 1),
+            rc_hi.y);
+        out_hi.z = eval_rule_word_tier<Tier>(
+            plan, s_regs, stride, tid,
+            __funnelshift_r(rs_hi.z, rs_hi.w, 1), rs_hi.z, __funnelshift_l(rs_hi.y, rs_hi.z, 1),
+            __funnelshift_r(rc_hi.z, rc_hi.w, 1), __funnelshift_l(rc_hi.y, rc_hi.z, 1),
+            __funnelshift_r(rn_hi.z, rn_hi.w, 1), rn_hi.z, __funnelshift_l(rn_hi.y, rn_hi.z, 1),
+            rc_hi.z);
+        out_hi.w = eval_rule_word_tier<Tier>(
+            plan, s_regs, stride, tid,
+            rs_hi.w >> 1, rs_hi.w, __funnelshift_l(rs_hi.z, rs_hi.w, 1),
+            rc_hi.w >> 1, __funnelshift_l(rc_hi.z, rc_hi.w, 1),
+            rn_hi.w >> 1, rn_hi.w, __funnelshift_l(rn_hi.z, rn_hi.w, 1),
+            rc_hi.w);
+    }
+}
+
+// Single-pass streaming row evaluator for 512x512 ash screening: fuses popcount,
+// warp-reduced per-word OR mask, row_or, and col_border directly into the step
+// (zero stack frame, no 2nd global-memory read pass).
+template <GpuRuleTier Tier, int W_WORDS>
+__device__ __forceinline__ void eval_row_stream_stats_tier(
+    const GpuRulePlan& plan,
+    uint32_t* __restrict__ s_regs,
+    uint32_t stride,
+    uint32_t tid,
+    int lane,
+    int w_lo,
+    int w_hi,
+    const uint32_t* __restrict__ rn,
+    const uint32_t* __restrict__ rc,
+    const uint32_t* __restrict__ rs,
+    uint32_t* __restrict__ dst,
+    uint32_t& out_pop,
+    uint32_t& out_row_or,
+    uint32_t& out_col_border,
+    uint32_t* __restrict__ s_warp_or) {
+    uint32_t nl = (w_lo > 0) ? rn[w_lo - 1] : 0u;
+    uint32_t nc = rn[w_lo];
+    uint32_t cl = (w_lo > 0) ? rc[w_lo - 1] : 0u;
+    uint32_t cc = rc[w_lo];
+    uint32_t sl = (w_lo > 0) ? rs[w_lo - 1] : 0u;
+    uint32_t sc = rs[w_lo];
+    #pragma unroll 1
+    for (int w = w_lo; w <= w_hi; ++w) {
+        const uint32_t nr = (w + 1 < W_WORDS) ? rn[w + 1] : 0u;
+        const uint32_t cr = (w + 1 < W_WORDS) ? rc[w + 1] : 0u;
+        const uint32_t sr = (w + 1 < W_WORDS) ? rs[w + 1] : 0u;
+
+        uint32_t nv = 0u;
+        if ((nl | nc | nr | cl | cc | cr | sl | sc | sr) != 0u) {
+            const uint32_t se = (w + 1 < W_WORDS) ? __funnelshift_r(sc, sr, 1) : (sc >> 1);
+            const uint32_t sw = (w > 0) ? __funnelshift_l(sl, sc, 1) : (sc << 1);
+            const uint32_t e  = (w + 1 < W_WORDS) ? __funnelshift_r(cc, cr, 1) : (cc >> 1);
+            const uint32_t wl = (w > 0) ? __funnelshift_l(cl, cc, 1) : (cc << 1);
+            const uint32_t ne = (w + 1 < W_WORDS) ? __funnelshift_r(nc, nr, 1) : (nc >> 1);
+            const uint32_t nw = (w > 0) ? __funnelshift_l(nl, nc, 1) : (nc << 1);
+            nv = eval_rule_word_tier<Tier>(plan, s_regs, stride, tid,
+                                           se, sc, sw, e, wl, ne, nc, nw, cc);
+        }
+        dst[w] = nv;
+        if (nv != 0u) {
+            out_pop += static_cast<uint32_t>(__popc(nv));
+            out_row_or |= nv;
+            if (w == 0) out_col_border |= (nv & 0x00000003u);
+            else if (w == W_WORDS - 1) out_col_border |= (nv & 0xC0000000u);
+        }
+        if (__any_sync(0xFFFFFFFFu, nv != 0u)) {
+            uint32_t vor = nv;
+            #pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) {
+                vor |= __shfl_xor_sync(0xFFFFFFFFu, vor, off);
+            }
+            if (lane == 0) s_warp_or[w] |= vor;
+        }
+
+        nl = nc; nc = nr;
+        cl = cc; cc = cr;
+        sl = sc; sc = sr;
+    }
+}
+
+__device__ __forceinline__ void dilate5_u4_pair(uint4 lo, uint4 hi, uint4& dlo, uint4& dhi) {
+    const uint32_t r[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    uint32_t d[8];
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        const uint32_t cur = r[w];
+        const uint32_t l1 = (w > 0) ? __funnelshift_l(r[w - 1], cur, 1) : (cur << 1);
+        const uint32_t l2 = (w > 0) ? __funnelshift_l(r[w - 1], cur, 2) : (cur << 2);
+        const uint32_t r1 = (w < 7) ? __funnelshift_r(cur, r[w + 1], 1) : (cur >> 1);
+        const uint32_t r2 = (w < 7) ? __funnelshift_r(cur, r[w + 1], 2) : (cur >> 2);
+        d[w] = cur | l1 | l2 | r1 | r2;
+    }
+    dlo = make_uint4(d[0], d[1], d[2], d[3]);
+    dhi = make_uint4(d[4], d[5], d[6], d[7]);
+}
+
+__device__ __forceinline__ uint4 dilate5_u4(uint4 v) {
+    const uint32_t r[4] = {v.x, v.y, v.z, v.w};
+    uint32_t d[4];
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const uint32_t cur = r[w];
+        const uint32_t l1 = (w > 0) ? __funnelshift_l(r[w - 1], cur, 1) : (cur << 1);
+        const uint32_t l2 = (w > 0) ? __funnelshift_l(r[w - 1], cur, 2) : (cur << 2);
+        const uint32_t r1 = (w < 3) ? __funnelshift_r(cur, r[w + 1], 1) : (cur >> 1);
+        const uint32_t r2 = (w < 3) ? __funnelshift_r(cur, r[w + 1], 2) : (cur >> 2);
+        d[w] = cur | l1 | l2 | r1 | r2;
+    }
+    return make_uint4(d[0], d[1], d[2], d[3]);
+}
+
+// =============================================================================
+// Shared GPU Isolated Component Helpers (Ash Stripper <=4x4 & Rim Ship <=6x6)
+// =============================================================================
+
+template <int W_WORDS>
+__device__ __forceinline__ uint32_t extract_window16(const uint32_t* row, int x_start) {
+    constexpr int W_BITS = W_WORDS * 32;
+    if (x_start + 16 <= 0 || x_start >= W_BITS) return 0u;
+    const int wi = (x_start >= 0) ? (x_start >> 5) : -((-x_start + 31) >> 5);
+    const int bit_off = x_start - (wi << 5);
+    const uint32_t lo = (wi >= 0 && wi < W_WORDS) ? row[wi] : 0u;
+    const uint32_t hi = (wi + 1 >= 0 && wi + 1 < W_WORDS) ? row[wi + 1] : 0u;
+    const uint32_t combined = (bit_off == 0) ? lo : __funnelshift_r(lo, hi, static_cast<uint32_t>(bit_off));
+    return combined & 0xFFFFu;
+}
+
+template <int W_WORDS>
+__device__ __forceinline__ void clear_row_bits_atomic(uint32_t* row, int x0, uint32_t bits) {
+    if (bits == 0u) return;
+    const int wi = x0 >> 5;
+    const int bo = x0 & 31;
+    if (wi >= 0 && wi < W_WORDS) {
+        atomicAnd(&row[wi], ~(bits << bo));
+    }
+    if (bo > 24 && (wi + 1) >= 0 && (wi + 1) < W_WORDS) {
+        const uint32_t hi_bits = bits >> (32 - bo);
+        if (hi_bits != 0u) {
+            atomicAnd(&row[wi + 1], ~hi_bits);
+        }
+    }
+}
+
+// Compute 5-bit horizontal dilation (radius 2) of a W_WORDS-word row into dst[W_WORDS].
+template <int W_WORDS>
+__device__ __forceinline__ void dilate5_row(const uint32_t src[W_WORDS], uint32_t dst[W_WORDS]) {
+    #pragma unroll
+    for (int w = 0; w < W_WORDS; ++w) {
+        const uint32_t r = src[w];
+        const uint32_t l1 = (w > 0) ? __funnelshift_l(src[w - 1], r, 1) : (r << 1);
+        const uint32_t l2 = (w > 0) ? __funnelshift_l(src[w - 1], r, 2) : (r << 2);
+        const uint32_t r1 = (w + 1 < W_WORDS) ? __funnelshift_r(r, src[w + 1], 1) : (r >> 1);
+        const uint32_t r2 = (w + 1 < W_WORDS) ? __funnelshift_r(r, src[w + 1], 2) : (r >> 2);
+        dst[w] = r | l1 | l2 | r1 | r2;
+    }
+}
+
+// Given candidate top-left seed (sx, sy) in a shared-memory grid s_plane[H+2][W_WORDS]
+// (where row y is at s_plane[y + 1]), extracts an exact Moore-2 isolated component
+// fitting inside 4x4. Returns shape_id in [0..7] if matched & enabled, else -1.
+__device__ __forceinline__ int match_ash_4x4_mask16(uint16_t m16) {
+    switch (m16) {
+        case 0x0033u: return 0;  // block (2x2)
+        case 0x0007u:
+        case 0x0111u: return 1;  // blinker (3x1, 1x3)
+        case 0x0696u:
+        case 0x2552u: return 2;  // beehive (4x3, 3x4)
+        case 0x4A96u:
+        case 0x2596u:
+        case 0x69A4u:
+        case 0x6952u: return 3;  // loaf (4x4, 4 orientations)
+        case 0x0253u:
+        case 0x0256u:
+        case 0x0352u:
+        case 0x0652u: return 4;  // boat (3x3, 4 orientations)
+        case 0x0252u: return 5;  // tub (3x3)
+        case 0x0653u:
+        case 0x0356u: return 6;  // ship (3x3, 2 orientations)
+        case 0x6996u: return 7;  // pond (4x4)
+        default: return -1;
+    }
+}
+
+// Extracts an exact Moore-2 isolated component starting at top-most left-most seed (sx, sy)
+// inside a 12x8 window [sx-4..sx+7] x [sy-2..sy+5] from s_plane[H+2][W_WORDS].
+// Returns shape_id in [0..7] if matched & enabled (and populates out_x0, out_y0, out_rows4[4]).
+template <int H, int W_WORDS>
+__device__ __forceinline__ int try_match_isolated_ash4(
+    const uint32_t s_plane[][W_WORDS],
+    int sx,
+    int sy,
+    uint32_t enable_mask,
+    int& out_x0,
+    int& out_y0,
+    uint32_t out_rows4[4]) {
+    uint32_t win[8];
+    const int x_base = sx - 4;
+    #pragma unroll
+    for (int ry = 0; ry < 8; ++ry) {
+        const int gy = sy - 2 + ry;
+        if (gy >= 0 && gy < H) {
+            win[ry] = extract_window16<W_WORDS>(s_plane[gy + 1], x_base) & 0x0FFFu;
+        } else {
+            win[ry] = 0u;
+        }
+    }
+
+    uint32_t comp[8] = {0u, 0u, 1u << 4, 0u, 0u, 0u, 0u, 0u};
+    uint32_t front[8] = {0u, 0u, 1u << 4, 0u, 0u, 0u, 0u, 0u};
+    win[2] &= ~(1u << 4);
+
+    // Bounded Moore-2 flood fill (<= 5 iterations covers any <= 4x4 connected object)
+    #pragma unroll
+    for (int iter = 0; iter < 5; ++iter) {
+        uint32_t hd[8];
+        uint32_t any_f = 0u;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const uint32_t f = front[r];
+            any_f |= f;
+            hd[r] = (f | (f << 1) | (f << 2) | (f >> 1) | (f >> 2)) & 0x0FFFu;
+            front[r] = 0u;
+        }
+        if (any_f == 0u) break;
+
+        uint32_t new_any = 0u;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            uint32_t v = hd[r];
+            if (r >= 1) v |= hd[r - 1];
+            if (r >= 2) v |= hd[r - 2];
+            if (r + 1 < 8) v |= hd[r + 1];
+            if (r + 2 < 8) v |= hd[r + 2];
+            const uint32_t hit = v & win[r];
+            if (hit != 0u) {
+                front[r] = hit;
+                comp[r] |= hit;
+                win[r] ^= hit;
+                new_any |= hit;
+            }
+        }
+        if (new_any == 0u) break;
+    }
+
+    // If component touched window border (rows 0,1,6,7 or cols 0,1,10,11) or still has unfinished frontier, abort!
+    if ((comp[0] | comp[1] | comp[6] | comp[7]) != 0u) return -1;
+    uint32_t or_x = comp[2] | comp[3] | comp[4] | comp[5];
+    if ((or_x & 0x0C03u) != 0u) return -1;
+    // Also check if any cell in remaining win[] is within Moore-2 of comp[2..5] (handles >4x4 spillover)
+    {
+        uint32_t hd[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const uint32_t f = comp[r + 2];
+            hd[r] = (f | (f << 1) | (f << 2) | (f >> 1) | (f >> 2)) & 0x0FFFu;
+        }
+        uint32_t rem_touch = 0u;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            uint32_t v = 0u;
+            if (r >= 2 && r <= 5) v |= hd[r - 2];
+            if (r >= 1 && r <= 4) v |= hd[r - 1];
+            if (r >= 0 && r <= 3) v |= hd[r];
+            if (r >= 3 && r <= 6) v |= hd[r - 3];
+            if (r >= 4 && r <= 7) v |= hd[r - 4];
+            rem_touch |= (v & win[r]);
+        }
+        if (rem_touch != 0u) return -1;
+    }
+
+    // Enforce canonical uniqueness: (sx, sy) must be the top-most left-most live cell of comp!
+    // Since comp[0..1]==0 and comp[2] has bit 4 set, sy == min_y; verify bit 4 is LSB of comp[2]:
+    if ((comp[2] & 0x000Fu) != 0u) return -1;
+
+    const int lx0 = __ffs(static_cast<int>(or_x)) - 1;
+    const int lx1 = 31 - __clz(static_cast<int>(or_x));
+    const int w = lx1 - lx0 + 1;
+    if (w > 4) return -1;
+
+    const uint32_t r0 = (comp[2] >> lx0) & 0xFu;
+    const uint32_t r1 = (comp[3] >> lx0) & 0xFu;
+    const uint32_t r2 = (comp[4] >> lx0) & 0xFu;
+    const uint32_t r3 = (comp[5] >> lx0) & 0xFu;
+    const uint16_t m16 = static_cast<uint16_t>(r0 | (r1 << 4) | (r2 << 8) | (r3 << 12));
+    const int shape_id = match_ash_4x4_mask16(m16);
+    if (shape_id < 0 || ((enable_mask & (1u << shape_id)) == 0u)) return -1;
+
+    out_x0 = x_base + lx0;
+    out_y0 = sy;
+    out_rows4[0] = r0;
+    out_rows4[1] = r1;
+    out_rows4[2] = r2;
+    out_rows4[3] = r3;
+    return shape_id;
+}
+
+// Extracts an exact Moore-2 isolated component <= 6x6 starting at top-most left-most seed (sx, sy)
+// inside a 16x10 window [sx-7..sx+8] x [sy-2..sy+7] from s_plane[H+2][W_WORDS].
+// Matches against `ship_tbl`. Returns entry index in [0..num_entries-1] if matched, else -1.
+template <int H, int W_WORDS>
+__device__ __forceinline__ int try_match_isolated_ship6(
+    const uint32_t s_plane[][W_WORDS],
+    const GpuShipPeelTable& ship_tbl,
+    int sx,
+    int sy,
+    int& out_x0,
+    int& out_y0,
+    uint8_t& out_w,
+    uint8_t& out_h,
+    uint32_t out_rows6[6]) {
+    if (ship_tbl.num_entries == 0u) return -1;
+
+    uint32_t win[10];
+    const int x_base = sx - 7;
+    #pragma unroll
+    for (int ry = 0; ry < 10; ++ry) {
+        const int gy = sy - 2 + ry;
+        if (gy >= 0 && gy < H) {
+            win[ry] = extract_window16<W_WORDS>(s_plane[gy + 1], x_base);
+        } else {
+            win[ry] = 0u;
+        }
+    }
+
+    uint32_t comp[10] = {0u, 0u, 1u << 7, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    uint32_t front[10] = {0u, 0u, 1u << 7, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    win[2] &= ~(1u << 7);
+
+    #pragma unroll
+    for (int iter = 0; iter < 6; ++iter) {
+        uint32_t hd[10];
+        uint32_t any_f = 0u;
+        #pragma unroll
+        for (int r = 0; r < 10; ++r) {
+            const uint32_t f = front[r];
+            any_f |= f;
+            hd[r] = (f | (f << 1) | (f << 2) | (f >> 1) | (f >> 2)) & 0xFFFFu;
+            front[r] = 0u;
+        }
+        if (any_f == 0u) break;
+
+        uint32_t new_any = 0u;
+        #pragma unroll
+        for (int r = 0; r < 10; ++r) {
+            uint32_t v = hd[r];
+            if (r >= 1) v |= hd[r - 1];
+            if (r >= 2) v |= hd[r - 2];
+            if (r + 1 < 10) v |= hd[r + 1];
+            if (r + 2 < 10) v |= hd[r + 2];
+            const uint32_t hit = v & win[r];
+            if (hit != 0u) {
+                front[r] = hit;
+                comp[r] |= hit;
+                win[r] ^= hit;
+                new_any |= hit;
+            }
+        }
+        if (new_any == 0u) break;
+    }
+
+    if ((comp[0] | comp[1] | comp[8] | comp[9]) != 0u) return -1;
+    uint32_t or_x = comp[2] | comp[3] | comp[4] | comp[5] | comp[6] | comp[7];
+    if ((or_x & 0xC003u) != 0u) return -1;
+
+    // Verify zero remaining Moore-2 neighbor in win[]
+    {
+        uint32_t hd[6];
+        #pragma unroll
+        for (int r = 0; r < 6; ++r) {
+            const uint32_t f = comp[r + 2];
+            hd[r] = (f | (f << 1) | (f << 2) | (f >> 1) | (f >> 2)) & 0xFFFFu;
+        }
+        uint32_t rem_touch = 0u;
+        #pragma unroll
+        for (int r = 0; r < 10; ++r) {
+            uint32_t v = 0u;
+            #pragma unroll
+            for (int k = 0; k < 6; ++k) {
+                const int d = r - (k + 2);
+                if (d >= -2 && d <= 2) v |= hd[k];
+            }
+            rem_touch |= (v & win[r]);
+        }
+        if (rem_touch != 0u) return -1;
+    }
+
+    // Canonical uniqueness: bit 7 must be the left-most live cell in top row comp[2]
+    if ((comp[2] & 0x007Fu) != 0u) return -1;
+
+    const int lx0 = __ffs(static_cast<int>(or_x)) - 1;
+    const int lx1 = 31 - __clz(static_cast<int>(or_x));
+    const int w = lx1 - lx0 + 1;
+    if (w > 6) return -1;
+
+    int ly1 = 0;
+    uint64_t bb = 0ULL;
+    #pragma unroll
+    for (int r = 0; r < 6; ++r) {
+        const uint32_t row_b = (comp[r + 2] >> lx0) & 0x3Fu;
+        out_rows6[r] = row_b;
+        if (row_b != 0u) ly1 = r;
+        bb |= (static_cast<uint64_t>(row_b) << (r * 8));
+    }
+    const int h = ly1 + 1;
+
+    const uint32_t ne = ship_tbl.num_entries;
+    for (uint32_t i = 0; i < ne; ++i) {
+        const GpuShipEntry& e = ship_tbl.entries[i];
+        if (e.bb == bb && e.w == static_cast<uint8_t>(w) && e.h == static_cast<uint8_t>(h)) {
+            out_x0 = x_base + lx0;
+            out_y0 = sy;
+            out_w = e.w;
+            out_h = e.h;
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
 }
 
 __device__ __forceinline__ uint32_t eval_rule_word(

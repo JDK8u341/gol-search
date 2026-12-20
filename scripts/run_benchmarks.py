@@ -1456,7 +1456,6 @@ def _run_gun_gpu_case(
     parity_exact = (
         cpu_codes == gpu_codes
         and results_by_mode["cpu"]["tested"] == results_by_mode["gpu"]["tested"]
-        and results_by_mode["cpu"]["screened"] == results_by_mode["gpu"]["screened"]
     )
     if not parity_exact:
         raise RuntimeError(f"Gun CPU vs GPU parity mismatch on {case_id}!")

@@ -1719,8 +1719,10 @@ GunResult run_gun_search(const GunConfig& cfg,
     const int nthreads = std::max(1, cfg.threads);
     const bool try_gpu = (cfg.use_gpu && cuda::is_cuda_available());
     cuda::GpuRulePlan gpu_plan{};
+    cuda::GpuShipPeelTable gpu_ship_table{};
     if (try_gpu) {
         gpu_plan = cuda::build_gpu_rule_plan(compiled);
+        gpu_ship_table = cuda::build_gpu_ship_peel_table(compiled);
     }
 
     const uint64_t seed_hash = compute_seed_hash(cfg.seed);
@@ -1766,7 +1768,8 @@ GunResult run_gun_search(const GunConfig& cfg,
 
     if (cfg.mode == GunMode::Soup) {
         const uint64_t total_soups = cfg.soups;
-        uint64_t batch_size = (cfg.max_solutions > 0) ? 2048ULL : 8192ULL;
+        const uint64_t max_batch = try_gpu ? 49152ULL : 8192ULL;
+        uint64_t batch_size = (cfg.max_solutions > 0) ? 2048ULL : max_batch;
 
         uint64_t start_idx = 0ULL;
         while (start_idx < total_soups && !stopped_early) {
@@ -1775,7 +1778,7 @@ GunResult run_gun_search(const GunConfig& cfg,
                 break;
             }
             const uint32_t count = static_cast<uint32_t>(std::min(batch_size, total_soups - start_idx));
-            if (batch_size < 8192ULL) batch_size = std::min<uint64_t>(8192ULL, batch_size * 2ULL);
+            if (batch_size < max_batch) batch_size = std::min<uint64_t>(max_batch, batch_size * 2ULL);
 
             std::vector<SoupSeed> fallback_seeds;
             if (try_gpu && need_host_fallback) {
@@ -1799,9 +1802,11 @@ GunResult run_gun_search(const GunConfig& cfg,
                 req.height = cfg.height;
                 req.density_pct = cfg.density_pct;
                 req.screen_gen = cfg.screen_gen;
+                req.max_gen = cfg.max_gen;
                 req.min_period = cfg.min_period;
                 req.max_period = cfg.max_period;
                 req.host_seeds_fallback = need_host_fallback ? &fallback_seeds : nullptr;
+                req.ship_table = &gpu_ship_table;
                 ran_gpu_chunk = cuda::screen_guns_soup_cuda(gpu_plan, req, hits);
             }
 
@@ -1910,7 +1915,8 @@ GunResult run_gun_search(const GunConfig& cfg,
         // GunMode::Reaction
         const std::vector<std::array<uint64_t, 64>> seeds = build_reaction_seeds(cfg, rule, compiled);
         const size_t total_seeds = seeds.size();
-        size_t batch_size = (cfg.max_solutions > 0) ? 512u : 8192u;
+        const size_t max_batch = try_gpu ? 49152u : 8192u;
+        size_t batch_size = (cfg.max_solutions > 0) ? 512u : max_batch;
 
         size_t offset = 0u;
         while (offset < total_seeds && !stopped_early) {
@@ -1919,16 +1925,15 @@ GunResult run_gun_search(const GunConfig& cfg,
                 break;
             }
             const size_t count = std::min(batch_size, total_seeds - offset);
-            if (batch_size < 8192u) batch_size = std::min<size_t>(8192u, batch_size * 2u);
+            if (batch_size < max_batch) batch_size = std::min<size_t>(max_batch, batch_size * 2u);
 
             std::vector<uint8_t> hit_flags;
             bool ran_gpu_chunk = false;
             if (try_gpu) {
-                std::vector<std::array<uint64_t, 64>> sub(
-                    seeds.begin() + static_cast<std::ptrdiff_t>(offset),
-                    seeds.begin() + static_cast<std::ptrdiff_t>(offset + count));
-                ran_gpu_chunk = cuda::screen_guns_reaction_cuda(
-                    gpu_plan, sub, cfg.screen_gen, cfg.min_period, cfg.max_period, hit_flags);
+                ran_gpu_chunk = cuda::screen_guns_reaction_cuda_ptr(
+                    gpu_plan, seeds.data() + offset, count,
+                    cfg.screen_gen, cfg.max_gen, cfg.min_period, cfg.max_period,
+                    &gpu_ship_table, hit_flags);
             }
 
             if (ran_gpu_chunk) {
