@@ -382,6 +382,38 @@ void test_sparse_tile_grid_and_components() {
     CHECK(split.size() == 2);
 }
 
+void test_wechsler_strips() {
+    using namespace golx;
+    RuleSymmetry identity{};
+    Pattern2D p;
+    CHECK(encode_wechsler(p, identity) == "0");
+    p.cells = {{-2, -5}, {-2, -5}, {0, -1}, {-1, 0}, {-2, 10}};
+    // First and last strips, one empty strip, duplicate coordinates,
+    // and a bounding box that does not start at the origin.
+    CHECK(encode_wechsler(p, identity) == "10gz01zz1");
+    RuleSymmetry reflected{};
+    reflected.flip_h = true;
+    CHECK(encode_wechsler(p, reflected) == "10gz01zz1");
+
+    p.cells = {{0, 0}, {40, 0}, {81, 0}};
+    CHECK(encode_wechsler(p, identity) == "1yz1yz01");
+    p.cells = {{0, 0}, {0, 10}};
+    CHECK(encode_wechsler(p, identity) == "1zz1");
+    RuleSymmetry transpose{};
+    transpose.flip_diag = true;
+    CHECK(encode_wechsler(p, transpose) == "1y51");
+    p.cells.clear();
+    for (int x = 0; x < 1280; ++x) p.cells.emplace_back(x, 0);
+    CHECK(encode_wechsler(p, identity) == std::string(1280, '1'));
+    p.cells.emplace_back(1280, 0);
+    CHECK(encode_wechsler(p, identity) == "#");
+    CHECK(encode_wechsler(p, transpose) != "#");
+    p.cells = {{0, 0}, {197, 197}};
+    CHECK(encode_wechsler(p, identity) != "#");
+    p.cells.back() = {198, 197};
+    CHECK(encode_wechsler(p, identity) == "#");
+}
+
 void test_apgcode_and_fast_cache() {
     using namespace golx;
     const RuleSpec life = parse_rule("B3/S23");
@@ -489,6 +521,7 @@ int main() {
     test_sparse_component_seams();
     test_life_simd_boards();
     test_sparse_grid_against_dense_lut();
+    test_wechsler_strips();
     test_apgcode_and_fast_cache();
     test_mini_cdcl_and_cell_encoder();
     if (g_failures == 0) {

@@ -56,62 +56,50 @@ inline const std::string& comprep(const std::string& a, const std::string& b) {
     return (a < b) ? a : b;
 }
 
-template <typename GetCellFn>
-std::string encode_orientation(int length,
-                               int breadth,
-                               int ox,
-                               int oy,
-                               int a,
-                               int b,
-                               int c,
-                               int d,
-                               GetCellFn&& getcell) {
-    std::string rep;
-    rep.reserve(static_cast<size_t>(length) * ((breadth + 4) / 5 + 1));
-
-    const int num_strips = ((breadth - 1) / 5) + 1;
-    for (int v = 0; v < num_strips; ++v) {
-        if (v != 0) rep.push_back('z');
+// Each byte encodes a vertical group of five cells in a chosen orientation.
+// A horizontal reflection simply visits the same bytes in reverse order.
+template<bool Reverse>
+void consider_strips(const uint8_t* strips, int width, int count, std::string& best) {
+    const size_t limit = best == "#" ? 1280 : best.size();
+    // A zero-run can add two bytes, followed by one nonzero character.
+    char text[1280 + 3];
+    size_t n = 0;
+    for (int v = 0; v < count; ++v, strips += width) {
+        if (v != 0) {
+            if (n >= limit) return;
+            text[n++] = 'z';
+        }
         int zeroes = 0;
-        for (int u = 0; u < length; ++u) {
-            int baudot = 0;
-            for (int w = 0; w < 5; ++w) {
-                const int bw = 5 * v + w;
-                const int x = ox + a * u + b * bw;
-                const int y = oy + c * u + d * bw;
-                const int bit = (bw < breadth) ? getcell(x, y) : 0;
-                baudot = (baudot >> 1) + 16 * bit;
-            }
-            if (baudot == 0) {
+        for (int u = 0; u < width; ++u) {
+            const uint8_t code = strips[Reverse ? width - 1 - u : u];
+            if (code == 0) {
                 ++zeroes;
-            } else {
+                continue;
+            }
+            if (zeroes) {
                 while (zeroes >= 40) {
-                    rep += "yz";
+                    if (n + 2 > limit) return;
+                    text[n++] = 'y';
+                    text[n++] = 'z';
                     zeroes -= 39;
                 }
-                if (zeroes > 0) {
-                    if (zeroes == 1) {
-                        rep.push_back('0');
-                    } else if (zeroes == 2) {
-                        rep.push_back('w');
-                    } else if (zeroes == 3) {
-                        rep.push_back('x');
-                    } else {
-                        rep.push_back('y');
-                        rep.push_back(kBase36Chars[zeroes - 4]);
-                    }
-                    zeroes = 0;
+                if (zeroes < 4) {
+                    text[n++] = " 0wx"[zeroes];
+                } else {
+                    text[n++] = 'y';
+                    text[n++] = kBase36Chars[zeroes - 4];
                 }
-                rep.push_back(kBase36Chars[baudot]);
+                zeroes = 0;
             }
+            text[n++] = kBase36Chars[code];
+            if (n > limit) return;
         }
     }
-
-    while (!rep.empty() && rep.back() == 'z') {
-        rep.pop_back();
+    // The bounding box is tight, so its last strip always ends in a
+    // nonzero character. Trailing zeroes were never emitted.
+    if (n < limit || best == "#" || std::memcmp(text, best.data(), n) < 0) {
+        best.assign(text, n);
     }
-    if (rep.empty()) return "0";
-    return rep;
 }
 
 void compute_canon_hashes(const Pattern2D& pat,
@@ -205,59 +193,40 @@ std::string encode_wechsler(const Pattern2D& pat, const RuleSymmetry& sym) {
         max_y = std::max(max_y, c.second);
     }
 
-    const int W = max_x - min_x + 1;
-    const int H = max_y - min_y + 1;
-    if (static_cast<int64_t>(W + 2) * static_cast<int64_t>(H + 2) > 40000) {
-        return "#";
+    const int64_t width = int64_t(max_x) - min_x + 1;
+    const int64_t height = int64_t(max_y) - min_y + 1;
+    if (width > 40000 || height > 40000 || (width + 2) * (height + 2) > 40000) return "#";
+
+    const int w = static_cast<int>(width), h = static_cast<int>(height);
+    const int nx = (w + 4) / 5, ny = (h + 4) / 5;
+    const int size = 2 * (w * ny + h * nx);
+    uint8_t small[4 * 64 * 13];
+    std::vector<uint8_t> large;
+    if (size > int(sizeof(small))) large.resize(size);
+    else std::memset(small, 0, size);
+    uint8_t* const top = large.empty() ? small : large.data();
+    uint8_t* const bottom = top + w * ny;
+    uint8_t* const left = bottom + w * ny;
+    uint8_t* const right = left + h * nx;
+    for (auto [px, py] : pat.cells) {
+        const int x = px - min_x, y = py - min_y;
+        const int rx = w - 1 - x, ry = h - 1 - y;
+        top[(y / 5) * w + x] |= 1u << (y % 5);
+        bottom[(ry / 5) * w + x] |= 1u << (ry % 5);
+        left[(x / 5) * h + y] |= 1u << (x % 5);
+        right[(rx / 5) * h + y] |= 1u << (rx % 5);
     }
 
-    const uint8_t d8_mask = allowed_d8_mask(sym);
+    const uint8_t mask = allowed_d8_mask(sym);
     std::string best = "#";
-
-    auto try_orient = [&](int length, int breadth, int ox, int oy, int a, int b, int c, int d,
-                          auto&& getcell) {
-        std::string cand = encode_orientation(length, breadth, ox, oy, a, b, c, d, getcell);
-        if (cand.size() <= 1280) {
-            best = comprep(best, cand);
-        }
-    };
-
-    if (W <= 64 && H <= 64) {
-        uint64_t rows[64] = {};
-        for (const auto& c : pat.cells) {
-            rows[c.second - min_y] |= (1ULL << (c.first - min_x));
-        }
-        auto get64 = [&](int x, int y) -> int {
-            if (x < 0 || x >= W || y < 0 || y >= H) return 0;
-            return static_cast<int>((rows[y] >> x) & 1ULL);
-        };
-        if (d8_mask & (1u << 0)) try_orient(W, H, 0, 0, 1, 0, 0, 1, get64);
-        if (d8_mask & (1u << 1)) try_orient(W, H, W - 1, 0, -1, 0, 0, 1, get64);
-        if (d8_mask & (1u << 2)) try_orient(W, H, 0, H - 1, 1, 0, 0, -1, get64);
-        if (d8_mask & (1u << 3)) try_orient(W, H, W - 1, H - 1, -1, 0, 0, -1, get64);
-        if (d8_mask & (1u << 4)) try_orient(H, W, 0, 0, 0, 1, 1, 0, get64);
-        if (d8_mask & (1u << 5)) try_orient(H, W, W - 1, 0, 0, -1, 1, 0, get64);
-        if (d8_mask & (1u << 6)) try_orient(H, W, 0, H - 1, 0, 1, -1, 0, get64);
-        if (d8_mask & (1u << 7)) try_orient(H, W, W - 1, H - 1, 0, -1, -1, 0, get64);
-    } else {
-        std::vector<uint8_t> dense(static_cast<size_t>(W) * static_cast<size_t>(H), 0);
-        for (const auto& c : pat.cells) {
-            dense[static_cast<size_t>(c.second - min_y) * W + static_cast<size_t>(c.first - min_x)] = 1;
-        }
-        auto get_dense = [&](int x, int y) -> int {
-            if (x < 0 || x >= W || y < 0 || y >= H) return 0;
-            return static_cast<int>(dense[static_cast<size_t>(y) * W + static_cast<size_t>(x)]);
-        };
-        if (d8_mask & (1u << 0)) try_orient(W, H, 0, 0, 1, 0, 0, 1, get_dense);
-        if (d8_mask & (1u << 1)) try_orient(W, H, W - 1, 0, -1, 0, 0, 1, get_dense);
-        if (d8_mask & (1u << 2)) try_orient(W, H, 0, H - 1, 1, 0, 0, -1, get_dense);
-        if (d8_mask & (1u << 3)) try_orient(W, H, W - 1, H - 1, -1, 0, 0, -1, get_dense);
-        if (d8_mask & (1u << 4)) try_orient(H, W, 0, 0, 0, 1, 1, 0, get_dense);
-        if (d8_mask & (1u << 5)) try_orient(H, W, W - 1, 0, 0, -1, 1, 0, get_dense);
-        if (d8_mask & (1u << 6)) try_orient(H, W, 0, H - 1, 0, 1, -1, 0, get_dense);
-        if (d8_mask & (1u << 7)) try_orient(H, W, W - 1, H - 1, 0, -1, -1, 0, get_dense);
-    }
-
+    if (mask & (1u << 0)) consider_strips<false>(top, w, ny, best);
+    if (mask & (1u << 1)) consider_strips<true>(top, w, ny, best);
+    if (mask & (1u << 2)) consider_strips<false>(bottom, w, ny, best);
+    if (mask & (1u << 3)) consider_strips<true>(bottom, w, ny, best);
+    if (mask & (1u << 4)) consider_strips<false>(left, h, nx, best);
+    if (mask & (1u << 5)) consider_strips<false>(right, h, nx, best);
+    if (mask & (1u << 6)) consider_strips<true>(left, h, nx, best);
+    if (mask & (1u << 7)) consider_strips<true>(right, h, nx, best);
     return best;
 }
 
