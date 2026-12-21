@@ -2442,19 +2442,21 @@ inline bool update_tile24_boundary_avx512(const FastSparseGrid24& g, Tile24& t) 
 }
 
 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2"), always_inline))
-inline uint8_t compute_tile24_wm_branchless(__m512i vt, __m512i vb, __m512i mw, __m512i me) {
-    // VTEST produces a bit per row. Keep the edge nibbles in bits
-    // 4..7 and 24..27 so the diagonal tests need no horizontal shuffles.
-    const uint32_t west = (_mm512_test_epi32_mask(vt, mw) |
-                          (uint32_t(_mm512_test_epi32_mask(vb, mw)) << 16)) & 0x0FFFFFF0u;
-    const uint32_t east = (_mm512_test_epi32_mask(vt, me) |
-                          (uint32_t(_mm512_test_epi32_mask(vb, me)) << 16)) & 0x0FFFFFF0u;
-    const uint32_t north = _mm512_test_epi32_mask(vt, vt) & 0x00F0u;
-    const uint32_t south = _mm512_test_epi32_mask(vb, vb) & 0x0F00u;
-    return static_cast<uint8_t>(((west & 0xF0u) != 0) | ((north != 0) << 1) |
-                               (((east & 0xF0u) != 0) << 2) | ((west != 0) << 3) |
-                               ((east != 0) << 4) | (((west >> 24) != 0) << 5) |
-                               ((south != 0) << 6) | (((east >> 24) != 0) << 7));
+inline uint8_t compute_tile24_wm_branchless(__m512i vt, __m512i vb) {
+    // Form four groups of four rows. The outer groups are the north
+    // and south rims. The middle groups cover the two full half-tiles.
+    const __m512i edge = _mm512_shuffle_i32x4(vt, vb, _MM_SHUFFLE(2, 2, 1, 1));
+    const __m512i mid0 = _mm512_shuffle_i32x4(vt, vb, _MM_SHUFFLE(0, 0, 2, 2));
+    const __m512i mid1 = _mm512_shuffle_i32x4(vt, vb, _MM_SHUFFLE(1, 1, 3, 3));
+    __m512i folds = _mm512_mask_ternarylogic_epi32(edge, 0x0FF0, mid0, mid1, 0xFE);
+    folds = _mm512_or_si512(folds, _mm512_shuffle_epi32(folds, _MM_PERM_CDAB));
+    folds = _mm512_or_si512(folds, _mm512_shuffle_epi32(folds, _MM_PERM_BADC));
+    // The two copies of W and E collapse into the same mask bits.
+    const __m512i indexes = _mm512_setr_epi32(0, 0, 0, 4, 4, 12, 12, 12, 0, 0, 0, 8, 8, 0, 0, 0);
+    constexpr int W = 0xF0, E = 0x0F000000, All = 0x0FFFFFF0;
+    const __m512i checks = _mm512_setr_epi32(W, All, E, W, E, W, All, E, 0, 0, 0, W, E, 0, 0, 0);
+    const uint32_t mask = _mm512_test_epi32_mask(_mm512_permutexvar_epi32(indexes, folds), checks);
+    return static_cast<uint8_t>(mask | (mask >> 8));
 }
 
 template<bool NativePopcount>
@@ -2509,9 +2511,7 @@ inline bool eval_tile24_4gen_inplace_2zmm_avx512(Tile24& __restrict t,
         return false;
     }
 
-    const __m512i mw = _mm512_set1_epi32(0x000000F0U);
-    const __m512i me = _mm512_set1_epi32(0x0F000000U);
-    out_dt_wm = compute_tile24_wm_branchless(dt_top, dt_bot, mw, me);
+    out_dt_wm = compute_tile24_wm_branchless(dt_top, dt_bot);
 
     const __m512i c_v3t = _mm512_and_si512(_mm512_maskz_mov_epi32(0xFFF0u, v3_top), mask24);
     const __m512i c_v3b = _mm512_and_si512(_mm512_maskz_mov_epi32(0x0FFFu, v3_bot), mask24);
@@ -2526,8 +2526,8 @@ inline bool eval_tile24_4gen_inplace_2zmm_avx512(Tile24& __restrict t,
 
     const uint16_t pop_s = popcnt_tb_512<NativePopcount>(c_v4t, c_v4b);
     out_pop = pop_s;
-    t.rim_wm = compute_tile24_wm_branchless(_mm512_or_si512(c_v4t, c_v3t), _mm512_or_si512(c_v4b, c_v3b), mw, me);
-    out_v4_wm = (pop_s == 0) ? 0u : (((out_dt_wm & static_cast<uint8_t>(~t.nbr_nz_mask)) != 0) ? compute_tile24_wm_branchless(c_v4t, c_v4b, mw, me) : 0xFFu);
+    t.rim_wm = compute_tile24_wm_branchless(_mm512_or_si512(c_v4t, c_v3t), _mm512_or_si512(c_v4b, c_v3b));
+    out_v4_wm = (pop_s == 0) ? 0u : (((out_dt_wm & static_cast<uint8_t>(~t.nbr_nz_mask)) != 0) ? compute_tile24_wm_branchless(c_v4t, c_v4b) : 0xFFu);
     return true;
 }
 
@@ -2607,13 +2607,11 @@ inline void eval_tile24_4gen_inplace_2zmm_pair_avx512(Tile24& __restrict ta,
     acc_d4 = _mm512_ternarylogic_epi32(acc_d4, _mm512_maskz_xor_epi32(0xFFF0u, top_a, v2_top_a), _mm512_maskz_xor_epi32(0x0FFFu, bot_a, v2_bot_a), 0xFE);
     acc_d4 = _mm512_ternarylogic_epi32(acc_d4, _mm512_maskz_xor_epi32(0xFFF0u, top_b, v2_top_b), _mm512_maskz_xor_epi32(0x0FFFu, bot_b, v2_bot_b), 0xFE);
 
-    const __m512i mw = _mm512_set1_epi32(0x000000F0U);
-    const __m512i me = _mm512_set1_epi32(0x0F000000U);
 
     out_act_a = (_mm512_mask_test_epi32_mask(0xFFF0u, dt_top_a, dt_top_a) |
                  _mm512_mask_test_epi32_mask(0x0FFFu, dt_bot_a, dt_bot_a)) != 0;
     if (out_act_a) {
-        out_dt_a = compute_tile24_wm_branchless(dt_top_a, dt_bot_a, mw, me);
+        out_dt_a = compute_tile24_wm_branchless(dt_top_a, dt_bot_a);
         const __m512i c_v3t = _mm512_and_si512(_mm512_maskz_mov_epi32(0xFFF0u, v3_top_a), mask24);
         const __m512i c_v3b = _mm512_and_si512(_mm512_maskz_mov_epi32(0x0FFFu, v3_bot_a), mask24);
         _mm512_store_si512(ta.r1, c_v3t);
@@ -2626,14 +2624,14 @@ inline void eval_tile24_4gen_inplace_2zmm_pair_avx512(Tile24& __restrict ta,
         const uint16_t pop_s = popcnt_tb_512<NativePopcount>(c_v4t, c_v4b);
         ta.r1_nz = (pop_s != 0) ? true : ((_mm512_test_epi32_mask(c_v3t, c_v3t) | _mm512_test_epi32_mask(c_v3b, c_v3b)) != 0);
         out_pop_a = pop_s;
-        ta.rim_wm = compute_tile24_wm_branchless(_mm512_or_si512(c_v4t, c_v3t), _mm512_or_si512(c_v4b, c_v3b), mw, me);
-        out_v4_a = (pop_s == 0) ? 0u : (((out_dt_a & static_cast<uint8_t>(~ta.nbr_nz_mask)) != 0) ? compute_tile24_wm_branchless(c_v4t, c_v4b, mw, me) : 0xFFu);
+        ta.rim_wm = compute_tile24_wm_branchless(_mm512_or_si512(c_v4t, c_v3t), _mm512_or_si512(c_v4b, c_v3b));
+        out_v4_a = (pop_s == 0) ? 0u : (((out_dt_a & static_cast<uint8_t>(~ta.nbr_nz_mask)) != 0) ? compute_tile24_wm_branchless(c_v4t, c_v4b) : 0xFFu);
     }
 
     out_act_b = (_mm512_mask_test_epi32_mask(0xFFF0u, dt_top_b, dt_top_b) |
                  _mm512_mask_test_epi32_mask(0x0FFFu, dt_bot_b, dt_bot_b)) != 0;
     if (out_act_b) {
-        out_dt_b = compute_tile24_wm_branchless(dt_top_b, dt_bot_b, mw, me);
+        out_dt_b = compute_tile24_wm_branchless(dt_top_b, dt_bot_b);
         const __m512i c_v3t = _mm512_and_si512(_mm512_maskz_mov_epi32(0xFFF0u, v3_top_b), mask24);
         const __m512i c_v3b = _mm512_and_si512(_mm512_maskz_mov_epi32(0x0FFFu, v3_bot_b), mask24);
         _mm512_store_si512(tb.r1, c_v3t);
@@ -2646,8 +2644,8 @@ inline void eval_tile24_4gen_inplace_2zmm_pair_avx512(Tile24& __restrict ta,
         const uint16_t pop_s = popcnt_tb_512<NativePopcount>(c_v4t, c_v4b);
         tb.r1_nz = (pop_s != 0) ? true : ((_mm512_test_epi32_mask(c_v3t, c_v3t) | _mm512_test_epi32_mask(c_v3b, c_v3b)) != 0);
         out_pop_b = pop_s;
-        tb.rim_wm = compute_tile24_wm_branchless(_mm512_or_si512(c_v4t, c_v3t), _mm512_or_si512(c_v4b, c_v3b), mw, me);
-        out_v4_b = (pop_s == 0) ? 0u : (((out_dt_b & static_cast<uint8_t>(~tb.nbr_nz_mask)) != 0) ? compute_tile24_wm_branchless(c_v4t, c_v4b, mw, me) : 0xFFu);
+        tb.rim_wm = compute_tile24_wm_branchless(_mm512_or_si512(c_v4t, c_v3t), _mm512_or_si512(c_v4b, c_v3b));
+        out_v4_b = (pop_s == 0) ? 0u : (((out_dt_b & static_cast<uint8_t>(~tb.nbr_nz_mask)) != 0) ? compute_tile24_wm_branchless(c_v4t, c_v4b) : 0xFFu);
     }
 }
 #endif
@@ -2918,30 +2916,21 @@ static inline uint8_t compute_tile24_wm_rows(const uint32_t r[32]) {
 
 __attribute__((target("avx2"), always_inline))
 inline uint8_t compute_tile24_wm_ymm(__m256i v0, __m256i v1, __m256i v2, __m256i v3) {
-    const __m128i n4 = _mm256_extracti128_si256(v0, 1);
-    const __m128i s4 = _mm256_castsi256_si128(v3);
-    const __m256i all256 = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
-    const __m128i a4 = _mm_or_si128(_mm256_castsi256_si128(all256), _mm256_extracti128_si256(all256, 1));
-    const __m128i n2 = _mm_or_si128(n4, _mm_shuffle_epi32(n4, 0x4E));
-    const __m128i s2 = _mm_or_si128(s4, _mm_shuffle_epi32(s4, 0x4E));
-    const __m128i a2 = _mm_or_si128(a4, _mm_shuffle_epi32(a4, 0x4E));
-    const uint32_t n_or = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_or_si128(n2, _mm_shuffle_epi32(n2, 0xB1)))) & 0x0FFFFFF0U;
-    const uint32_t s_or = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_or_si128(s2, _mm_shuffle_epi32(s2, 0xB1)))) & 0x0FFFFFF0U;
-    const uint32_t a_or = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_or_si128(a2, _mm_shuffle_epi32(a2, 0xB1)))) & 0x0FFFFFF0U;
-    uint32_t wm = 0;
-    if (n_or != 0) {
-        wm |= 2u;
-        if (n_or & 0x000000F0U) wm |= 1u;
-        if (n_or & 0x0F000000U) wm |= 4u;
-    }
-    if (a_or & 0x000000F0U) wm |= 8u;
-    if (a_or & 0x0F000000U) wm |= 16u;
-    if (s_or != 0) {
-        wm |= 64u;
-        if (s_or & 0x000000F0U) wm |= 32u;
-        if (s_or & 0x0F000000U) wm |= 128u;
-    }
-    return static_cast<uint8_t>(wm);
+    // Rows outside the core are already masked. Reduce four north rows
+    // and four south rows in parallel, then replace the center pair of
+    // lanes with the union of all rows for the east and west tests.
+    const __m256i edge = _mm256_permute2x128_si256(v0, v3, 0x21);
+    __m256i both = _mm256_or_si256(edge, _mm256_or_si256(v1, v2));
+    both = _mm256_or_si256(both, _mm256_permute2x128_si256(both, both, 0x01));
+    __m256i ends = _mm256_or_si256(edge, _mm256_shuffle_epi32(edge, 0x4E));
+    ends = _mm256_or_si256(ends, _mm256_shuffle_epi32(ends, 0xB1));
+    both = _mm256_or_si256(both, _mm256_shuffle_epi32(both, 0x4E));
+    both = _mm256_or_si256(both, _mm256_shuffle_epi32(both, 0xB1));
+    const __m256i sides = _mm256_blend_epi32(ends, both, 0x18);
+    constexpr int W = 0xF0, E = 0x0F000000, All = 0x0FFFFFF0;
+    const __m256i checks = _mm256_setr_epi32(W, All, E, W, E, W, All, E);
+    const __m256i cmp = _mm256_cmpeq_epi32(_mm256_and_si256(sides, checks), _mm256_setzero_si256());
+    return static_cast<uint8_t>(~_mm256_movemask_ps(_mm256_castsi256_ps(cmp)));
 }
 
 __attribute__((target("avx2"), always_inline))
