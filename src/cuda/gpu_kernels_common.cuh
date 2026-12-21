@@ -549,16 +549,16 @@ __device__ __forceinline__ void eval_rule_row512_tier(
 // Zero-stack streaming row evaluator for W_WORDS = 8 (256x256) or 16 (512x512).
 // Eliminates all local-memory uint32_t[8]/[16] stack arrays, skips all-zero 3x3 words,
 // and fuses diff/or/col-border/edge-diff tracking in a single shared-memory/L2 pass.
-template <GpuRuleTier Tier, int W_WORDS>
+template <GpuRuleTier Tier, int W_WORDS, class Row>
 __device__ __forceinline__ void eval_row_stream_tier(
     const DeviceRulePlan& plan,
     uint32_t* __restrict__ s_regs,
     uint32_t stride,
     uint32_t tid,
-    const uint32_t* __restrict__ rn,
-    const uint32_t* __restrict__ rc,
-    const uint32_t* __restrict__ rs,
-    uint32_t* __restrict__ dst,
+    Row rn,
+    Row rc,
+    Row rs,
+    Row dst,
     uint32_t& out_diff,
     uint32_t& out_or,
     uint32_t& out_col_border,
@@ -685,7 +685,7 @@ __device__ __forceinline__ void eval_rule_row256_regs_tier(
 // Single-pass streaming row evaluator for 512x512 ash screening: fuses popcount,
 // warp-reduced per-word OR mask, row_or, and col_border directly into the step
 // (zero stack frame, no 2nd global-memory read pass).
-template <GpuRuleTier Tier, int W_WORDS>
+template <GpuRuleTier Tier, int W_WORDS, class Row>
 __device__ __forceinline__ void eval_row_stream_stats_tier(
     const DeviceRulePlan& plan,
     uint32_t* __restrict__ s_regs,
@@ -694,10 +694,10 @@ __device__ __forceinline__ void eval_row_stream_stats_tier(
     int lane,
     int w_lo,
     int w_hi,
-    const uint32_t* __restrict__ rn,
-    const uint32_t* __restrict__ rc,
-    const uint32_t* __restrict__ rs,
-    uint32_t* __restrict__ dst,
+    Row rn,
+    Row rc,
+    Row rs,
+    Row dst,
     uint32_t& out_pop,
     uint32_t& out_row_or,
     uint32_t& out_col_border,
@@ -782,8 +782,8 @@ __device__ __forceinline__ uint4 dilate5_u4(uint4 v) {
 // Shared GPU Isolated Component Helpers (Ash Stripper <=4x4 & Rim Ship <=6x6)
 // =============================================================================
 
-template <int W_WORDS>
-__device__ __forceinline__ uint32_t extract_window16(const uint32_t* row, int x_start) {
+template <int W_WORDS, class Row>
+__device__ __forceinline__ uint32_t extract_window16(Row row, int x_start) {
     constexpr int W_BITS = W_WORDS * 32;
     if (x_start + 16 <= 0 || x_start >= W_BITS) return 0u;
     const int wi = (x_start >= 0) ? (x_start >> 5) : -((-x_start + 31) >> 5);
@@ -794,8 +794,8 @@ __device__ __forceinline__ uint32_t extract_window16(const uint32_t* row, int x_
     return combined & 0xFFFFu;
 }
 
-template <int W_WORDS>
-__device__ __forceinline__ void clear_row_bits_atomic(uint32_t* row, int x0, uint32_t bits) {
+template <int W_WORDS, class Row>
+__device__ __forceinline__ void clear_row_bits_atomic(Row row, int x0, uint32_t bits) {
     if (bits == 0u) return;
     const int wi = x0 >> 5;
     const int bo = x0 & 31;
@@ -811,8 +811,8 @@ __device__ __forceinline__ void clear_row_bits_atomic(uint32_t* row, int x0, uin
 }
 
 // Compute 5-bit horizontal dilation (radius 2) of a W_WORDS-word row into dst[W_WORDS].
-template <int W_WORDS>
-__device__ __forceinline__ void dilate5_row(const uint32_t src[W_WORDS], uint32_t dst[W_WORDS]) {
+template <int W_WORDS, class Src, class Dst>
+__device__ __forceinline__ void dilate5_row(Src src, Dst dst) {
     #pragma unroll
     for (int w = 0; w < W_WORDS; ++w) {
         const uint32_t r = src[w];
@@ -853,9 +853,9 @@ __device__ __forceinline__ int match_ash_4x4_mask16(uint16_t m16) {
 // Extracts an exact Moore-2 isolated component starting at top-most left-most seed (sx, sy)
 // inside a 12x8 window [sx-4..sx+7] x [sy-2..sy+5] from s_plane[H+2][W_WORDS].
 // Returns shape_id in [0..7] if matched & enabled (and populates out_x0, out_y0, out_rows4[4]).
-template <int H, int W_WORDS>
+template <int H, int W_WORDS, class Plane>
 __device__ __forceinline__ int try_match_isolated_ash4(
-    const uint32_t s_plane[][W_WORDS],
+    Plane& s_plane,
     int sx,
     int sy,
     uint32_t enable_mask,

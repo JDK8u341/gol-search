@@ -2523,6 +2523,23 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
 //     and exact 8-shape GPU ash stripping!
 // -----------------------------------------------------------------------------
 
+// Warp lanes process consecutive rows. Store a 32-column slice
+// contiguously across rows, so each warp reads adjacent words even
+// while advancing across a 512-bit row. The two halo rows and the
+// external compact row format are unchanged.
+struct StreamPlane512 {
+    struct Row {
+        uint32_t* base;
+        __device__ __forceinline__ uint32_t& operator[](int word) const {
+            return base[514 * word];
+        }
+    };
+
+    uint32_t words[16 * 514];
+    __device__ __forceinline__ Row operator[](int y) { return {words + y}; }
+};
+static_assert(sizeof(StreamPlane512) == 514 * 16 * sizeof(uint32_t));
+
 template <GpuRuleTier Tier>
 __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __restrict__ d_b3_in_cur,
                                     const uint4* __restrict__ d_b3_in_prev,
@@ -2561,10 +2578,10 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
     const uint32_t tid = threadIdx.x;  // 0..127 -> 4 rows [4*tid .. 4*tid + 3]
     const int warp_id = static_cast<int>(tid >> 5);
     const int lane = static_cast<int>(tid & 31u);
-    const int y_base = static_cast<int>(tid) * 4;
+    const int y_base = static_cast<int>(tid) * 4;  // compact output uses groups of four
+    const int y_lane = warp_id * 128 + lane;
 
-    using Plane512 = uint32_t[514][16];
-    Plane512* planes = reinterpret_cast<Plane512*>(
+    auto* planes = reinterpret_cast<StreamPlane512*>(
         d_b3_work + static_cast<size_t>(blockIdx.x) * (2u * 514u * 16u));
 
     while (true) {
@@ -2587,7 +2604,7 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
         const uint4* src_p = d_b3_in_prev + static_cast<size_t>(b3_idx) * 512u;
 
         for (int dr = 0; dr < 4; ++dr) {
-            const int gy = y_base + dr;
+            const int gy = y_lane + 32 * dr;
             if (gy >= 128 && gy < 384) {
                 const int sy = gy - 128;
                 const uint4 cl = src_c[static_cast<size_t>(sy) * 2u + 0u];
@@ -2632,7 +2649,7 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
         auto step_one_512 = [&](int in_b, int out_b, uint32_t& out_diff, uint32_t& out_both_or, bool& out_border) {
             uint32_t col_b = 0u, dummy_ed = 0u;
             for (int dr = 0; dr < 4; ++dr) {
-                const int gy = y_base + dr;
+                const int gy = y_lane + 32 * dr;
                 uint32_t row_or = 0u;
                 detail::eval_row_stream_tier<Tier, 16>(
                     c_soup_plan, s_dyn_regs, 128u, tid,
@@ -2679,8 +2696,8 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
                 uint64_t lh0 = 0ULL, lh1 = 0ULL;
                 uint32_t lpop = 0u;
                 for (int dr = 0; dr < 4; ++dr) {
-                    const int gy = y_base + dr;
-                    const uint32_t* r = planes[cur_plane][gy + 1];
+                    const int gy = y_lane + 32 * dr;
+                    const auto r = planes[cur_plane][gy + 1];
                     uint32_t r_any = 0u;
                     for (int w = 0; w < 16; ++w) r_any |= r[w];
                     if (r_any != 0u) {
@@ -2793,12 +2810,12 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
             uint32_t local_ash[GpuAshStripPlan::kNumShapes]{};
             for (int dr = 0; dr < 4; ++dr) {
                 const int ry = y_base + dr;
-                const uint32_t* r = planes[out_buf][ry + 1];
+                const auto r = planes[out_buf][ry + 1];
                 uint32_t any = 0u;
                 for (int w = 0; w < 16; ++w) any |= r[w];
                 if (any == 0u) continue;
-                const uint32_t* d5_m1 = (ry >= 1) ? planes[d5_buf][ry] : planes[d5_buf][0];
-                const uint32_t* d5_m2 = (ry >= 2) ? planes[d5_buf][ry - 1] : planes[d5_buf][0];
+                const auto d5_m1 = (ry >= 1) ? planes[d5_buf][ry] : planes[d5_buf][0];
+                const auto d5_m2 = (ry >= 2) ? planes[d5_buf][ry - 1] : planes[d5_buf][0];
                 for (int w = 0; w < 16; ++w) {
                     const uint32_t rv = r[w];
                     if (rv == 0u) continue;
@@ -2890,13 +2907,13 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
             for (int dr = 0; dr < 4; ++dr) {
                 const int gy = y_base + dr;
                 const uint32_t r_idx = static_cast<uint32_t>(gy - mn);
-                const uint32_t* rc = planes[out_buf][gy + 1];
+                const auto rc = planes[out_buf][gy + 1];
                 for (int q = 0; q < 4; ++q) {
                     d_b3_payload[(s_payload_off + r_idx) * 4u + q] =
                         make_uint4(rc[q * 4 + 0], rc[q * 4 + 1], rc[q * 4 + 2], rc[q * 4 + 3]);
                 }
                 if (need_prev) {
-                    const uint32_t* rp = planes[prev_buf][gy + 1];
+                    const auto rp = planes[prev_buf][gy + 1];
                     for (int q = 0; q < 4; ++q) {
                         d_b3_payload[(s_payload_off + nrows + r_idx) * 4u + q] =
                             make_uint4(rp[q * 4 + 0], rp[q * 4 + 1], rp[q * 4 + 2], rp[q * 4 + 3]);
@@ -4526,14 +4543,13 @@ __global__ __launch_bounds__(256, 3) void ash_screen_512_kernel(
     const uint32_t tid = threadIdx.x;  // 0..255 -> 2 rows/thread!
     const int warp_id = static_cast<int>(tid >> 5);
     const int lane = static_cast<int>(tid & 31u);
-    const int y0 = static_cast<int>(tid) * 2;
-    const int y1 = y0 + 1;
+    const int y0 = warp_id * 64 + lane;
+    const int y1 = y0 + 32;
     const int wy0 = warp_id * 64;
     const int wy1 = wy0 + 63;
     const bool detect_linear = (max_period >= 1024);
 
-    using Plane512 = uint32_t[514][16];
-    Plane512* planes = reinterpret_cast<Plane512*>(
+    auto* planes = reinterpret_cast<StreamPlane512*>(
         d_s4_work + static_cast<size_t>(blockIdx.x) * (2u * 514u * 16u));
 
     while (true) {
@@ -4557,7 +4573,7 @@ __global__ __launch_bounds__(256, 3) void ash_screen_512_kernel(
         const AshCandMeta meta = d_s4_meta[s4_idx];
         const uint4* src = d_s4_rows + static_cast<size_t>(s4_idx) * 512u;
         for (int dr = 0; dr < 2; ++dr) {
-            const int gy = y0 + dr;
+            const int gy = y0 + 32 * dr;
             if (gy >= 128 && gy < 384) {
                 const int sy = gy - 128;
                 const uint4 cl = src[static_cast<size_t>(sy) * 2u + 0u];
