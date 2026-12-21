@@ -333,7 +333,7 @@ GpuAshStripPlan build_gpu_ash_strip_plan(const RuleSpec& rule,
     }
     if (rule.lut[0] != 0) return plan;
 
-    // Must match GPU shape IDs 0..7 in gpu_kernels_common.cuh!
+    // Must match GPU shape IDs 0..7 in shape_match.hpp.
     static constexpr const char* kShapeRles[GpuAshStripPlan::kNumShapes] = {
         "2o$2o!",               // 0: block (2x2)
         "3o!",                  // 1: blinker (3x1 / 1x3)

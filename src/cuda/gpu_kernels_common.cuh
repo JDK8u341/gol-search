@@ -7,7 +7,7 @@
 
 #include "golx/cuda/gpu_rule_plan.hpp"
 #include "../rules/isotropic.hpp"
-#include "ship_match.hpp"
+#include "shape_match.hpp"
 
 namespace golx::cuda::detail {
 
@@ -828,143 +828,30 @@ __device__ __forceinline__ void dilate5_row(Src src, Dst dst) {
     }
 }
 
-// Given candidate top-left seed (sx, sy) in a shared-memory grid s_plane[H+2][W_WORDS]
-// (where row y is at s_plane[y + 1]), extracts an exact Moore-2 isolated component
-// fitting inside 4x4. Returns shape_id in [0..7] if matched & enabled, else -1.
-__device__ __forceinline__ int match_ash_4x4_mask16(uint16_t m16) {
-    switch (m16) {
-        case 0x0033u: return 0;  // block (2x2)
-        case 0x0007u:
-        case 0x0111u: return 1;  // blinker (3x1, 1x3)
-        case 0x0696u:
-        case 0x2552u: return 2;  // beehive (4x3, 3x4)
-        case 0x4A96u:
-        case 0x2596u:
-        case 0x69A4u:
-        case 0x6952u: return 3;  // loaf (4x4, 4 orientations)
-        case 0x0253u:
-        case 0x0256u:
-        case 0x0352u:
-        case 0x0652u: return 4;  // boat (3x3, 4 orientations)
-        case 0x0252u: return 5;  // tub (3x3)
-        case 0x0653u:
-        case 0x0356u: return 6;  // ship (3x3, 2 orientations)
-        case 0x6996u: return 7;  // pond (4x4)
-        default: return -1;
-    }
-}
-
-// Extracts an exact Moore-2 isolated component starting at top-most left-most seed (sx, sy)
-// inside a 12x8 window [sx-4..sx+7] x [sy-2..sy+5] from s_plane[H+2][W_WORDS].
-// Returns shape_id in [0..7] if matched & enabled (and populates out_x0, out_y0, out_rows4[4]).
+// The window is centered on the first live cell of the top row.
+// Return the rule-verified shape ID and its original unshifted rows.
 template <int H, int W_WORDS, class Plane>
 __device__ __forceinline__ int try_match_isolated_ash4(
     Plane& s_plane,
+    const AshTable& shapes,
     int sx,
     int sy,
     uint32_t enable_mask,
     int& out_x0,
     int& out_y0,
     uint32_t out_rows4[4]) {
-    uint32_t win[8];
-    const int x_base = sx - 4;
-    #pragma unroll
-    for (int ry = 0; ry < 8; ++ry) {
-        const int gy = sy - 2 + ry;
-        if (gy >= 0 && gy < H) {
-            win[ry] = extract_window16<W_WORDS>(s_plane[gy + 1], x_base) & 0x0FFFu;
-        } else {
-            win[ry] = 0u;
-        }
-    }
-
-    uint32_t comp[8] = {0u, 0u, 1u << 4, 0u, 0u, 0u, 0u, 0u};
-    uint32_t front[8] = {0u, 0u, 1u << 4, 0u, 0u, 0u, 0u, 0u};
-    win[2] &= ~(1u << 4);
-
-    // Bounded Moore-2 flood fill (<= 5 iterations covers any <= 4x4 connected object)
-    #pragma unroll
-    for (int iter = 0; iter < 5; ++iter) {
-        uint32_t hd[8];
-        uint32_t any_f = 0u;
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            const uint32_t f = front[r];
-            any_f |= f;
-            hd[r] = (f | (f << 1) | (f << 2) | (f >> 1) | (f >> 2)) & 0x0FFFu;
-            front[r] = 0u;
-        }
-        if (any_f == 0u) break;
-
-        uint32_t new_any = 0u;
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            uint32_t v = hd[r];
-            if (r >= 1) v |= hd[r - 1];
-            if (r >= 2) v |= hd[r - 2];
-            if (r + 1 < 8) v |= hd[r + 1];
-            if (r + 2 < 8) v |= hd[r + 2];
-            const uint32_t hit = v & win[r];
-            if (hit != 0u) {
-                front[r] = hit;
-                comp[r] |= hit;
-                win[r] ^= hit;
-                new_any |= hit;
-            }
-        }
-        if (new_any == 0u) break;
-    }
-
-    // If component touched window border (rows 0,1,6,7 or cols 0,1,10,11) or still has unfinished frontier, abort!
-    if ((comp[0] | comp[1] | comp[6] | comp[7]) != 0u) return -1;
-    uint32_t or_x = comp[2] | comp[3] | comp[4] | comp[5];
-    if ((or_x & 0x0C03u) != 0u) return -1;
-    // Also check if any cell in remaining win[] is within Moore-2 of comp[2..5] (handles >4x4 spillover)
-    {
-        uint32_t hd[4];
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const uint32_t f = comp[r + 2];
-            hd[r] = (f | (f << 1) | (f << 2) | (f >> 1) | (f >> 2)) & 0x0FFFu;
-        }
-        uint32_t rem_touch = 0u;
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            uint32_t v = 0u;
-            if (r >= 2 && r <= 5) v |= hd[r - 2];
-            if (r >= 1 && r <= 4) v |= hd[r - 1];
-            if (r >= 0 && r <= 3) v |= hd[r];
-            if (r >= 3 && r <= 6) v |= hd[r - 3];
-            if (r >= 4 && r <= 7) v |= hd[r - 4];
-            rem_touch |= (v & win[r]);
-        }
-        if (rem_touch != 0u) return -1;
-    }
-
-    // Enforce canonical uniqueness: (sx, sy) must be the top-most left-most live cell of comp!
-    // Since comp[0..1]==0 and comp[2] has bit 4 set, sy == min_y; verify bit 4 is LSB of comp[2]:
-    if ((comp[2] & 0x000Fu) != 0u) return -1;
-
-    const int lx0 = __ffs(static_cast<int>(or_x)) - 1;
-    const int lx1 = 31 - __clz(static_cast<int>(or_x));
-    const int w = lx1 - lx0 + 1;
-    if (w > 4) return -1;
-
-    const uint32_t r0 = (comp[2] >> lx0) & 0xFu;
-    const uint32_t r1 = (comp[3] >> lx0) & 0xFu;
-    const uint32_t r2 = (comp[4] >> lx0) & 0xFu;
-    const uint32_t r3 = (comp[5] >> lx0) & 0xFu;
-    const uint16_t m16 = static_cast<uint16_t>(r0 | (r1 << 4) | (r2 << 8) | (r3 << 12));
-    const int shape_id = match_ash_4x4_mask16(m16);
-    if (shape_id < 0 || ((enable_mask & (1u << shape_id)) == 0u)) return -1;
-
-    out_x0 = x_base + lx0;
+    const int i = shapes.index.match([&](int r) {
+        const int y = sy - 2 + r;
+        return (y >= 0 && y < H) ? extract_window16<W_WORDS>(s_plane[y + 1], sx - 7) : 0u;
+    });
+    if (i < 0) return -1;
+    const auto ash = shapes.patterns[i];
+    if (!(enable_mask & (1u << ash.id))) return -1;
+    out_x0 = sx - shapes.index.anchor[i];
     out_y0 = sy;
-    out_rows4[0] = r0;
-    out_rows4[1] = r1;
-    out_rows4[2] = r2;
-    out_rows4[3] = r3;
-    return shape_id;
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) out_rows4[r] = (ash.bits >> (r * 4)) & 15u;
+    return ash.id;
 }
 
 // Extracts an exact Moore-2 isolated component <= 6x6 starting at top-most left-most seed (sx, sy)
@@ -981,13 +868,13 @@ __device__ __forceinline__ int try_match_isolated_ship6(
     uint8_t& out_w,
     uint8_t& out_h,
     uint32_t out_rows6[6]) {
-    const int index = match_ship_window(ship_tbl, [&](int r) {
+    const int index = ship_tbl.index.match([&](int r) {
         const int y = sy - 2 + r;
         return (y >= 0 && y < H) ? extract_window16<W_WORDS>(s_plane[y + 1], sx - 7) : 0u;
     });
     if (index < 0) return -1;
     const auto& e = ship_tbl.entries[index];
-    out_x0 = sx - ship_tbl.anchor[index];
+    out_x0 = sx - ship_tbl.index.anchor[index];
     out_y0 = sy;
     out_w = e.w;
     out_h = e.h;

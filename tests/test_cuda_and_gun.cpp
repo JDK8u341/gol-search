@@ -30,7 +30,7 @@
 #include "golx/cuda/gun_cuda.hpp"
 #include "golx/cuda/soup_cuda.hpp"
 #include "../src/cuda/period_history.hpp"
-#include "../src/cuda/ship_match.hpp"
+#include "../src/cuda/shape_match.hpp"
 #include "golx/engines/gun_engine.hpp"
 #include "golx/engines/react_engine.hpp"
 #include "golx/engines/ship_engine.hpp"
@@ -172,12 +172,51 @@ void assert_gun_records_equal(const std::vector<golx::GunRecord>& a,
 // =============================================================================
 // 1. Exhaustive 512-Mask GPU-vs-CPU Rule Parity
 // =============================================================================
+template<class Index, int Height>
+void check_stencil(const Index& index, int i, uint32_t (&rows)[Height]) {
+    auto match = [&]() { return index.match([&](int y) { return rows[y]; }); };
+    CHECK(match() == i);
+    // Flip every bit, including the unused corners of the window.
+    // The same entry must match exactly outside its Moore-2 halo.
+    for (int y = 0; y < Height; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            bool touches = false;
+            for (int r = std::max(0, y - 2); r <= std::min(Height - 1, y + 2); ++r) {
+                for (int c = std::max(0, x - 2); c <= std::min(15, x + 2); ++c) {
+                    touches |= ((rows[r] >> c) & 1u) != 0u;
+                }
+            }
+            rows[y] ^= 1u << x;
+            CHECK((match() == i) == !touches);
+            rows[y] ^= 1u << x;
+        }
+    }
+}
+
+void test_ash_index() {
+    constexpr auto ash = golx::cuda::detail::make_ash_table();
+    unsigned counts[golx::cuda::GpuAshStripPlan::kNumShapes]{};
+    for (int i = 0; i < ash.count; ++i) {
+        const auto& p = ash.patterns[i];
+        ++counts[p.id];
+        const int anchor = std::countr_zero(p.bits);
+        CHECK(ash.index.anchor[i] == anchor);
+        uint32_t rows[8]{};
+        for (int y = 0; y < 4; ++y) {
+            rows[y + 2] = ((p.bits >> (4 * y)) & 15u) << (7 - anchor);
+        }
+        check_stencil(ash.index, i, rows);
+    }
+    const unsigned expected[] = {1, 2, 2, 4, 4, 1, 2, 1};
+    CHECK(std::equal(std::begin(counts), std::end(counts), std::begin(expected)));
+}
+
 void test_ship_index() {
     using namespace golx;
     using namespace golx::cuda;
     for (const char* text : {"B3/S23", "B3/S2-i34q", "B36/S23"}) {
         const auto table = build_gpu_ship_peel_table(CompiledRule(parse_rule(text)));
-        const auto index = cuda::detail::make_device_ships(&table);
+        const auto ships = cuda::detail::make_device_ships(&table);
         CHECK(table.num_entries > 0);
         for (unsigned i = 0; i < table.num_entries; ++i) {
             const auto& e = table.entries[i];
@@ -186,26 +225,8 @@ void test_ship_index() {
             for (int y = 0; y < e.h; ++y) {
                 rows[y + 2] = unsigned((e.bb >> (8 * y)) & 255u) << (7 - anchor);
             }
-            auto match = [&]() {
-                return cuda::detail::match_ship_window(index, [&](int r) { return rows[r]; });
-            };
-            CHECK(index.anchor[i] == anchor);
-            CHECK(match() == int(i));
-            // Flip every bit, including the unused corners of the window.
-            // The same entry must match exactly outside its Moore-2 halo.
-            for (int y = 0; y < 10; ++y) {
-                for (int x = 0; x < 16; ++x) {
-                    bool touches = false;
-                    for (int r = std::max(0, y - 2); r <= std::min(9, y + 2); ++r) {
-                        for (int c = std::max(0, x - 2); c <= std::min(15, x + 2); ++c) {
-                            touches |= ((rows[r] >> c) & 1u) != 0u;
-                        }
-                    }
-                    rows[y] ^= 1u << x;
-                    CHECK((match() == int(i)) == !touches);
-                    rows[y] ^= 1u << x;
-                }
-            }
+            CHECK(ships.index.anchor[i] == anchor);
+            check_stencil(ships.index, i, rows);
         }
     }
     // Same 12-bit key, different suffixes, a duplicate and a disconnected shape.
@@ -220,9 +241,9 @@ void test_ship_index() {
     table.entries[2] = table.entries[1];
     table.entries[3] = table.entries[0];
     table.entries[3].bb = 9;
-    const auto index = cuda::detail::make_device_ships(&table);
+    const auto ships = cuda::detail::make_device_ships(&table);
     auto match = [&](uint32_t bits) {
-        return cuda::detail::match_ship_window(index, [&](int y) { return y == 2 ? bits << 7 : 0u; });
+        return ships.index.match([&](int y) { return y == 2 ? bits << 7 : 0u; });
     };
     CHECK(match(15) == 0);
     CHECK(match(7) == 1);
@@ -1369,6 +1390,7 @@ void test_progress_streaming_and_exhaustive_wide() {
 }  // namespace
 
 int main() {
+    test_ash_index();
     test_ship_index();
     test_indexed_period_history();
     test_gpu_rule_plan_and_512_masks();

@@ -18,6 +18,7 @@ namespace {
 
 __constant__ detail::DeviceRulePlan c_soup_plan{};
 __constant__ detail::DeviceShipTable c_soup_ships{};
+__constant__ detail::AshTable c_soup_ash = detail::make_ash_table();
 
 // A pair of generations has radius two. If the inputs match the preceding
 // even phase over all 32 rows plus a two-row halo, both outputs can be
@@ -688,7 +689,7 @@ __global__ void stage_a_pipeline_kernel(const uint64_t* __restrict__ d_init_64,
                         int ax0 = 0, ay0 = 0;
                         uint32_t arows[4]{};
                         const int sid = detail::try_match_isolated_ash4<64, 2>(
-                            s_a_grid[warp_in_blk], sx, ry, ash_enable_mask, ax0, ay0, arows);
+                            s_a_grid[warp_in_blk], c_soup_ash, sx, ry, ash_enable_mask, ax0, ay0, arows);
                         if (sid >= 0) {
                             ++local_ash[sid];
                             #pragma unroll
@@ -1543,7 +1544,7 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
                         int ax0 = 0, ay0 = 0;
                         uint32_t arows[4]{};
                         const int sid = detail::try_match_isolated_ash4<128, 4>(
-                            s_plane, sx, y, ash_enable_mask, ax0, ay0, arows);
+                            s_plane, c_soup_ash, sx, y, ash_enable_mask, ax0, ay0, arows);
                         if (sid >= 0) {
                             ++local_ash[sid];
                             #pragma unroll
@@ -2430,7 +2431,7 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
                         int ax0 = 0, ay0 = 0;
                         uint32_t arows[4]{};
                         const int sid = detail::try_match_isolated_ash4<256, 8>(
-                            s_plane, sx, y, ash_enable_mask, ax0, ay0, arows);
+                            s_plane, c_soup_ash, sx, y, ash_enable_mask, ax0, ay0, arows);
                         if (sid >= 0) {
                             ++local_ash[sid];
                             #pragma unroll
@@ -2829,7 +2830,7 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
                         int ax0 = 0, ay0 = 0;
                         uint32_t arows[4]{};
                         const int sid = detail::try_match_isolated_ash4<512, 16>(
-                            planes[out_buf], sx, ry, ash_enable_mask, ax0, ay0, arows);
+                            planes[out_buf], c_soup_ash, sx, ry, ash_enable_mask, ax0, ay0, arows);
                         if (sid >= 0) {
                             ++local_ash[sid];
                             #pragma unroll
