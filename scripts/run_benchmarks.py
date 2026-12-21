@@ -1529,6 +1529,33 @@ def write_gpu_summary_md(report: Dict[str, Any], out_path: Path) -> None:
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def gpu_soup_specs(quick: bool) -> List[Tuple[str, str, int, int, str]]:
+    return [
+        ("G1_soup_B3S23", "B3/S23", 20000 if quick else 100000, 25000, "gpubench_b3s23_"),
+        ("G2_soup_INT_tlife", "B3/S2-i34q", 10000 if quick else 50000, 25000, "gpubench_tlife_"),
+        ("G3_soup_INT_semiexp", "B2e3-jnqr8/S234cijrty", 400 if quick else 2000, 1000, "gpubench_semiexp_"),
+    ]
+
+
+def gpu_gun_specs(
+    quick: bool, artifacts_dir: Path
+) -> List[Tuple[str, str, str, str, int, str, int, int, Optional[Path]]]:
+    gosper_inc_path = artifacts_dir / "gosper_incomplete.rle"
+    gosper_inc_path.write_text(
+        "x = 25, y = 9, rule = B3/S23\n"
+        "24bo$22bobo$12b2o6b2o$11bo3bo4b2o$2o8bo5bo3b2o$2o8bo3bob2o4bobo$"
+        "10bo5bo7bo$11bo3bo$12b2o!\n",
+        encoding="utf-8",
+    )
+
+    gun_soup_n = 4096 if quick else 32768
+    return [
+        ("G4_gun_INT_soup", "B3/S2-i34q", "soup", "D2_+1", gun_soup_n, "m5_int_gun_", 512, 2048, None),
+        ("G5_gun_B3S23_soup", "B3/S23", "soup", "C1", gun_soup_n, "gpubench_b3s23_gun_", 512, 2048, None),
+        ("G6_gun_B3S23_reaction", "B3/S23", "reaction", "C1", 0, "", 256, 1024, gosper_inc_path),
+    ]
+
+
 def run_gpu_bench(args: argparse.Namespace) -> int:
     golx_bin = resolve_golx_bin(args.golx_bin)
     if golx_bin is None or not golx_bin.exists():
@@ -1551,13 +1578,8 @@ def run_gpu_bench(args: argparse.Namespace) -> int:
     print(f"[gpu-bench] GPU: {env_info.get('gpu', 'none')}", flush=True)
     print(f"[gpu-bench] CPU: {env_info.get('cpu_model', env_info.get('machine', ''))} (threads_max={t_max})", flush=True)
 
-    soup_specs = [
-        ("G1_soup_B3S23", "B3/S23", 20000 if args.quick else 100000, 25000, "gpubench_b3s23_"),
-        ("G2_soup_INT_tlife", "B3/S2-i34q", 10000 if args.quick else 50000, 25000, "gpubench_tlife_"),
-        ("G3_soup_INT_semiexp", "B2e3-jnqr8/S234cijrty", 400 if args.quick else 2000, 1000, "gpubench_semiexp_"),
-    ]
     soup_benchmarks: List[Dict[str, Any]] = []
-    for cid, rule, soups, max_gen, seed in soup_specs:
+    for cid, rule, soups, max_gen, seed in gpu_soup_specs(args.quick):
         print(f"[gpu-bench] Running {cid} ({rule}, n={soups}, max_gen={max_gen})...", flush=True)
         res = _run_soup_gpu_case(cid, rule, soups, max_gen, seed, t_max, trials, baseline_trials, golx_bin, artifacts_dir)
         soup_benchmarks.append(res)
@@ -1569,21 +1591,8 @@ def run_gpu_bench(args: argparse.Namespace) -> int:
             flush=True,
         )
 
-    gosper_inc_path = artifacts_dir / "gosper_incomplete.rle"
-    gosper_inc_path.write_text(
-        "x = 25, y = 9, rule = B3/S23\n"
-        "24bo$22bobo$12b2o6b2o$11bo3bo4b2o$2o8bo5bo3b2o$2o8bo3bob2o4bobo$"
-        "10bo5bo7bo$11bo3bo$12b2o!\n",
-        encoding="utf-8",
-    )
-
     gun_benchmarks: List[Dict[str, Any]] = []
-    gun_soup_n = 4096 if args.quick else 32768
-    for cid, rule, gmode, sym, n_soups, seed, sgen, mgen, in_path in [
-        ("G4_gun_INT_soup", "B3/S2-i34q", "soup", "D2_+1", gun_soup_n, "m5_int_gun_", 512, 2048, None),
-        ("G5_gun_B3S23_soup", "B3/S23", "soup", "C1", gun_soup_n, "gpubench_b3s23_gun_", 512, 2048, None),
-        ("G6_gun_B3S23_reaction", "B3/S23", "reaction", "C1", 0, "", 256, 1024, gosper_inc_path),
-    ]:
+    for cid, rule, gmode, sym, n_soups, seed, sgen, mgen, in_path in gpu_gun_specs(args.quick, artifacts_dir):
         print(f"[gpu-bench] Running {cid} ({rule}, mode={gmode}, sym={sym})...", flush=True)
         res = _run_gun_gpu_case(
             cid, rule, gmode, sym, n_soups, seed, sgen, mgen, t_max, trials, golx_bin, artifacts_dir, in_path
