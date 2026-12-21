@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <mutex>
 #include <sstream>
@@ -1795,6 +1796,108 @@ GunResult run_gun_search(const GunConfig& cfg,
         return el >= cfg.max_time_sec;
     };
 
+    // The logical batch remains the boundary for stopping, ordering and
+    // publishing records. For long GPU runs, give the CPU the first hits
+    // while the caller's CUDA context screens the next part of that batch.
+    using Rows = std::array<uint64_t, 64>;
+    using Indices = std::vector<uint64_t>;
+    auto process_batch = [&](uint64_t base, size_t count, bool can_split,
+                             auto screen_gpu, auto load_rows) {
+        std::vector<GunRecord> chunk_recs;
+        std::vector<MotionCache> motions(static_cast<size_t>(nthreads));
+        auto parallel = [&](auto work) {
+            std::vector<std::jthread> threads;
+            for (int t = 1; t < nthreads; ++t) threads.emplace_back(work, t);
+            work(0);
+        };
+        auto verify = [&](const Indices& hits, bool gpu) {
+            if (hits.empty()) return;
+            std::atomic<size_t> next{0};
+            std::atomic<bool> stop{false};
+            std::vector<std::vector<GunRecord>> records(static_cast<size_t>(nthreads));
+            parallel([&](int tid) {
+                Rows rows{};
+                while (!stop.load(std::memory_order_relaxed)) {
+                    const size_t h = next.fetch_add(1, std::memory_order_relaxed);
+                    if (h >= hits.size()) break;
+                    if (cfg.max_time_sec > 0.0 && (h & 31u) == 0u && time_exceeded()) {
+                        stop.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    const uint64_t idx = hits[h];
+                    GunRecord rec;
+                    if (extract_and_verify_gun(load_rows(idx, rows), idx, cfg, rule, compiled,
+                                               gpu ? "gpu" : "cpu", t_start, motions[tid], rec)) {
+                        records[tid].push_back(std::move(rec));
+                    }
+                }
+            });
+            for (auto& batch : records) {
+                for (auto& record : batch) chunk_recs.push_back(std::move(record));
+            }
+            if (stop.load(std::memory_order_relaxed)) stopped_early = true;
+        };
+
+        bool gpu = try_gpu;
+        size_t screened = 0;
+        if (gpu) {
+            const bool overlap = can_split && nthreads > 1 && count >= 16384 &&
+                cfg.max_time_sec <= 0 && !desktop::enabled.load(std::memory_order_relaxed) &&
+                gpu_plan.tier == cuda::GpuRuleTier::B3S23Fast;
+            // Balance the parts instead of leaving a tiny launch at the
+            // end. Larger batches have enough work for three launches.
+            const size_t parts = !overlap ? 1 : (count <= 24576 ? 2 : 3);
+            const size_t part_size = (count + parts - 1) / parts;
+            std::future<void> pending;
+            for (size_t offset = 0; offset < count; offset += part_size) {
+                const size_t n = std::min(part_size, count - offset);
+                Indices hits;
+                gpu = screen_gpu(base + offset, n, hits);
+                // At most one CPU task owns the per-worker caches and records.
+                if (pending.valid()) pending.get();
+                if (!gpu) break;
+                screened += hits.size();
+                if (offset + n == count) {
+                    desktop::visit(count);
+                    verify(hits, true);
+                } else if (!hits.empty()) {
+                    pending = std::async([&, part = std::move(hits)] { verify(part, true); });
+                }
+            }
+        }
+        if (gpu) {
+            any_gpu_ran = true;
+        } else {
+            // A failed device launch discards all partial results and
+            // screens the original batch on the CPU, as in the serial path.
+            any_cpu_ran = true;
+            chunk_recs.clear();
+            std::vector<uint8_t> flags(count);
+            std::atomic<size_t> next{0};
+            parallel([&](int) {
+                Rows rows{};
+                for (;;) {
+                    const size_t begin = next.fetch_add(64, std::memory_order_relaxed);
+                    if (begin >= count) break;
+                    const size_t end = std::min(begin + 64, count);
+                    for (size_t i = begin; i < end; ++i) {
+                        flags[i] = screen_single_64x64_cpu(compiled, load_rows(base + i, rows), cfg.screen_gen);
+                    }
+                    desktop::visit(end - begin);
+                }
+            });
+            Indices hits;
+            for (size_t i = 0; i < count; ++i) {
+                if (flags[i]) hits.push_back(base + i);
+            }
+            screened = hits.size();
+            verify(hits, false);
+        }
+        result.candidates_tested += count;
+        result.candidates_screened_in += screened;
+        accept_chunk_records(chunk_recs);
+    };
+
     if (cfg.mode == GunMode::Soup) {
         const uint64_t total_soups = cfg.soups;
         const uint64_t max_batch = try_gpu ? 49152ULL : 8192ULL;
@@ -1817,12 +1920,10 @@ GunResult run_gun_search(const GunConfig& cfg,
                 }
             }
 
-            std::vector<cuda::CudaGunCandidateHit> hits;
-            bool ran_gpu_chunk = false;
-            if (try_gpu) {
+            auto screen = [&](uint64_t start, size_t n, Indices& indices) {
                 cuda::CudaGunSoupRequest req;
-                req.start_idx = start_idx;
-                req.count = count;
+                req.start_idx = start;
+                req.count = static_cast<uint32_t>(n);
                 req.seed_prefix = cfg.seed;
                 req.symmetry = cfg.symmetry;
                 req.use_hashsoup = cfg.use_hashsoup;
@@ -1836,109 +1937,23 @@ GunResult run_gun_search(const GunConfig& cfg,
                 req.max_period = cfg.max_period;
                 req.host_seeds_fallback = need_host_fallback ? &fallback_seeds : nullptr;
                 req.ship_table = &gpu_ship_table;
-                ran_gpu_chunk = cuda::screen_guns_soup_cuda(gpu_plan, req, hits);
-            }
-
-            if (ran_gpu_chunk) {
-                any_gpu_ran = true;
-                desktop::visit(count);
-            } else {
-                any_cpu_ran = true;
-                hits.clear();
-                std::vector<uint8_t> hit_flags(count, 0u);
-                std::atomic<uint32_t> next_i{0};
-                auto worker_screen = [&]() {
-                    std::array<uint64_t, 64> rows{};
-                    while (true) {
-                        const uint32_t b = next_i.fetch_add(64u, std::memory_order_relaxed);
-                        if (b >= count) break;
-                        const uint32_t e = std::min(b + 64u, count);
-                        for (uint32_t i = b; i < e; ++i) {
-                            const uint64_t sidx = start_idx + static_cast<uint64_t>(i);
-                            if (cfg.use_hashsoup) {
-                                center_seed_to_64x64(hashsoup(cfg.seed + std::to_string(sidx), cfg.symmetry), rows);
-                            } else {
-                                generate_prng_64x64(sidx, seed_hash, cfg.width, cfg.height, cfg.density_pct, rows);
-                            }
-                            hit_flags[i] = screen_single_64x64_cpu(compiled, rows, cfg.screen_gen);
-                        }
-                        desktop::visit(e - b);
-                    }
-                };
-                if (nthreads == 1) {
-                    worker_screen();
+                std::vector<cuda::CudaGunCandidateHit> hits;
+                if (!cuda::screen_guns_soup_cuda(gpu_plan, req, hits)) return false;
+                indices.reserve(hits.size());
+                for (const auto& hit : hits) indices.push_back(hit.source_index);
+                return true;
+            };
+            auto load = [&](uint64_t index, Rows& rows) -> const Rows& {
+                if (!fallback_seeds.empty()) {
+                    center_seed_to_64x64(fallback_seeds[static_cast<size_t>(index - start_idx)], rows);
+                } else if (cfg.use_hashsoup) {
+                    center_seed_to_64x64(hashsoup(cfg.seed + std::to_string(index), cfg.symmetry), rows);
                 } else {
-                    std::vector<std::thread> ths;
-                    ths.reserve(static_cast<size_t>(nthreads));
-                    for (int t = 0; t < nthreads; ++t) ths.emplace_back(worker_screen);
-                    for (auto& th : ths) th.join();
+                    generate_prng_64x64(index, seed_hash, cfg.width, cfg.height, cfg.density_pct, rows);
                 }
-                for (uint32_t i = 0; i < count; ++i) {
-                    if (hit_flags[i] != 0u) {
-                        hits.push_back(cuda::CudaGunCandidateHit{
-                            start_idx + static_cast<uint64_t>(i),
-                            hit_flags[i],
-                        });
-                    }
-                }
-            }
-
-            result.candidates_tested += count;
-            result.candidates_screened_in += hits.size();
-
-            // Verify hits on CPU (multi-threaded)
-            if (!hits.empty()) {
-                const char* bname = ran_gpu_chunk ? "gpu" : "cpu";
-                std::vector<std::vector<GunRecord>> thread_recs(static_cast<size_t>(nthreads));
-                std::atomic<size_t> next_h{0};
-                std::atomic<bool> stop_verify{false};
-
-                auto worker_verify = [&](int tid) {
-                    MotionCache motions;
-                    std::array<uint64_t, 64> rows{};
-                    while (!stop_verify.load(std::memory_order_relaxed)) {
-                        const size_t h = next_h.fetch_add(1, std::memory_order_relaxed);
-                        if (h >= hits.size()) break;
-                        if (cfg.max_time_sec > 0.0 && (h & 31u) == 0u && time_exceeded()) {
-                            stop_verify.store(true, std::memory_order_relaxed);
-                            break;
-                        }
-                        const uint64_t sidx = hits[h].source_index;
-                        if (cfg.use_hashsoup) {
-                            if (ran_gpu_chunk && need_host_fallback) {
-                                center_seed_to_64x64(fallback_seeds[static_cast<size_t>(sidx - start_idx)], rows);
-                            } else {
-                                center_seed_to_64x64(hashsoup(cfg.seed + std::to_string(sidx), cfg.symmetry), rows);
-                            }
-                        } else {
-                            generate_prng_64x64(sidx, seed_hash, cfg.width, cfg.height, cfg.density_pct, rows);
-                        }
-                        GunRecord rec;
-                        if (extract_and_verify_gun(rows, sidx, cfg, rule, compiled, bname, t_start, motions, rec)) {
-                            thread_recs[static_cast<size_t>(tid)].push_back(std::move(rec));
-                        }
-                    }
-                };
-
-                if (nthreads == 1) {
-                    worker_verify(0);
-                } else {
-                    std::vector<std::thread> ths;
-                    ths.reserve(static_cast<size_t>(nthreads));
-                    for (int t = 0; t < nthreads; ++t) ths.emplace_back(worker_verify, t);
-                    for (auto& th : ths) th.join();
-                }
-
-                std::vector<GunRecord> chunk_recs;
-                for (auto& tr : thread_recs) {
-                    for (auto& r : tr) chunk_recs.push_back(std::move(r));
-                }
-                accept_chunk_records(chunk_recs);
-                if (stop_verify.load(std::memory_order_relaxed)) {
-                    stopped_early = true;
-                }
-            }
-
+                return rows;
+            };
+            process_batch(start_idx, count, !need_host_fallback, screen, load);
             start_idx += count;
         }
     } else {
@@ -1957,94 +1972,19 @@ GunResult run_gun_search(const GunConfig& cfg,
             const size_t count = std::min(batch_size, total_seeds - offset);
             if (batch_size < max_batch) batch_size = std::min<size_t>(max_batch, batch_size * 2u);
 
-            std::vector<uint8_t> hit_flags;
-            bool ran_gpu_chunk = false;
-            if (try_gpu) {
-                ran_gpu_chunk = cuda::screen_guns_reaction_cuda_ptr(
-                    gpu_plan, seeds.data() + offset, count,
-                    cfg.screen_gen, cfg.max_gen, cfg.min_period, cfg.max_period,
-                    &gpu_ship_table, hit_flags);
-            }
-
-            if (ran_gpu_chunk) {
-                any_gpu_ran = true;
-                desktop::visit(count);
-            } else {
-                any_cpu_ran = true;
-                hit_flags.assign(count, 0u);
-                std::atomic<size_t> next_i{0};
-                auto worker_screen = [&]() {
-                    while (true) {
-                        const size_t b = next_i.fetch_add(64u, std::memory_order_relaxed);
-                        if (b >= count) break;
-                        const size_t e = std::min(b + 64u, count);
-                        for (size_t i = b; i < e; ++i) {
-                            hit_flags[i] = screen_single_64x64_cpu(compiled, seeds[offset + i], cfg.screen_gen);
-                        }
-                        desktop::visit(e - b);
-                    }
-                };
-                if (nthreads == 1) {
-                    worker_screen();
-                } else {
-                    std::vector<std::thread> ths;
-                    ths.reserve(static_cast<size_t>(nthreads));
-                    for (int t = 0; t < nthreads; ++t) ths.emplace_back(worker_screen);
-                    for (auto& th : ths) th.join();
+            auto screen = [&](uint64_t start, size_t n, Indices& indices) {
+                std::vector<uint8_t> flags;
+                if (!cuda::screen_guns_reaction_cuda_ptr(
+                        gpu_plan, seeds.data() + start, n,
+                        cfg.screen_gen, cfg.max_gen, cfg.min_period, cfg.max_period,
+                        &gpu_ship_table, flags)) return false;
+                for (size_t i = 0; i < n; ++i) {
+                    if (flags[i]) indices.push_back(start + i);
                 }
-            }
-
-            std::vector<size_t> hit_indices;
-            for (size_t i = 0; i < count; ++i) {
-                if (hit_flags[i] != 0u) hit_indices.push_back(offset + i);
-            }
-
-            result.candidates_tested += count;
-            result.candidates_screened_in += hit_indices.size();
-
-            if (!hit_indices.empty()) {
-                const char* bname = ran_gpu_chunk ? "gpu" : "cpu";
-                std::vector<std::vector<GunRecord>> thread_recs(static_cast<size_t>(nthreads));
-                std::atomic<size_t> next_h{0};
-                std::atomic<bool> stop_verify{false};
-
-                auto worker_verify = [&](int tid) {
-                    MotionCache motions;
-                    while (!stop_verify.load(std::memory_order_relaxed)) {
-                        const size_t h = next_h.fetch_add(1, std::memory_order_relaxed);
-                        if (h >= hit_indices.size()) break;
-                        if (cfg.max_time_sec > 0.0 && (h & 31u) == 0u && time_exceeded()) {
-                            stop_verify.store(true, std::memory_order_relaxed);
-                            break;
-                        }
-                        const size_t sidx = hit_indices[h];
-                        GunRecord rec;
-                        if (extract_and_verify_gun(seeds[sidx], static_cast<uint64_t>(sidx),
-                                                   cfg, rule, compiled, bname, t_start, motions, rec)) {
-                            thread_recs[static_cast<size_t>(tid)].push_back(std::move(rec));
-                        }
-                    }
-                };
-
-                if (nthreads == 1) {
-                    worker_verify(0);
-                } else {
-                    std::vector<std::thread> ths;
-                    ths.reserve(static_cast<size_t>(nthreads));
-                    for (int t = 0; t < nthreads; ++t) ths.emplace_back(worker_verify, t);
-                    for (auto& th : ths) th.join();
-                }
-
-                std::vector<GunRecord> chunk_recs;
-                for (auto& tr : thread_recs) {
-                    for (auto& r : tr) chunk_recs.push_back(std::move(r));
-                }
-                accept_chunk_records(chunk_recs);
-                if (stop_verify.load(std::memory_order_relaxed)) {
-                    stopped_early = true;
-                }
-            }
-
+                return true;
+            };
+            auto load = [&](uint64_t index, Rows&) -> const Rows& { return seeds[index]; };
+            process_batch(offset, count, true, screen, load);
             offset += count;
         }
     }
