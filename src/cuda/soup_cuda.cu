@@ -19,6 +19,17 @@ namespace {
 __constant__ detail::DeviceRulePlan c_soup_plan{};
 __constant__ GpuShipPeelTable c_soup_ships;
 
+// A pair of generations has radius two. If the inputs match the preceding
+// even phase over all 32 rows plus a two-row halo, both outputs can be
+// reused. Keep bits 0..3 for the existing block status and bit 4 as padding
+// so even warp zero can signal its (nonexistent) northern neighbour.
+__device__ __forceinline__ uint32_t pair_change_flags(uint32_t changed, unsigned warp) {
+    const uint32_t wake = ((changed & 3u) != 0u) | ((changed != 0u) << 1) |
+                          (((changed & 0xc0000000u) != 0u) << 2);
+    return ((changed != 0u) ? 2u : 0u) | (wake << (4u + warp));
+}
+
+
 // =============================================================================
 // Device Data Structures & Helpers
 // =============================================================================
@@ -967,12 +978,17 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
             return !__syncthreads_or(bad);
         };
 
+        bool wake_pair = true;
         while (gen + 2 <= limit_gen) {
-            const uint4 p1_new = eval_row_128_from_halo(cur, 0);
+            // Ship removal edits the current phase after the votes. Always
+            // recompute the following pair. All lanes still publish halos
+            // and reach both block barriers, including sleeping warps.
+            const bool evolve = wake_pair || steps_since_peel == 0;
+            const uint4 p1_new = evolve ? eval_row_128_from_halo(cur, 0) : p1;
             if (lane == 0)  s_halo[1][warp_id * 2 + 0] = p1_new;
             if (lane == 31) s_halo[1][warp_id * 2 + 1] = p1_new;
             __syncthreads();
-            const uint4 cur_new = eval_row_128_from_halo(p1_new, 1);
+            const uint4 cur_new = evolve ? eval_row_128_from_halo(p1_new, 1) : cur;
 
             const int fslot = (steps_in_b >> 1) & 1;
             gen += 2;
@@ -998,7 +1014,7 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
 
             uint32_t warp_bits = 0u;
             if (__any_sync(0xFFFFFFFFu, lane_border)) warp_bits |= 1u;
-            if (__any_sync(0xFFFFFFFFu, lane_p2_diff)) warp_bits |= 2u;
+            warp_bits |= pair_change_flags(__ballot_sync(0xFFFFFFFFu, lane_p2_diff), warp_id);
             if (__any_sync(0xFFFFFFFFu, lane_nonempty)) warp_bits |= 4u;
             if (__any_sync(0xFFFFFFFFu, lane_diff_odd)) warp_bits |= 8u;
             if (lane == 0)  s_halo[0][warp_id * 2 + 0] = cur_new;
@@ -1008,6 +1024,7 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
             __syncthreads();
 
             const uint32_t bflags = s_loop_flags[fslot];
+            wake_pair = (bflags & (1u << (5u + warp_id))) != 0u;
             border_128 = (bflags & 1u) != 0u;
             p2_eq = (steps_since_peel >= 4) && ((bflags & 2u) == 0u);
             empty_128 = ((bflags & 4u) == 0u) && !border_128;
@@ -1819,9 +1836,12 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
             return !__syncthreads_or(bad);
         };
 
+        bool wake_pair = true;
         while (gen + 2 <= limit_gen) {
-            uint4 p1_new_lo, p1_new_hi, cur_new_lo, cur_new_hi;
-            eval_row_256_from_halo(cur_lo, cur_hi, 0, p1_new_lo, p1_new_hi);
+            const bool evolve = wake_pair || steps_since_peel == 0;
+            uint4 p1_new_lo = p1_lo, p1_new_hi = p1_hi;
+            uint4 cur_new_lo = cur_lo, cur_new_hi = cur_hi;
+            if (evolve) eval_row_256_from_halo(cur_lo, cur_hi, 0, p1_new_lo, p1_new_hi);
             if (lane == 0) {
                 s_halo[1][warp_id * 2 + 0][0] = p1_new_lo;
                 s_halo[1][warp_id * 2 + 0][1] = p1_new_hi;
@@ -1831,7 +1851,7 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
                 s_halo[1][warp_id * 2 + 1][1] = p1_new_hi;
             }
             __syncthreads();
-            eval_row_256_from_halo(p1_new_lo, p1_new_hi, 1, cur_new_lo, cur_new_hi);
+            if (evolve) eval_row_256_from_halo(p1_new_lo, p1_new_hi, 1, cur_new_lo, cur_new_hi);
 
             const int fslot = (steps_in_b2 >> 1) & 1;
             gen += 2;
@@ -1859,7 +1879,7 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
 
             uint32_t warp_bits = 0u;
             if (__any_sync(0xFFFFFFFFu, lane_border)) warp_bits |= 1u;
-            if (__any_sync(0xFFFFFFFFu, diff2 != 0u)) warp_bits |= 2u;
+            warp_bits |= pair_change_flags(__ballot_sync(0xFFFFFFFFu, diff2 != 0u), warp_id);
             if (__any_sync(0xFFFFFFFFu, both_or != 0u)) warp_bits |= 4u;
             if (__any_sync(0xFFFFFFFFu, diff_odd != 0u)) warp_bits |= 8u;
             if (lane == 0) {
@@ -1875,6 +1895,7 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
             __syncthreads();
 
             const uint32_t bflags = s_loop_flags[fslot];
+            wake_pair = (bflags & (1u << (5u + warp_id))) != 0u;
             border_256 = (bflags & 1u) != 0u;
             p2_eq = (steps_since_peel >= 4) && ((bflags & 2u) == 0u);
             empty_256 = ((bflags & 4u) == 0u) && !border_256;

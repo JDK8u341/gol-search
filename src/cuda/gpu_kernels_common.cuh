@@ -506,7 +506,11 @@ __device__ __forceinline__ void eval_rule_row256_tier(
     const uint32_t rc[8],
     const uint32_t rs[8],
     uint32_t out[8]) {
-    #pragma unroll 2
+    // Fixed offsets keep the paired gun rows in registers in the hot paths.
+    // Bound code size for the generic totalistic and LUT evaluators.
+    constexpr int unroll_words =
+        (Tier == GpuRuleTier::B3S23Fast || Tier == GpuRuleTier::IntPatch) ? 8 : 2;
+    #pragma unroll unroll_words
     for (int w = 0; w < 8; ++w) {
         const uint32_t se = (w < 7) ? __funnelshift_r(rs[w], rs[w + 1], 1) : (rs[w] >> 1);
         const uint32_t sw = (w > 0) ? __funnelshift_l(rs[w - 1], rs[w], 1) : (rs[w] << 1);
@@ -962,9 +966,9 @@ __device__ __forceinline__ int try_match_isolated_ash4(
 // Extracts an exact Moore-2 isolated component <= 6x6 starting at top-most left-most seed (sx, sy)
 // inside a 16x10 window [sx-7..sx+8] x [sy-2..sy+7] from s_plane[H+2][W_WORDS].
 // Matches against `ship_tbl`. Returns entry index in [0..num_entries-1] if matched, else -1.
-template <int H, int W_WORDS>
+template <int H, int W_WORDS, int STRIDE = W_WORDS>
 __device__ __forceinline__ int try_match_isolated_ship6(
-    const uint32_t s_plane[][W_WORDS],
+    const uint32_t s_plane[][STRIDE],
     const GpuShipPeelTable& ship_tbl,
     int sx,
     int sy,

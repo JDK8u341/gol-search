@@ -743,7 +743,7 @@ __global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
 
 // =============================================================================
 // Stage C Kernel: 256x256 Full-Horizon Gun Filter (128 threads/block = 2 rows/thread)
-//   - Double-buffered s_plane[2][258][8] (~16.5 KiB static shmem)
+//   - Double-buffered s_plane[2][258][9] (last word pads the shared stride)
 //   - Dynamic s_regs sized to plan.num_regs * 128 * 4 (<= 16 KiB, total ALWAYS <= 36 KiB!)
 //   - Wide 64-cell Sound Rim Ship Peeling every 4 gens
 //   - Exact p1/p2 + empty + 64-slot 128-bit grid-hash p<=64 periodicity rejection
@@ -759,7 +759,9 @@ __global__ void gun_stage_c_256_kernel(const uint32_t* __restrict__ d_c_indices,
                                        int max_period,
                                        uint8_t* __restrict__ d_hit_flags) {
     extern __shared__ uint32_t s_dyn_regs[];
-    __shared__ uint32_t s_plane[2][258][8];
+    // Consecutive lanes own two rows each. The 18-word spacing spreads
+    // scalar accesses over 16 banks instead of the same two banks.
+    __shared__ uint32_t s_plane[2][258][9];
     __shared__ uint64_t s_w0[4];
     __shared__ uint64_t s_w1[4];
     // Both warps must still be able to read s_w0 when one finishes voting.
@@ -928,7 +930,7 @@ __global__ void gun_stage_c_256_kernel(const uint32_t* __restrict__ d_c_indices,
                             int sx0 = 0, sy0 = 0;
                             uint8_t sw = 0, sh = 0;
                             uint32_t srows[6]{};
-                            const int eidx = detail::try_match_isolated_ship6<256, 8>(
+                            const int eidx = detail::try_match_isolated_ship6<256, 8, 9>(
                                 s_plane[buf], c_gun_ships, sx, ry, sx0, sy0, sw, sh, srows);
                             if (eidx >= 0) {
                                 const GpuShipEntry& se = c_gun_ships.entries[eidx];
