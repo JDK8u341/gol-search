@@ -115,7 +115,7 @@ bool is_valid_small_ash_pattern(const Pattern2D& pat,
         gen0[oy + y] |= (1ULL << (ox + x));
     }
     for (int t = 1; t <= 2; ++t) {
-        compiled.step_64x64_scalar(cur, nxt);
+        compiled.step_64x64(cur, nxt);
         std::memcpy(cur, nxt, sizeof(cur));
         bool eq = true;
         for (int y = 0; y < 64; ++y) {
@@ -260,7 +260,7 @@ GpuShipPeelTable build_gpu_ship_peel_table(const CompiledRule& compiled,
             bool ok = true;
 
             for (int t = 1; t <= 12; ++t) {
-                compiled.step_64x64_scalar(cur, nxt);
+                compiled.step_64x64(cur, nxt);
                 std::memcpy(cur, nxt, sizeof(cur));
                 uint64_t bb = 0;
                 int cx = 0, cy = 0, cw = 0, ch = 0;

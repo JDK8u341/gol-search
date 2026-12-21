@@ -17,7 +17,7 @@ namespace {
 
 static_assert(sizeof(GpuRulePlan) % 4 == 0, "GpuRulePlan must be 4-byte aligned");
 
-__constant__ GpuRulePlan c_gun_plan;
+__constant__ detail::DeviceRulePlan c_gun_plan{};
 __constant__ GpuShipPeelTable c_gun_ships;
 
 // =============================================================================
@@ -444,6 +444,8 @@ __global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
     __shared__ uint32_t s_plane[2][130][4];
     __shared__ uint64_t s_w0[4];
     __shared__ uint64_t s_w1[4];
+    // Both warps must still be able to read s_w0 when one finishes voting.
+    __shared__ uint32_t s_matches[2];
     __shared__ uint64_t s_h0[64];
     __shared__ uint64_t s_h1[64];
     __shared__ MatchedRimShip s_ships[8];
@@ -689,14 +691,12 @@ __global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
                     slot_match = (s_h0[ps] == tot0 && s_h1[ps] == tot1);
                 }
             }
-            const uint32_t m_lo = __ballot_sync(0xFFFFFFFFu, (warp_id == 0u) && slot_match);
-            const uint32_t m_hi = __ballot_sync(0xFFFFFFFFu, (warp_id == 1u) && slot_match);
-            if (tid == 0u) s_w0[0] = m_lo;
-            if (tid == 32u) s_w0[1] = m_hi;
+            const uint32_t matches = __ballot_sync(0xFFFFFFFFu, slot_match);
+            if (lane == 0u && warp_id < 2u) s_matches[warp_id] = matches;
             __syncthreads();
             if (tid == 0u) {
-                const uint32_t ml = static_cast<uint32_t>(s_w0[0]);
-                const uint32_t mh = static_cast<uint32_t>(s_w0[1]);
+                const uint32_t ml = s_matches[0];
+                const uint32_t mh = s_matches[1];
                 int found_dp = -1;
                 if (ml != 0u) found_dp = __ffs(static_cast<int>(ml));
                 else if (mh != 0u) found_dp = 32 + __ffs(static_cast<int>(mh));
@@ -762,6 +762,8 @@ __global__ void gun_stage_c_256_kernel(const uint32_t* __restrict__ d_c_indices,
     __shared__ uint32_t s_plane[2][258][8];
     __shared__ uint64_t s_w0[4];
     __shared__ uint64_t s_w1[4];
+    // Both warps must still be able to read s_w0 when one finishes voting.
+    __shared__ uint32_t s_matches[2];
     __shared__ uint64_t s_h0[64];
     __shared__ uint64_t s_h1[64];
     __shared__ MatchedRimShip s_ships[8];
@@ -1034,14 +1036,12 @@ __global__ void gun_stage_c_256_kernel(const uint32_t* __restrict__ d_c_indices,
                     slot_match = (s_h0[ps] == tot0 && s_h1[ps] == tot1);
                 }
             }
-            const uint32_t m_lo = __ballot_sync(0xFFFFFFFFu, (warp_id == 0u) && slot_match);
-            const uint32_t m_hi = __ballot_sync(0xFFFFFFFFu, (warp_id == 1u) && slot_match);
-            if (tid == 0u) s_w0[0] = m_lo;
-            if (tid == 32u) s_w0[1] = m_hi;
+            const uint32_t matches = __ballot_sync(0xFFFFFFFFu, slot_match);
+            if (lane == 0u && warp_id < 2u) s_matches[warp_id] = matches;
             __syncthreads();
             if (tid == 0u) {
-                const uint32_t ml = static_cast<uint32_t>(s_w0[0]);
-                const uint32_t mh = static_cast<uint32_t>(s_w0[1]);
+                const uint32_t ml = s_matches[0];
+                const uint32_t mh = s_matches[1];
                 int found_dp = -1;
                 if (ml != 0u) found_dp = __ffs(static_cast<int>(ml));
                 else if (mh != 0u) found_dp = 32 + __ffs(static_cast<int>(mh));
@@ -1333,7 +1333,7 @@ bool run_gun_chunk(GunCudaWorkspace& ws,
                    int screen_gen,
                    int max_gen,
                    int max_period) {
-    switch (detail::kernel_tier(plan)) {
+    switch (plan.tier) {
         case GpuRuleTier::B3S23Fast:
             return dispatch_gun_stages<GpuRuleTier::B3S23Fast>(
                 ws, plan, source_mode, base_soup_idx, prefix_len, sym_spec,
@@ -1359,9 +1359,9 @@ bool run_gun_chunk(GunCudaWorkspace& ws,
 }
 
 bool upload_gun_constants(cudaStream_t stream,
-                          const GpuRulePlan& plan,
+                          const detail::DeviceRulePlan& plan,
                           const GpuShipPeelTable* ship_table) {
-    if (cudaMemcpyToSymbolAsync(c_gun_plan, &plan, sizeof(GpuRulePlan), 0,
+    if (cudaMemcpyToSymbolAsync(c_gun_plan, &plan, sizeof(plan), 0,
                                 cudaMemcpyHostToDevice, stream) != cudaSuccess) {
         return false;
     }
@@ -1414,7 +1414,8 @@ bool screen_guns_soup_cuda(const GpuRulePlan& plan,
         return false;
     }
 
-    if (!upload_gun_constants(ws.stream, plan, req.ship_table)) return false;
+    const auto device_plan = detail::make_device_plan(plan);
+    if (!upload_gun_constants(ws.stream, device_plan, req.ship_table)) return false;
     if (!use_fallback_upload && req.use_hashsoup && !prehash_prefix.empty()) {
         if (cudaMemcpyAsync(ws.d_prefix, prehash_prefix.data(), prehash_prefix.size(),
                             cudaMemcpyHostToDevice, ws.stream) != cudaSuccess) {
@@ -1450,7 +1451,7 @@ bool screen_guns_soup_cuda(const GpuRulePlan& plan,
             }
         }
 
-        if (!run_gun_chunk(ws, plan, source_mode,
+        if (!run_gun_chunk(ws, device_plan, source_mode,
                            req.start_idx + static_cast<uint64_t>(offset),
                            static_cast<uint32_t>(prehash_prefix.size()),
                            sym_spec, req.prng_seed_hash,
@@ -1496,7 +1497,8 @@ bool screen_guns_reaction_cuda_ptr(const GpuRulePlan& plan,
     if (!ws.ensure(first_chunk, 1, first_chunk)) {
         return false;
     }
-    if (!upload_gun_constants(ws.stream, plan, ship_table)) return false;
+    const auto device_plan = detail::make_device_plan(plan);
+    if (!upload_gun_constants(ws.stream, device_plan, ship_table)) return false;
 
     const int eff_screen_gen = std::max(0, screen_gen);
     const int eff_max_gen = (max_gen > 0) ? max_gen : eff_screen_gen;
@@ -1514,7 +1516,7 @@ bool screen_guns_reaction_cuda_ptr(const GpuRulePlan& plan,
             return false;
         }
 
-        if (!run_gun_chunk(ws, plan, 2, 0ULL, 0u, dummy_sym, 0ULL, 0, 0, 0,
+        if (!run_gun_chunk(ws, device_plan, 2, 0ULL, 0u, dummy_sym, 0ULL, 0, 0, 0,
                            chunk_n, eff_screen_gen, eff_max_gen, max_period)) {
             return false;
         }

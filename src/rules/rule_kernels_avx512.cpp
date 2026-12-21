@@ -1,5 +1,6 @@
 #include "golx/rules/rule_compiler.hpp"
 #include "life_simd.hpp"
+#include "isotropic_simd.hpp"
 
 #include <algorithm>
 #include <array>
@@ -192,6 +193,10 @@ void eval_ops_8x64_avx512(const KernelPlan& plan, const __m512i in_padded[66], _
 
 struct LifeOps {
     using V = __m512i;
+    static V bit_and(V a, V b) { return _mm512_and_si512(a, b); }
+    static V bit_or(V a, V b) { return _mm512_or_si512(a, b); }
+    static V bit_xor(V a, V b) { return _mm512_xor_si512(a, b); }
+    static bool empty(V v) { return !_mm512_test_epi64_mask(v, v); }
     static V sum(V a, V b, V c) { return fa_sum_a512(a, b, c); }
     static V carry(V a, V b, V c) { return fa_carry_a512(a, b, c); }
     static V eval(V c, V sn, V sc, V ss, V hn, V hc, V hs) {
@@ -223,10 +228,12 @@ struct LifeOps {
 };
 
 using Life = LifeSimd<LifeOps>;
+using Orbits = OrbitSimd<LifeOps>;
 
 }  // namespace
 
-const LifeKernels life_avx512{Life::board<64>, Life::board<128>, Life::tile};
+const FixedKernels life_avx512{
+    Life::board<64>, Life::board<128>, Life::tile, Orbits::board<64>, Orbits::board<128>};
 
 void step_8x64_avx512_impl(const KernelPlan& plan, const uint64_t* in_soa_rows_64x8,
                            uint64_t* out_soa_rows_64x8) {
@@ -240,7 +247,11 @@ void step_8x64_avx512_impl(const KernelPlan& plan, const uint64_t* in_soa_rows_6
 
     alignas(64) __m512i out[64];
 
-    if (plan.tier == KernelTier::B3S23Fast) {
+    if (plan.orbits) {
+        for (int y = 0; y < 64; ++y) {
+            out[y] = Orbits::eval<64>(*plan.orbits, in_padded[y], in_padded[y + 1], in_padded[y + 2]);
+        }
+    } else if (plan.tier == KernelTier::B3S23Fast) {
         alignas(64) __m512i hs[66];
         alignas(64) __m512i hc[66];
         hs[0] = hs[65] = _mm512_setzero_si512();
@@ -367,7 +378,11 @@ void step_tile32x32_avx512_impl(const KernelPlan& plan, const uint64_t in_halo_3
         for (int k = 0; k < 4; ++k) out_arr[k] = rptr[k];
     };
 
-    if (plan.tier == KernelTier::B3S23Fast) {
+    if (plan.orbits) {
+        for (int k = 0; k < 4; ++k) {
+            res[k] = Orbits::eval<64>(*plan.orbits, rn[k], rc[k], rs[k]);
+        }
+    } else if (plan.tier == KernelTier::B3S23Fast) {
         for (int k = 0; k < 4; ++k) {
             __m512i hsn = fa_sum_a512(_mm512_slli_epi64(rn[k], 1), rn[k], _mm512_srli_epi64(rn[k], 1));
             __m512i hcn = fa_carry_a512(_mm512_slli_epi64(rn[k], 1), rn[k], _mm512_srli_epi64(rn[k], 1));

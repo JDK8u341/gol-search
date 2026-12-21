@@ -11,11 +11,12 @@
 
 #include "golx/common/hashsoup.hpp"
 #include "gpu_kernels_common.cuh"
+#include "period_history.hpp"
 
 namespace golx::cuda {
 namespace {
 
-__constant__ GpuRulePlan c_soup_plan;
+__constant__ detail::DeviceRulePlan c_soup_plan{};
 __constant__ GpuShipPeelTable c_soup_ships;
 
 // =============================================================================
@@ -270,7 +271,7 @@ __device__ __forceinline__ bool soup_ships_pairwise_clear(const CandSoupShip& ca
 // Test Seam Kernels
 // -----------------------------------------------------------------------------
 
-__global__ void eval_lut_masks_kernel(const GpuRulePlan* __restrict__ d_plan,
+__global__ void eval_lut_masks_kernel(const detail::DeviceRulePlan* __restrict__ d_plan,
                                       uint32_t* __restrict__ d_out_words) {
     __shared__ uint32_t s_regs[GpuRulePlan::kMaxGpuRegs][128];
     const uint32_t tid = threadIdx.x;
@@ -819,9 +820,7 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
     __shared__ uint32_t s_loop_flags[2];
     __shared__ uint32_t s_work_idx;
     __shared__ uint32_t s_block_flag;
-    __shared__ uint64_t s_hash0[32];
-    __shared__ uint64_t s_hash1[32];
-    __shared__ uint32_t s_hpop[32];
+    __shared__ detail::PeriodHistory history;
     __shared__ uint64_t s_w_h0[4];
     __shared__ uint64_t s_w_h1[4];
     __shared__ uint32_t s_w_pop[4];
@@ -885,6 +884,8 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
         return eval_row_128_from_halo(in_row, hslot);
     };
 
+    if (tid < 128u) history.buckets[tid] = 0;
+    if (tid < 32u) history.h0[tid] = 0;
     while (true) {
         if (tid == 0u) s_work_idx = atomicAdd(&d_counts->next_b, 1u);
         __syncthreads();
@@ -1267,34 +1268,10 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
                     const uint64_t h0 = s_w_h0[0] ^ s_w_h0[1] ^ s_w_h0[2] ^ s_w_h0[3];
                     const uint64_t h1 = s_w_h1[0] ^ s_w_h1[1] ^ s_w_h1[2] ^ s_w_h1[3];
                     const uint32_t pop = s_w_pop[0] + s_w_pop[1] + s_w_pop[2] + s_w_pop[3];
-                    uint32_t found = 0u;
-                    const int max_d = (hash_cnt < 32) ? hash_cnt : 32;
-                    if (cand_period_slots > 0 && cand_period_slots <= max_d) {
-                        const int ps = (hash_cnt - cand_period_slots) & 31;
-                        if (s_hash0[ps] == h0 && s_hash1[ps] == h1 && s_hpop[ps] == pop) {
-                            found = 1u;
-                        }
-                    }
-                    if (found == 0u) {
-                        int new_cand = 0;
-                        for (int d = 1; d <= max_d; ++d) {
-                            const int ps = (hash_cnt - d) & 31;
-                            if (s_hash0[ps] == h0 && s_hash1[ps] == h1 && s_hpop[ps] == pop) {
-                                new_cand = d;
-                                break;
-                            }
-                        }
-                        cand_period_slots = new_cand;
-                    }
-                    const int cur_slot = hash_cnt & 31;
-                    s_hash0[cur_slot] = h0;
-                    s_hash1[cur_slot] = h1;
-                    s_hpop[cur_slot] = pop;
-                    ++hash_cnt;
-                    if (found != 0u) {
+                    if (history.append(h0, h1, pop, hash_cnt, cand_period_slots)) {
                         uint32_t mpop = pop;
                         for (int d = 1; d <= cand_period_slots; ++d) {
-                            const uint32_t sp = s_hpop[(hash_cnt - 1 - d) & 31];
+                            const uint32_t sp = history.population[(hash_cnt - 1 - d) & 31];
                             if (sp < mpop) mpop = sp;
                         }
                         if (pop <= mpop) {
@@ -1678,9 +1655,7 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
     __shared__ uint32_t s_loop_flags[2];
     __shared__ uint32_t s_work_idx;
     __shared__ uint32_t s_block_flag;
-    __shared__ uint64_t s_hash0[32];
-    __shared__ uint64_t s_hash1[32];
-    __shared__ uint32_t s_hpop[32];
+    __shared__ detail::PeriodHistory history;
     __shared__ uint64_t s_w_h0[8];
     __shared__ uint64_t s_w_h1[8];
     __shared__ uint32_t s_w_pop[8];
@@ -1763,6 +1738,8 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
         eval_row_256_from_halo(in_lo, in_hi, hslot, out_lo, out_hi);
     };
 
+    if (tid < 128u) history.buckets[tid] = 0;
+    if (tid < 32u) history.h0[tid] = 0;
     while (true) {
         if (tid == 0u) s_work_idx = atomicAdd(&d_counts->next_b2, 1u);
         __syncthreads();
@@ -2195,32 +2172,10 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
                         h1 ^= s_w_h1[wp];
                         pop += s_w_pop[wp];
                     }
-                    uint32_t found = 0u;
-                    const int max_d = (hash_cnt < 32) ? hash_cnt : 32;
-                    if (cand_period_slots > 0 && cand_period_slots <= max_d) {
-                        const int ps = (hash_cnt - cand_period_slots) & 31;
-                        if (s_hash0[ps] == h0 && s_hash1[ps] == h1 && s_hpop[ps] == pop) found = 1u;
-                    }
-                    if (found == 0u) {
-                        int new_cand = 0;
-                        for (int d = 1; d <= max_d; ++d) {
-                            const int ps = (hash_cnt - d) & 31;
-                            if (s_hash0[ps] == h0 && s_hash1[ps] == h1 && s_hpop[ps] == pop) {
-                                new_cand = d;
-                                break;
-                            }
-                        }
-                        cand_period_slots = new_cand;
-                    }
-                    const int cur_slot = hash_cnt & 31;
-                    s_hash0[cur_slot] = h0;
-                    s_hash1[cur_slot] = h1;
-                    s_hpop[cur_slot] = pop;
-                    ++hash_cnt;
-                    if (found != 0u) {
+                    if (history.append(h0, h1, pop, hash_cnt, cand_period_slots)) {
                         uint32_t mpop = pop;
                         for (int d = 1; d <= cand_period_slots; ++d) {
-                            const uint32_t sp = s_hpop[(hash_cnt - 1 - d) & 31];
+                            const uint32_t sp = history.population[(hash_cnt - 1 - d) & 31];
                             if (sp < mpop) mpop = sp;
                         }
                         if (pop <= mpop) {
@@ -3363,20 +3318,19 @@ bool is_cuda_available() {
 
 bool eval_lut_masks_cuda(const GpuRulePlan& plan, uint8_t out_512[512]) {
     if (!is_cuda_available()) return false;
-    GpuRulePlan* d_plan = nullptr;
+    detail::DeviceRulePlan* d_plan = nullptr;
     uint32_t* d_out = nullptr;
     auto cleanup = [&]() {
         if (d_plan) cudaFree(d_plan);
         if (d_out) cudaFree(d_out);
     };
-    if (cudaMalloc(&d_plan, sizeof(GpuRulePlan)) != cudaSuccess ||
+    if (cudaMalloc(&d_plan, sizeof(detail::DeviceRulePlan)) != cudaSuccess ||
         cudaMalloc(&d_out, 16 * sizeof(uint32_t)) != cudaSuccess) {
         cleanup();
         return false;
     }
-    GpuRulePlan device_plan = plan;
-    device_plan.tier = detail::kernel_tier(plan);
-    if (cudaMemcpy(d_plan, &device_plan, sizeof(GpuRulePlan), cudaMemcpyHostToDevice) != cudaSuccess) {
+    const auto device_plan = detail::make_device_plan(plan);
+    if (cudaMemcpy(d_plan, &device_plan, sizeof(detail::DeviceRulePlan), cudaMemcpyHostToDevice) != cudaSuccess) {
         cleanup();
         return false;
     }
@@ -3606,7 +3560,8 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
         }
     } sync_guard{ws};
 
-    if (cudaMemcpyToSymbol(c_soup_plan, &plan, sizeof(GpuRulePlan)) != cudaSuccess) {
+    const auto device_plan = detail::make_device_plan(plan);
+    if (cudaMemcpyToSymbol(c_soup_plan, &device_plan, sizeof(device_plan)) != cudaSuccess) {
         return false;
     }
     GpuShipPeelTable empty_ships{};
@@ -3631,7 +3586,7 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
     std::vector<SoupSeed>& host_seeds = lease.ctx->host_seeds;
 
     auto dispatch_tier = [&](StreamSlot& sl, uint64_t base_idx, uint32_t cnt) -> bool {
-        switch (detail::kernel_tier(plan)) {
+        switch (device_plan.tier) {
             case GpuRuleTier::B3S23Fast:
                 return launch_soup_tier<GpuRuleTier::B3S23Fast>(
                     sl, plan, cnt, base_idx, cfg.sample_count, eff_stage_a_max, cfg.max_gen,
@@ -3906,7 +3861,7 @@ static constexpr uint32_t kMaxAshS2Cap = 12288u;
 static constexpr uint32_t kMaxAshS3Cap = 6144u;
 static constexpr uint32_t kMaxAshS4Cap = 2048u;
 
-__constant__ GpuRulePlan c_ash_plan;
+__constant__ detail::DeviceRulePlan c_ash_plan{};
 
 struct alignas(16) AshCandMeta {
     uint32_t orig_idx;
@@ -4893,7 +4848,8 @@ bool screen_ash_periods_cuda(const GpuRulePlan& plan,
     std::lock_guard<std::mutex> lk(ws.mtx);
     if (!ws.ensure_init()) return false;
 
-    if (cudaMemcpyToSymbolAsync(c_ash_plan, &plan, sizeof(GpuRulePlan),
+    const auto device_plan = detail::make_device_plan(plan);
+    if (cudaMemcpyToSymbolAsync(c_ash_plan, &device_plan, sizeof(device_plan),
                                 0, cudaMemcpyHostToDevice, ws.stream) != cudaSuccess) {
         return false;
     }
@@ -4994,7 +4950,7 @@ bool screen_ash_periods_cuda(const GpuRulePlan& plan,
         }
 
         bool ok = false;
-        switch (detail::kernel_tier(plan)) {
+        switch (device_plan.tier) {
             case GpuRuleTier::B3S23Fast:
                 ok = launch_ash_screen_tier<GpuRuleTier::B3S23Fast>(ws, plan, n_s1, n_s2, n_s3, limit); break;
             case GpuRuleTier::TotalisticBS:

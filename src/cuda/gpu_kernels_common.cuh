@@ -6,6 +6,7 @@
 #include <string>
 
 #include "golx/cuda/gpu_rule_plan.hpp"
+#include "../rules/isotropic.hpp"
 
 namespace golx::cuda::detail {
 
@@ -357,91 +358,46 @@ __device__ __forceinline__ uint32_t eval_lut512_word(const uint32_t lut_words[16
     return out;
 }
 
-// A D4-invariant rule has just 51 different neighbourhoods for each
-// centre state. Classify the four edge and corner bits independently.
-// In cyclic order each quartet has six classes (0,1,2 adjacent,3,4,
-// 2 opposite). The 36 pairs split into 51 orbits by relative orientation.
-// Evaluate the same Boolean circuit on 32 sites, without a per-op dispatch
-// loop, shared register file, data-dependent loads or a rule-name test.
-struct Quartet {
-    uint32_t odd, adjacent, opposite, many;
-
-    __host__ __device__ Quartet(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
-        : odd(a ^ b ^ c ^ d), adjacent((a ^ c) & (b ^ d)), opposite(a ^ b),
-          many((a & b) | ((a ^ b) & c)) {}
-
-    __host__ __device__ uint32_t select(uint32_t zero, uint32_t one, uint32_t two,
-                                      uint32_t three, uint32_t four, uint32_t opp) const {
-        const uint32_t uniform = (many & four) | (~many & zero);
-        const uint32_t even = (opposite & opp) | (~opposite & uniform);
-        const uint32_t pair = (adjacent & two) | (~adjacent & even);
-        const uint32_t single = (many & three) | (~many & one);
-        return (odd & single) | (~odd & pair);
-    }
+// Preserve the public plan, including the distinction between a patch
+// and a full ROBDD. The private upload additionally carries pre-expanded
+// masks and a tier chosen by replaying the rule's entire truth table.
+struct DeviceRulePlan : GpuRulePlan {
+    golx::detail::OrbitTable orbits{};
 };
+static_assert(std::is_trivially_copyable_v<DeviceRulePlan>);
 
-__host__ __device__ inline uint32_t eval_orbits(
-    const uint32_t* lut, uint32_t se, uint32_t s, uint32_t sw,
-    uint32_t e, uint32_t w, uint32_t ne, uint32_t n, uint32_t nw, uint32_t c) {
-    const Quartet edges(n, e, s, w), corners(ne, se, sw, nw);
-    // Treat a triple as its missing singleton when computing incidence.
-    const uint32_t ie = edges.odd & edges.many;
-    const uint32_t ic = corners.odd & corners.many;
-    n ^= ie; e ^= ie; s ^= ie; w ^= ie;
-    ne ^= ic; se ^= ic; sw ^= ic; nw ^= ic;
-    const uint32_t touch = (n & (nw | ne)) | (e & (ne | se)) |
-                           (s & (se | sw)) | (w & (sw | nw));
-    const uint32_t edge_between = (n & nw & ne) | (e & ne & se) | (s & se & sw) | (w & sw & nw);
-    const uint32_t corner_between = (ne & n & e) | (se & e & s) | (sw & s & w) | (nw & w & n);
-
-    // Representative neighbourhoods use the public LUT order (SE in bit
-    // zero, NW in bit seven). Centre bit eight switches birth to survival.
-    auto value = [&](unsigned m) {
-        const uint32_t birth = 0u - ((lut[m >> 5] >> (m & 31)) & 1u);
-        const uint32_t stay = 0u - ((lut[8 + (m >> 5)] >> (m & 31)) & 1u);
-        return (c & stay) | (~c & birth);
-    };
-    auto pair = [&](uint32_t bit, unsigned x, unsigned y) {
-        return (~bit & value(x)) | (bit & value(y));
-    };
-    auto triple = [&](uint32_t both, unsigned x, unsigned y, unsigned z) {
-        return (~both & pair(touch, x, y)) | (both & value(z));
-    };
-    return edges.select(
-        corners.select(value(0), value(1), value(5), value(37), value(165), value(36)),
-        corners.select(value(2), pair(touch,12,3), triple(edge_between,49,13,7),
-                       pair(touch,39,53), value(167), value(38)),
-        corners.select(value(10), triple(corner_between,50,14,11), pair(edge_between,51,15),
-                       triple(corner_between,47,55,117), value(175), pair(corner_between,46,54)),
-        corners.select(value(26), pair(touch,27,58), triple(edge_between,31,59,93),
-                       pair(touch,119,63), value(191), value(62)),
-        corners.select(value(90), value(91), value(95), value(127), value(255), value(126)),
-        corners.select(value(24), value(25), pair(edge_between,29,57), value(61), value(189), value(60)));
-}
-
-// Keep the public compiler plan intact. Robdd3Lut includes both complex
-// isotropic rules and asymmetric MAPs. Only dispatch to the IntPatch kernel
-// after matching the complete truth table, including the centre bit.
-inline GpuRuleTier kernel_tier(const GpuRulePlan& plan) {
-    if (plan.tier != GpuRuleTier::Robdd3Lut) return plan.tier;
-    for (unsigned i = 0; i < 16; ++i) {
-        const uint32_t word = eval_orbits(plan.lut_words, 0xAAAAAAAAu, 0xCCCCCCCCu, 0xF0F0F0F0u,
-            0xFF00FF00u, 0xFFFF0000u, 0u - (i & 1u), 0u - ((i >> 1) & 1u),
-            0u - ((i >> 2) & 1u), 0u - (i >> 3));
-        if (word != plan.lut_words[i]) return plan.tier;
+inline DeviceRulePlan make_device_plan(const GpuRulePlan& plan) {
+    DeviceRulePlan out{};
+    static_cast<GpuRulePlan&>(out) = plan;
+    if (plan.tier == GpuRuleTier::IntPatch || plan.tier == GpuRuleTier::Robdd3Lut) {
+        const bool isotropic = golx::detail::build_orbits(out.orbits, [&](unsigned m) {
+            return (plan.lut_words[m >> 5] >> (m & 31u)) & 1u;
+        });
+        if (isotropic) out.tier = GpuRuleTier::IntPatch;
+        else if (plan.tier == GpuRuleTier::IntPatch) out.tier = GpuRuleTier::Lut512Fallback;
     }
-    return GpuRuleTier::IntPatch;
+    return out;
 }
 
-static __device__ __noinline__ uint32_t eval_int_word(
-    const GpuRulePlan& plan, uint32_t se, uint32_t s, uint32_t sw,
+static __device__ __noinline__ uint32_t eval_int_general(
+    const DeviceRulePlan& plan, uint32_t se, uint32_t s, uint32_t sw,
     uint32_t e, uint32_t w, uint32_t ne, uint32_t n, uint32_t nw, uint32_t c) {
-    return eval_orbits(plan.lut_words, se, s, sw, e, w, ne, n, nw, c);
+    return golx::detail::eval_orbits(plan.orbits, se, s, sw, e, w, ne, n, nw, c);
+}
+
+__device__ __forceinline__ uint32_t eval_int_word(
+    const DeviceRulePlan& plan, uint32_t se, uint32_t s, uint32_t sw,
+    uint32_t e, uint32_t w, uint32_t ne, uint32_t n, uint32_t nw, uint32_t c) {
+    if (plan.orbits.life_patch) {
+        return eval_b3s23_word(se, s, sw, e, w, ne, n, nw, c) ^
+               golx::detail::life_correction(plan.orbits, se, s, sw, e, w, ne, n, nw, c);
+    }
+    return eval_int_general(plan, se, s, sw, e, w, ne, n, nw, c);
 }
 
 template <GpuRuleTier Tier>
 __device__ __forceinline__ uint32_t eval_rule_word_tier(
-    const GpuRulePlan& plan,
+    const DeviceRulePlan& plan,
     uint32_t* __restrict__ s_regs,
     uint32_t stride,
     uint32_t tid,
@@ -477,7 +433,7 @@ __device__ __forceinline__ uint32_t eval_rule_word_tier(
 
 template <GpuRuleTier Tier>
 __device__ __forceinline__ uint2 eval_rule_row64_tier(
-    const GpuRulePlan& plan,
+    const DeviceRulePlan& plan,
     uint32_t* __restrict__ s_regs,
     uint32_t stride,
     uint32_t tid,
@@ -504,7 +460,7 @@ __device__ __forceinline__ uint2 eval_rule_row64_tier(
 
 template <GpuRuleTier Tier>
 __device__ __forceinline__ uint4 eval_rule_row128_tier(
-    const GpuRulePlan& plan,
+    const DeviceRulePlan& plan,
     uint32_t* __restrict__ s_regs,
     uint32_t stride,
     uint32_t tid,
@@ -542,7 +498,7 @@ __device__ __forceinline__ uint4 eval_rule_row128_tier(
 
 template <GpuRuleTier Tier>
 __device__ __forceinline__ void eval_rule_row256_tier(
-    const GpuRulePlan& plan,
+    const DeviceRulePlan& plan,
     uint32_t* __restrict__ s_regs,
     uint32_t stride,
     uint32_t tid,
@@ -565,7 +521,7 @@ __device__ __forceinline__ void eval_rule_row256_tier(
 
 template <GpuRuleTier Tier>
 __device__ __forceinline__ void eval_rule_row512_tier(
-    const GpuRulePlan& plan,
+    const DeviceRulePlan& plan,
     uint32_t* __restrict__ s_regs,
     uint32_t stride,
     uint32_t tid,
@@ -591,7 +547,7 @@ __device__ __forceinline__ void eval_rule_row512_tier(
 // and fuses diff/or/col-border/edge-diff tracking in a single shared-memory/L2 pass.
 template <GpuRuleTier Tier, int W_WORDS>
 __device__ __forceinline__ void eval_row_stream_tier(
-    const GpuRulePlan& plan,
+    const DeviceRulePlan& plan,
     uint32_t* __restrict__ s_regs,
     uint32_t stride,
     uint32_t tid,
@@ -645,7 +601,7 @@ __device__ __forceinline__ void eval_row_stream_tier(
 // Register-resident 256-bit row evaluator (2 x uint4) with exact half-row zero skip.
 template <GpuRuleTier Tier>
 __device__ __forceinline__ void eval_rule_row256_regs_tier(
-    const GpuRulePlan& plan,
+    const DeviceRulePlan& plan,
     uint32_t* __restrict__ s_regs,
     uint32_t stride,
     uint32_t tid,
@@ -727,7 +683,7 @@ __device__ __forceinline__ void eval_rule_row256_regs_tier(
 // (zero stack frame, no 2nd global-memory read pass).
 template <GpuRuleTier Tier, int W_WORDS>
 __device__ __forceinline__ void eval_row_stream_stats_tier(
-    const GpuRulePlan& plan,
+    const DeviceRulePlan& plan,
     uint32_t* __restrict__ s_regs,
     uint32_t stride,
     uint32_t tid,
@@ -1127,7 +1083,7 @@ __device__ __forceinline__ int try_match_isolated_ship6(
 }
 
 __device__ __forceinline__ uint32_t eval_rule_word(
-    const GpuRulePlan& plan,
+    const DeviceRulePlan& plan,
     uint32_t (&s_regs)[GpuRulePlan::kMaxGpuRegs][128],
     uint32_t tid,
     uint32_t se, uint32_t s, uint32_t sw,
@@ -1151,7 +1107,7 @@ __device__ __forceinline__ uint32_t eval_rule_word(
 }
 
 __device__ __forceinline__ uint2 eval_rule_row64(
-    const GpuRulePlan& plan,
+    const DeviceRulePlan& plan,
     uint32_t (&s_regs)[GpuRulePlan::kMaxGpuRegs][128],
     uint32_t tid,
     uint2 rn,
@@ -1174,7 +1130,7 @@ __device__ __forceinline__ uint2 eval_rule_row64(
 }
 
 __device__ __forceinline__ uint4 eval_rule_row128(
-    const GpuRulePlan& plan,
+    const DeviceRulePlan& plan,
     uint32_t (&s_regs)[GpuRulePlan::kMaxGpuRegs][128],
     uint32_t tid,
     uint4 rn,

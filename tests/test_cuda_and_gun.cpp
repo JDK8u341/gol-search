@@ -29,6 +29,7 @@
 #include "golx/cuda/gpu_rule_plan.hpp"
 #include "golx/cuda/gun_cuda.hpp"
 #include "golx/cuda/soup_cuda.hpp"
+#include "../src/cuda/period_history.hpp"
 #include "golx/engines/gun_engine.hpp"
 #include "golx/engines/react_engine.hpp"
 #include "golx/engines/ship_engine.hpp"
@@ -170,6 +171,40 @@ void assert_gun_records_equal(const std::vector<golx::GunRecord>& a,
 // =============================================================================
 // 1. Exhaustive 512-Mask GPU-vs-CPU Rule Parity
 // =============================================================================
+void test_indexed_period_history() {
+    // Include deliberate bucket collisions, resets without clearing memory,
+    // wraparound, periods 1 and 32, and different populations at equal hash.
+    golx::cuda::detail::PeriodHistory history{};
+    struct Entry { uint64_t a, b; uint32_t pop; };
+    Entry ref[32]{};
+    uint32_t random = 0x723bda1u;
+    for (int period = 1; period <= 40; ++period) {
+        int count = 0, candidate = 0, expected = 0;
+        for (int k = 0; k < 600; ++k) {
+            random = random * 1664525u + 1013904223u;
+            const unsigned v = k < 300 ? k % period : random >> 26;
+            Entry e{uint64_t(v / 4) * 128 + (v & 1u), v >> 1, v & 2u};
+            if (k % 107 == 0) ++e.pop;
+            if (k % 121 == 0) ++e.b;
+            auto equal = [&](int d) {
+                const auto& prev = ref[(k - d) & 31];
+                return prev.a == e.a && prev.b == e.b && prev.pop == e.pop;
+            };
+            const bool matched = expected && equal(expected);
+            if (!matched) {
+                expected = 0;
+                for (int d = 1; d <= std::min(k, 32); ++d) {
+                    if (equal(d)) { expected = d; break; }
+                }
+            }
+            ref[k & 31] = e;
+            CHECK(history.append(e.a, e.b, e.pop, count, candidate) == matched);
+            CHECK(candidate == expected);
+            CHECK(count == k + 1);
+        }
+    }
+}
+
 void test_gpu_rule_plan_and_512_masks() {
     using namespace golx;
     using namespace golx::cuda;
@@ -1276,6 +1311,7 @@ void test_progress_streaming_and_exhaustive_wide() {
 }  // namespace
 
 int main() {
+    test_indexed_period_history();
     test_gpu_rule_plan_and_512_masks();
     test_hashsoup_batch_cuda();
     test_soup_gpu_vs_cpu_equivalence();

@@ -24,7 +24,7 @@ struct DeviceCatalystCand {
     int cat_max_y;
 };
 
-__global__ void catalyst_warp_kernel(const GpuRulePlan* __restrict__ d_plan,
+__global__ void catalyst_warp_kernel(const detail::DeviceRulePlan* __restrict__ d_plan,
                                      const DeviceCatalystCand* __restrict__ d_cands,
                                      CudaCatalystOutcome* __restrict__ d_outcomes,
                                      int num_cands,
@@ -33,13 +33,13 @@ __global__ void catalyst_warp_kernel(const GpuRulePlan* __restrict__ d_plan,
                                      int max_width,
                                      int max_height) {
     __shared__ uint32_t s_regs[GpuRulePlan::kMaxGpuRegs][128];
-    __shared__ GpuRulePlan s_plan;
+    __shared__ detail::DeviceRulePlan s_plan;
 
-    static_assert(sizeof(GpuRulePlan) % sizeof(uint32_t) == 0,
+    static_assert(sizeof(detail::DeviceRulePlan) % sizeof(uint32_t) == 0,
                   "GpuRulePlan size must be a multiple of 4 bytes");
     const uint32_t* plan_u32 = reinterpret_cast<const uint32_t*>(d_plan);
     uint32_t* s_plan_u32 = reinterpret_cast<uint32_t*>(&s_plan);
-    constexpr uint32_t kPlanWords = static_cast<uint32_t>(sizeof(GpuRulePlan) / sizeof(uint32_t));
+    constexpr uint32_t kPlanWords = static_cast<uint32_t>(sizeof(detail::DeviceRulePlan) / sizeof(uint32_t));
     for (uint32_t idx = threadIdx.x; idx < kPlanWords; idx += kThreadsPerBlock) {
         s_plan_u32[idx] = plan_u32[idx];
     }
@@ -236,7 +236,7 @@ bool eval_catalyst_batch_cuda(const GpuRulePlan& plan,
 
     std::vector<DeviceCatalystCand> h_cands(alloc_cands);
 
-    GpuRulePlan* d_plan = nullptr;
+    detail::DeviceRulePlan* d_plan = nullptr;
     DeviceCatalystCand* d_cands = nullptr;
     CudaCatalystOutcome* d_outcomes = nullptr;
 
@@ -246,16 +246,15 @@ bool eval_catalyst_batch_cuda(const GpuRulePlan& plan,
         if (d_outcomes) cudaFree(d_outcomes);
     };
 
-    if (cudaMalloc(&d_plan, sizeof(GpuRulePlan)) != cudaSuccess ||
+    if (cudaMalloc(&d_plan, sizeof(detail::DeviceRulePlan)) != cudaSuccess ||
         cudaMalloc(&d_cands, alloc_cands * sizeof(DeviceCatalystCand)) != cudaSuccess ||
         cudaMalloc(&d_outcomes, alloc_cands * sizeof(CudaCatalystOutcome)) != cudaSuccess) {
         cleanup();
         return false;
     }
 
-    GpuRulePlan device_plan = plan;
-    device_plan.tier = detail::kernel_tier(plan);
-    if (cudaMemcpy(d_plan, &device_plan, sizeof(GpuRulePlan), cudaMemcpyHostToDevice) != cudaSuccess) {
+    const auto device_plan = detail::make_device_plan(plan);
+    if (cudaMemcpy(d_plan, &device_plan, sizeof(detail::DeviceRulePlan), cudaMemcpyHostToDevice) != cudaSuccess) {
         cleanup();
         return false;
     }

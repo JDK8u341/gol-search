@@ -1258,7 +1258,7 @@ void eval_tile48_8gen_generic(const CompiledRule& compiled,
     auto step_fn = [&](const uint64_t* src, uint64_t* dst) {
         if constexpr (NLanes == 8) compiled.step_8x64_avx512(src, dst);
         else if constexpr (NLanes == 4) compiled.step_4x64_avx2(src, dst);
-        else compiled.step_64x64_scalar(src, dst);
+        else compiled.step_64x64(src, dst);
     };
 
     for (int pair = 0; pair < 4; ++pair) {
@@ -4722,7 +4722,7 @@ struct WorkerContext {
             bool fell_back = false;
 
             for (int t = 1; t <= max_period; ++t) {
-                compiled.step_64x64_scalar(rows, next_rows);
+                compiled.step_64x64(rows, next_rows);
 
                 int min_x = 64, max_x = -1, min_y = 64, max_y = -1;
                 uint64_t or_x = 0;
@@ -5089,7 +5089,7 @@ struct WorkerContext {
             for (int y = 0; y < 48; ++y) {
                 src[8 + y] = ((w[y] >> 40) & 0xFFULL) | (t.rows[0][y] << 8) | ((e[y] & 0xFFULL) << 56);
             }
-            compiled.step_64x64_scalar(src, dst);
+            compiled.step_64x64(src, dst);
 
             Step48Out& o = outs[i];
             o.tid = tid;
@@ -6621,8 +6621,8 @@ struct WorkerContext {
                 compiled.step_4x64_avx2(p3, p2);
 #endif
             } else {
-                compiled.step_64x64_scalar(cur, p3);
-                compiled.step_64x64_scalar(p3, p2);
+                compiled.step_64x64(cur, p3);
+                compiled.step_64x64(p3, p2);
             }
 
             uint64_t* old_cur = cur;

@@ -281,6 +281,53 @@ void test_compiled_kernels_all_512() {
     }
 }
 
+void test_fixed_int_boards() {
+    using namespace golx;
+    const auto cpu = detect_cpu_features();
+    uint64_t seed = 0x79a0d9d1e48d66b9ULL;
+    uint64_t in[256], out[256];
+    for (auto& r : in) {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        r = seed;
+    }
+    for (const char* text : {"B3/S2-i34q", "B2i34q/S23", "B2e3-jnqr8/S234cijrty", "B01c/S23-a5"}) {
+        const auto rule = parse_rule(text);
+        const CompiledRule compiled(rule, cpu);
+        const auto* table = compiled.orbit_table();
+        CHECK(table != nullptr);
+        if (!table) continue;
+        auto check_board = [&](int n) {
+            auto live = [&](int x, int y) {
+                if (x < 0 || y < 0 || x >= n || y >= n) return 0;
+                return int((in[y * (n / 64) + x / 64] >> (x % 64)) & 1u);
+            };
+            for (int y = 0; y < n; ++y) {
+                for (int x = 0; x < n; ++x) {
+                    int m = live(x, y);
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            if (dx || dy) m = (m << 1) | live(x + dx, y + dy);
+                        }
+                    }
+                    CHECK(((out[y * (n / 64) + x / 64] >> (x % 64)) & 1u) == rule.lut[m]);
+                }
+            }
+        };
+        auto exercise = [&](const detail::FixedKernels& kernels) {
+            kernels.orbit64(*table, in, out);
+            check_board(64);
+            kernels.orbit128(*table, in, out);
+            check_board(128);
+        };
+        if (cpu.avx2 && cpu.bmi2) exercise(detail::life_avx2);
+        if (detail::supports_avx512_kernels(cpu)) exercise(detail::life_avx512);
+        compiled.step_64x64(in, out);
+        check_board(64);
+    }
+}
+
 void test_tri_state_dp_and_prime_implicants() {
     using namespace golx;
 
@@ -423,6 +470,7 @@ int main() {
     test_rule_parsing_and_symmetries();
     test_malformed_rules_and_rles();
     test_compiled_kernels_all_512();
+    test_fixed_int_boards();
     test_tri_state_dp_and_prime_implicants();
     if (g_failures == 0) {
         std::cout << "[test_rules] ALL TESTS PASSED\n";

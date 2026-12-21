@@ -765,7 +765,7 @@ void SparseTileGrid::step_one(const CompiledRule& rule) {
 #else
     const auto count_delta = changed_population;
 #endif
-    const auto* life = detail::life_kernels(rule.tier(), rule.cpu());
+    const auto* life = rule.tier() == KernelTier::B3S23Fast ? detail::fixed_kernels(rule.cpu()) : nullptr;
     static const uint32_t kZeroRows[32] = {};
     for (size_t k = 0; k < n_active; ++k) {
         const uint32_t idx = active_tiles_[k];

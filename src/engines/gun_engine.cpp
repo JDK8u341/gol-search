@@ -774,14 +774,15 @@ uint8_t screen_single_64x64_cpu(const CompiledRule& compiled,
     int gen = 0;
     uint64_t prv[64]{};
     uint64_t p2[64]{};
-    const auto* life = detail::life_kernels(compiled.tier(), compiled.cpu());
-    auto step64 = [&](const uint64_t* in, uint64_t* out) {
-        if (life) life->board64(in, out);
-        else compiled.step_64x64_scalar(in, out);
-    };
+    const auto* fixed = detail::fixed_kernels(compiled.cpu());
     auto step128 = [&](const auto& in, auto& out) {
-        if (life) life->board128(in.data(), out.data());
-        else step_128x128_cpu(compiled, in, out);
+        if (fixed && compiled.tier() == KernelTier::B3S23Fast) {
+            fixed->board128(in.data(), out.data());
+        } else if (fixed && compiled.orbit_table()) {
+            fixed->orbit128(*compiled.orbit_table(), in.data(), out.data());
+        } else {
+            step_128x128_cpu(compiled, in, out);
+        }
     };
 
     bool promote_128 = is_border_64(cur, zero_rows);
@@ -789,8 +790,8 @@ uint8_t screen_single_64x64_cpu(const CompiledRule& compiled,
         const int stage_a_cap = (screen_gen < 256) ? (screen_gen & ~1) : 256;
         while (gen < stage_a_cap) {
             std::memcpy(p2, cur, sizeof(cur));
-            step64(p2, prv);
-            step64(prv, cur);
+            compiled.step_64x64(p2, prv);
+            compiled.step_64x64(prv, cur);
             gen += 2;
 
             uint64_t any_c = 0ULL;
@@ -816,7 +817,7 @@ uint8_t screen_single_64x64_cpu(const CompiledRule& compiled,
             if (gen < screen_gen) {
                 std::memcpy(p2, prv, sizeof(prv));
                 std::memcpy(prv, cur, sizeof(cur));
-                step64(prv, cur);
+                compiled.step_64x64(prv, cur);
                 gen += 1;
 
                 uint64_t any_c = 0ULL;
@@ -1599,7 +1600,7 @@ std::vector<std::array<uint64_t, 64>> build_reaction_seeds(const GunConfig& cfg,
 
         int valid_gens = 0;
         for (int t = 0; t < traj_max; ++t) {
-            compiled.step_64x64_scalar(traj[static_cast<size_t>(t)].data(),
+            compiled.step_64x64(traj[static_cast<size_t>(t)].data(),
                                        traj[static_cast<size_t>(t + 1)].data());
             if ((traj[static_cast<size_t>(t + 1)][1] | traj[static_cast<size_t>(t + 1)][62]) != 0ULL) break;
             uint64_t col_or = 0ULL;

@@ -3712,7 +3712,7 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
 
     int valid_active_gens = 0;
     for (int t = 0; t < max_gen; ++t) {
-        compiled.step_64x64_scalar(active_traj[t].data(), active_traj[t + 1].data());
+        compiled.step_64x64(active_traj[t].data(), active_traj[t + 1].data());
         bool touch_border = false;
         if ((active_traj[t + 1][1] | active_traj[t + 1][62]) != 0) touch_border = true;
         for (int y = 0; y < 64; ++y) {
@@ -3986,7 +3986,7 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
         for (int g = cand.t_hit + 1; g <= max_gen; ++g) {
             prev2 = prev;
             prev = cur;
-            compiled.step_64x64_scalar(cur.data(), nxt.data());
+            compiled.step_64x64(cur.data(), nxt.data());
             cur = nxt;
 
             if ((cur[0] | cur[1] | cur[62] | cur[63]) != 0ULL) {
@@ -4199,7 +4199,7 @@ ReactResult run_catalyst_engine(const ReactConfig& cfg,
             for (int y = 0; y < 64; ++y) mod_traj[c1.t_hit][y] |= c1.cat_rows[y];
             std::array<uint64_t, 64> diff_halo_union{};
             for (int t = c1.t_hit; t < std::min(max_gen, max_restore); ++t) {
-                compiled.step_64x64_scalar(mod_traj[t].data(), mod_traj[t + 1].data());
+                compiled.step_64x64(mod_traj[t].data(), mod_traj[t + 1].data());
                 std::array<uint64_t, 64> diff{};
                 for (int y = 0; y < 64; ++y) {
                     uint64_t base = (t + 1 <= valid_active_gens) ? active_traj[t + 1][y] : 0ULL;

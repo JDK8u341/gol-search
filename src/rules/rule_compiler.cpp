@@ -1,4 +1,5 @@
 #include "golx/rules/rule_compiler.hpp"
+#include "isotropic.hpp"
 
 #include <algorithm>
 #include <array>
@@ -510,6 +511,12 @@ CompiledRule::CompiledRule(const RuleSpec& spec, const CpuFeatures& cpu)
     : spec_(spec), cpu_(cpu), tri_state_(std::make_shared<LazyTriState>()) {
     compile_lut_to_3lut(spec_.lut, plan_.ssa_lut3_ops, plan_.ssa_lut3_out_reg);
 
+    if (spec_.kind == RuleKind::IsotropicINT || spec_.kind == RuleKind::GeneralMAP) {
+        auto table = std::make_shared<detail::OrbitTable>();
+        if (detail::build_orbits(*table, [&](unsigned m) { return spec_.lut[m]; })) {
+            plan_.orbits = std::move(table);
+        }
+    }
     if (spec_.kind == RuleKind::B3S23) {
         plan_.tier = KernelTier::B3S23Fast;
         plan_.base_birth_mask = spec_.birth_mask;
@@ -613,6 +620,14 @@ void CompiledRule::step_4x64_avx2(const uint64_t* in_soa_rows_64x4,
         detail::step_64x64_scalar_impl(plan_, in1, out1);
         for (int y = 0; y < 64; ++y) out_soa_rows_64x4[y * 4 + lane] = out1[y];
     }
+}
+
+void CompiledRule::step_64x64(const uint64_t in_rows[64], uint64_t out_rows[64]) const {
+    if (const auto* fixed = detail::fixed_kernels(cpu_)) {
+        if (plan_.tier == KernelTier::B3S23Fast) return fixed->board64(in_rows, out_rows);
+        if (plan_.orbits) return fixed->orbit64(*plan_.orbits, in_rows, out_rows);
+    }
+    step_64x64_scalar(in_rows, out_rows);
 }
 
 void CompiledRule::step_64x64_scalar(const uint64_t in_rows[64], uint64_t out_rows[64]) const {

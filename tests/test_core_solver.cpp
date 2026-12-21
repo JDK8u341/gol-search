@@ -145,7 +145,7 @@ void test_life_simd_boards() {
     using namespace golx;
     const auto cpu = detect_cpu_features();
     const CompiledRule rule(parse_rule("B3/S23"), CpuFeatures{});
-    auto exercise = [&](const detail::LifeKernels& kernels) {
+    auto exercise = [&](const detail::FixedKernels& kernels) {
         uint64_t rnd = 42;
         auto next = [&]() {
             rnd ^= rnd << 13;
