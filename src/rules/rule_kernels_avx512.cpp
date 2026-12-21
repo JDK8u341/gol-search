@@ -233,7 +233,7 @@ using Orbits = OrbitSimd<LifeOps>;
 }  // namespace
 
 const FixedKernels life_avx512{
-    Life::board<64>, Life::board<128>, Life::tile, Orbits::board<64>, Orbits::board<128>};
+    Life::board<64>, Life::board<128>, Life::tile, Orbits::board<64>, Orbits::board<128>, Orbits::tile};
 
 void step_8x64_avx512_impl(const KernelPlan& plan, const uint64_t* in_soa_rows_64x8,
                            uint64_t* out_soa_rows_64x8) {

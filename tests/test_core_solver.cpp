@@ -146,6 +146,8 @@ void test_life_simd_boards() {
     using namespace golx;
     const auto cpu = detect_cpu_features();
     const CompiledRule rule(parse_rule("B3/S23"), CpuFeatures{});
+    const CompiledRule patch(parse_rule("B3/S2-i34q"), CpuFeatures{});
+    const CompiledRule general(parse_rule("B2e3-jnqr8/S234cijrty"), CpuFeatures{});
     auto exercise = [&](const detail::FixedKernels& kernels) {
         uint64_t rnd = 42;
         auto next = [&]() {
@@ -190,6 +192,14 @@ void test_life_simd_boards() {
             kernels.tile32(west, center, east, halo[0], halo[33], actual);
             rule.step_tile32x32(halo, expected);
             for (int y = 0; y < 32; ++y) CHECK(actual[y] == expected[y]);
+            for (const auto* int_rule : {&patch, &general}) {
+                const auto* table = int_rule->orbit_table();
+                CHECK(table != nullptr);
+                if (!table) continue;
+                kernels.orbit_tile32(*table, west, center, east, halo[0], halo[33], actual);
+                int_rule->step_tile32x32(halo, expected);
+                for (int y = 0; y < 32; ++y) CHECK(actual[y] == expected[y]);
+            }
         }
     };
     if (cpu.avx2 && cpu.bmi2) exercise(detail::life_avx2);
@@ -201,7 +211,7 @@ void test_sparse_grid_against_dense_lut() {
     // Cross positive and negative seams, grow past the initial hash table,
     // wake dormant neighbours and edit either phase, including idempotent edits.
     constexpr int size = 320, origin = 160;
-    for (const char* name : {"B3/S23", "B36/S23", "B3/S2-i34q"}) {
+    for (const char* name : {"B3/S23", "B36/S23", "B3/S2-i34q", "B2e3-jnqr8/S234cijrty"}) {
         const RuleSpec rule = parse_rule(name);
         const CompiledRule compiled(rule);
         SparseTileGrid grid(&compiled);

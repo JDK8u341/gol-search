@@ -81,6 +81,9 @@ struct FixedKernels {
     using OrbitBoard = void (*)(const OrbitTable&, const uint64_t*, uint64_t*);
     OrbitBoard orbit64;
     OrbitBoard orbit128;
+    using OrbitTile = void (*)(const OrbitTable&, const uint32_t*, const uint32_t*, const uint32_t*,
+                               uint64_t, uint64_t, uint32_t*);
+    OrbitTile orbit_tile32;
 };
 
 extern const FixedKernels life_avx512;

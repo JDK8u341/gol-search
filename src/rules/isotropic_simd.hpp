@@ -30,12 +30,50 @@ struct OrbitSimd {
         Ops::template sides<width>(n, nw, ne);
         Ops::template sides<width>(c, w, e);
         Ops::template sides<width>(s, sw, se);
+        return eval_neighbours(table, se, s, sw, e, w, ne, n, nw, c);
+    }
+
+    static V eval_neighbours(const OrbitTable& table, V se, V s, V sw, V e, V w, V ne, V n, V nw, V c) {
         if (table.life_patch) {
             const V life = Ops::eval(c, Ops::sum(nw, n, ne), Ops::sum(w, c, e), Ops::sum(sw, s, se),
                                      Ops::carry(nw, n, ne), Ops::carry(w, c, e), Ops::carry(sw, s, se));
             return Ops::bit_xor(life, life_correction<Bits>(table, se, s, sw, e, w, ne, n, nw, c).v);
         }
         return eval_orbits<Bits>(table, se, s, sw, e, w, ne, n, nw, c).v;
+    }
+
+    // A 34-bit halo row normally takes a full 64-bit lane. Keep just
+    // its three shifted 32-bit slices so we can process twice as many
+    // rows at a time, including the corners of neighbouring tiles.
+    static void tile(const OrbitTable& table, const uint32_t* west, const uint32_t* center,
+                     const uint32_t* east, uint64_t top, uint64_t bottom, uint32_t* out) {
+        constexpr int lanes = sizeof(V) / 4;
+        struct Row { V w, c, e; };
+        auto halo = [](uint64_t r) {
+            return Row{Ops::broadcast(r), Ops::broadcast(r >> 1), Ops::broadcast(r >> 2)};
+        };
+        auto load = [&](int y) {
+            V w, c, e;
+            std::memcpy(&w, west + y, sizeof(w));
+            std::memcpy(&c, center + y, sizeof(c));
+            std::memcpy(&e, east + y, sizeof(e));
+            return Row{Ops::left(w, c), c, Ops::right(c, e)};
+        };
+        Row prev = halo(top), cur = load(0);
+        for (int y = 0; y < 32; y += lanes) {
+            const Row next = (y + lanes < 32) ? load(y + lanes) : halo(bottom);
+            const V value = eval_neighbours(table,
+                Ops::template south<4>(cur.e, next.e),
+                Ops::template south<4>(cur.c, next.c),
+                Ops::template south<4>(cur.w, next.w),
+                cur.e, cur.w,
+                Ops::template north<4>(prev.e, cur.e),
+                Ops::template north<4>(prev.c, cur.c),
+                Ops::template north<4>(prev.w, cur.w), cur.c);
+            std::memcpy(out + y, &value, sizeof(value));
+            prev = cur;
+            cur = next;
+        }
     }
 
     template<int width>

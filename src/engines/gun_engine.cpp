@@ -268,40 +268,33 @@ PureShipInfo detect_pure_spaceship(const Pattern2D& comp,
     SparseTileGrid grid(&compiled);
     grid.load_pattern(comp, origin_x, origin_y);
 
-    int64_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-    if (!grid.bounding_box(x0, y0, x1, y1)) return info;
-    Pattern2D norm0 = grid.to_pattern();
-    const uint64_t pop0 = norm0.cells.size();
-    const uint64_t hash0 = grid.canonical_hash();
-    const int w0 = norm0.width;
-    const int h0 = norm0.height;
-
-    int64_t ex0 = x0, ey0 = y0, ex1 = x1, ey1 = y1;
+    // Both callers pass distinct, normalized Moore components. With
+    // equal populations, testing membership proves exact equality without
+    // materializing or sorting a second copy of a moving pattern.
+    int64_t ex0 = origin_x, ey0 = origin_y;
+    int64_t ex1 = origin_x + comp.width - 1, ey1 = origin_y + comp.height - 1;
     const int limit = std::max(1, max_ship_period);
-
     for (int t = 1; t <= limit; ++t) {
-        grid.step(1);
-        int64_t cx0 = 0, cy0 = 0, cx1 = 0, cy1 = 0;
+        grid.step();
+        int64_t cx0, cy0, cx1, cy1;
         if (!grid.bounding_box(cx0, cy0, cx1, cy1)) return info;
-        if (grid.population() == pop0 &&
-            static_cast<int>(cx1 - cx0 + 1) == w0 &&
-            static_cast<int>(cy1 - cy0 + 1) == h0 &&
-            grid.canonical_hash() == hash0) {
-            Pattern2D cur = grid.to_pattern();
-            if (cur.cells == norm0.cells) {
-                const int64_t dx = cx0 - x0;
-                const int64_t dy = cy0 - y0;
-                if (dx == 0 && dy == 0) return info;  // oscillator/still-life, not spaceship
-                info.valid = true;
-                info.period = t;
-                info.dx = dx;
-                info.dy = dy;
-                info.env_min_x = ex0;
-                info.env_min_y = ey0;
-                info.env_max_x = ex1;
-                info.env_max_y = ey1;
-                return info;
-            }
+        if (grid.population() == comp.cells.size() &&
+            cx1 - cx0 + 1 == comp.width && cy1 - cy0 + 1 == comp.height &&
+            std::all_of(comp.cells.begin(), comp.cells.end(), [&](const auto& c) {
+                return grid.get_cell(cx0 + c.first, cy0 + c.second);
+            })) {
+            const int64_t dx = cx0 - origin_x;
+            const int64_t dy = cy0 - origin_y;
+            if (dx == 0 && dy == 0) return info;
+            info.valid = true;
+            info.period = t;
+            info.dx = dx;
+            info.dy = dy;
+            info.env_min_x = ex0;
+            info.env_min_y = ey0;
+            info.env_max_x = ex1;
+            info.env_max_y = ey1;
+            return info;
         }
         ex0 = std::min(ex0, cx0);
         ey0 = std::min(ey0, cy0);
@@ -1172,8 +1165,9 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
 
     // Test necessary conditions before constructing a full two-cell halo.
     // A cell that failed containment often rules out many successive phases.
+    SparseTileGrid probe(&compiled);
     auto probe_core = [&](const Pattern2D& core, int settle_gen) {
-        SparseTileGrid probe(&compiled);
+        probe.clear();
         probe.load_pattern(core);
         const uint64_t core_pop = probe.population();
         if (!core_pop) return false;

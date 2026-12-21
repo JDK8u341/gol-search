@@ -549,7 +549,7 @@ void SparseTileGrid::set_cell(int64_t x, int64_t y, bool alive) {
         --t.phase_pop[p_cur];
         mark_active(static_cast<uint32_t>(idx));
         for (int d = 0; d < 8; ++d) {
-            const int32_t ni = find_tile_index(tx + kNbrDx[d], ty + kNbrDy[d]);
+            const int32_t ni = tiles_[idx].nbr[d];
             if (ni >= 0) mark_active(static_cast<uint32_t>(ni));
         }
         return;
@@ -565,7 +565,7 @@ void SparseTileGrid::set_cell(int64_t x, int64_t y, bool alive) {
 
     if (gen_ > 0) {
         for (int d = 0; d < 8; ++d) {
-            const int32_t ni = find_tile_index(tx + kNbrDx[d], ty + kNbrDy[d]);
+            const int32_t ni = tiles_[idx].nbr[d];
             if (ni >= 0) mark_active(static_cast<uint32_t>(ni));
         }
     }
@@ -583,9 +583,30 @@ bool SparseTileGrid::get_cell(int64_t x, int64_t y) const {
 }
 
 void SparseTileGrid::load_pattern(const Pattern2D& pat, int64_t offset_x, int64_t offset_y) {
-    for (const auto& c : pat.cells) {
-        set_cell(offset_x + c.first, offset_y + c.second, true);
+    if (gen_ != 0) {
+        for (const auto& c : pat.cells) set_cell(offset_x + c.first, offset_y + c.second, true);
+        return;
     }
+    // Input components are usually ordered by row. Reuse the current
+    // tile until the next seam, including for translated/negative inputs.
+    Tile* tile = nullptr;
+    for (const auto& [cx, cy] : pat.cells) {
+        const int64_t x = offset_x + cx, y = offset_y + cy;
+        const int32_t tx = static_cast<int32_t>(x >> 5), ty = static_cast<int32_t>(y >> 5);
+        if (!tile || tile->tx != tx || tile->ty != ty) {
+            const uint32_t index = get_or_create_tile(tx, ty);
+            tile = &tiles_[index];
+            mark_active(index);
+        }
+        uint32_t& row = tile->phase_rows[0][static_cast<uint32_t>(y) & 31u];
+        const uint32_t bit = 1u << (static_cast<uint32_t>(x) & 31u);
+        if (!(row & bit)) {
+            row |= bit;
+            ++tile->phase_pop[0];
+            ++phase_population_[0];
+        }
+    }
+    if (tile) edited_ = true;
 }
 
 void SparseTileGrid::load_64x64(const uint64_t rows[64], int64_t offset_x, int64_t offset_y) {
@@ -770,7 +791,9 @@ void SparseTileGrid::step_one(const CompiledRule& rule) {
 #else
     const auto count_tile = tile_population;
 #endif
-    const auto* life = rule.tier() == KernelTier::B3S23Fast ? detail::fixed_kernels(rule.cpu()) : nullptr;
+    const auto* fixed = detail::fixed_kernels(rule.cpu());
+    const auto* orbits = rule.orbit_table();
+    const bool use_life = fixed && rule.tier() == KernelTier::B3S23Fast;
     static const uint32_t kZeroRows[32] = {};
     for (size_t k = 0; k < n_active; ++k) {
         const uint32_t idx = active_tiles_[k];
@@ -799,8 +822,10 @@ void SparseTileGrid::step_one(const CompiledRule& rule) {
                                 (static_cast<uint64_t>(s_rows[0]) << 1) |
                                 (static_cast<uint64_t>(se_rows[0] & 1u) << 33);
         uint32_t out[32];
-        if (life) {
-            life->tile32(w_rows, c_rows, e_rows, top, bottom, out);
+        if (use_life) {
+            fixed->tile32(w_rows, c_rows, e_rows, top, bottom, out);
+        } else if (fixed && orbits) {
+            fixed->orbit_tile32(*orbits, w_rows, c_rows, e_rows, top, bottom, out);
         } else {
             uint64_t halo[34];
             halo[0] = top;
