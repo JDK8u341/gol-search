@@ -414,6 +414,40 @@ void test_wechsler_strips() {
     CHECK(encode_wechsler(p, identity) == "#");
 }
 
+void test_bitmap_cycles_against_sparse_grid() {
+    using namespace golx;
+    uint64_t seed = 0x125954bb98b3c71aULL;
+    for (const char* text : {"B3/S23", "B3/S2-i34q", "B2e3-jnqr8/S234cijrty"}) {
+        const auto spec = parse_rule(text);
+        const CompiledRule fast(spec), scalar(spec, CpuFeatures{});
+        for (int i = 0; i < 64; ++i) {
+            Pattern2D p;
+            for (int y = 0; y < 4; ++y) {
+                for (int x = 0; x < 5; ++x) {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    if (seed & 1) p.cells.emplace_back(x - 3, y - 2);
+                }
+            }
+            if (i % 4 == 0) p.cells.emplace_back(58, 58);
+            if (!p.cells.empty()) p.cells.push_back(p.cells.front());
+            const int limit = i % 16;
+            CHECK(encode_apgcode(p, fast, limit) == encode_apgcode(p, scalar, limit));
+        }
+    }
+    const CompiledRule life(parse_rule("B3/S23"));
+    CHECK(encode_apgcode(parse_rle("3o!"), life, 1) == "PATHOLOGICAL");
+    CHECK(encode_apgcode(parse_rle("3o!"), life, 2) == "xp2_7");
+    // A pair of blinkers expands onto both edges of the fixed board.
+    Pattern2D edge;
+    for (int x : {-31, 30}) {
+        for (int y = -1; y <= 1; ++y) edge.cells.emplace_back(x, y);
+    }
+    const CompiledRule scalar(life.spec(), CpuFeatures{});
+    CHECK(encode_apgcode(edge, life, 2) == encode_apgcode(edge, scalar, 2));
+}
+
 void test_apgcode_and_fast_cache() {
     using namespace golx;
     const RuleSpec life = parse_rule("B3/S23");
@@ -522,6 +556,7 @@ int main() {
     test_life_simd_boards();
     test_sparse_grid_against_dense_lut();
     test_wechsler_strips();
+    test_bitmap_cycles_against_sparse_grid();
     test_apgcode_and_fast_cache();
     test_mini_cdcl_and_cell_encoder();
     if (g_failures == 0) {

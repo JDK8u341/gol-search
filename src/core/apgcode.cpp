@@ -177,6 +177,69 @@ void compute_canon_hashes(const Pattern2D& pat,
     out_pop = pop;
 }
 
+std::string still_code(const Pattern2D& p, const RuleSymmetry& sym) {
+    std::string w = encode_wechsler(p, sym);
+    if (w == "#") return "ov_s" + std::to_string(p.cells.size());
+    return "xs" + std::to_string(p.cells.size()) + "_" + w;
+}
+
+std::string periodic_code(int period, bool ship, const std::string& w) {
+    if (w == "#") {
+        return std::string(ship ? "ov_q" : "ov_p") + std::to_string(period);
+    }
+    return std::string(ship ? "xq" : "xp") + std::to_string(period) + "_" + w;
+}
+
+// Many ash components have small, stationary cycles. Keep their first
+// phases as bitmaps so we need neither a sparse grid nor a second traversal
+// of the cycle. A translated copy cannot precede an exact return to the
+// original bitmap: every repetition would have the same displacement.
+std::optional<std::string> short_cycle(const Pattern2D& obj, const CompiledRule& rule, int limit) {
+    constexpr int max_steps = 12;
+    int min_x = obj.cells[0].first, max_x = min_x;
+    int min_y = obj.cells[0].second, max_y = min_y;
+    for (auto [x, y] : obj.cells) {
+        min_x = std::min(min_x, x);
+        min_y = std::min(min_y, y);
+        max_x = std::max(max_x, x);
+        max_y = std::max(max_y, y);
+    }
+    if (int64_t(max_x) - min_x > 61 || int64_t(max_y) - min_y > 61) return {};
+    const int left = (63 - (max_x - min_x)) / 2;
+    const int top = (63 - (max_y - min_y)) / 2;
+    alignas(64) uint64_t boards[max_steps + 1][64];
+    std::memset(boards[0], 0, sizeof(boards[0]));
+    for (auto [x, y] : obj.cells) {
+        boards[0][top + (y - min_y)] |= 1ULL << (left + (x - min_x));
+    }
+
+    for (int t = 1; t <= std::min(limit, max_steps); ++t) {
+        rule.step_64x64(boards[t - 1], boards[t]);
+        if (std::memcmp(boards[t], boards[0], sizeof(boards[0])) == 0) {
+            Pattern2D p;
+            p.cells.reserve(obj.cells.size());
+            std::string best = "#";
+            for (int phase = 0; phase < t; ++phase) {
+                p.cells.clear();
+                for (int y = 0; y < 64; ++y) {
+                    for (uint64_t row = boards[phase][y]; row; row &= row - 1) {
+                        p.cells.emplace_back(std::countr_zero(row), y);
+                    }
+                }
+                if (t == 1) return still_code(p, rule.spec().sym);
+                best = comprep(best, encode_wechsler(p, rule.spec().sym));
+            }
+            return periodic_code(t, false, best);
+        }
+        // Restart on the unbounded grid before any cell could escape.
+        uint64_t cols = 0;
+        for (uint64_t row : boards[t]) cols |= row;
+        if (!cols) return "PATHOLOGICAL";
+        if (boards[t][0] || boards[t][63] || (cols & 0x8000000000000001ULL)) break;
+    }
+    return {};
+}
+
 }  // namespace
 
 std::string encode_wechsler(const Pattern2D& pat, const RuleSymmetry& sym) {
@@ -241,6 +304,10 @@ std::string encode_apgcode(const Pattern2D& obj,
     if (obj.cells.empty()) return "xs0_0";
 
     const RuleSpec& rule = compiled.spec();
+    if (!rule.lut[0] && detail::fixed_kernels(compiled.cpu()) &&
+        (compiled.tier() == KernelTier::B3S23Fast || compiled.orbit_table())) {
+        if (auto code = short_cycle(obj, compiled, std::max(1, max_period))) return std::move(*code);
+    }
     SparseTileGrid grid(&compiled);
     grid.load_pattern(obj, 0, 0);
 
@@ -353,12 +420,7 @@ std::string encode_apgcode(const Pattern2D& obj,
 
     // Current `grid` state is guaranteed to be on the periodic cycle!
     if (period == 1 && dx == 0 && dy == 0) {
-        Pattern2D p = grid.to_pattern();
-        std::string w = encode_wechsler(p, rule.sym);
-        if (w == "#") {
-            return "ov_s" + std::to_string(p.cells.size());
-        }
-        return "xs" + std::to_string(p.cells.size()) + "_" + w;
+        return still_code(gen0.pattern, rule.sym);
     }
 
     std::string best_rep = "#";
@@ -369,11 +431,7 @@ std::string encode_apgcode(const Pattern2D& obj,
         best_rep = comprep(best_rep, w);
     }
 
-    const bool is_ship = (dx != 0 || dy != 0);
-    if (best_rep == "#") {
-        return std::string(is_ship ? "ov_q" : "ov_p") + std::to_string(period);
-    }
-    return std::string(is_ship ? "xq" : "xp") + std::to_string(period) + "_" + best_rep;
+    return periodic_code(period, dx != 0 || dy != 0, best_rep);
 }
 
 // =============================================================================
