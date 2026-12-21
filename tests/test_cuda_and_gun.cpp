@@ -30,6 +30,7 @@
 #include "golx/cuda/gun_cuda.hpp"
 #include "golx/cuda/soup_cuda.hpp"
 #include "../src/cuda/period_history.hpp"
+#include "../src/cuda/ship_match.hpp"
 #include "golx/engines/gun_engine.hpp"
 #include "golx/engines/react_engine.hpp"
 #include "golx/engines/ship_engine.hpp"
@@ -171,6 +172,63 @@ void assert_gun_records_equal(const std::vector<golx::GunRecord>& a,
 // =============================================================================
 // 1. Exhaustive 512-Mask GPU-vs-CPU Rule Parity
 // =============================================================================
+void test_ship_index() {
+    using namespace golx;
+    using namespace golx::cuda;
+    for (const char* text : {"B3/S23", "B3/S2-i34q", "B36/S23"}) {
+        const auto table = build_gpu_ship_peel_table(CompiledRule(parse_rule(text)));
+        const auto index = cuda::detail::make_device_ships(&table);
+        CHECK(table.num_entries > 0);
+        for (unsigned i = 0; i < table.num_entries; ++i) {
+            const auto& e = table.entries[i];
+            const int anchor = std::countr_zero(e.bb);
+            uint32_t rows[10]{};
+            for (int y = 0; y < e.h; ++y) {
+                rows[y + 2] = unsigned((e.bb >> (8 * y)) & 255u) << (7 - anchor);
+            }
+            auto match = [&]() {
+                return cuda::detail::match_ship_window(index, [&](int r) { return rows[r]; });
+            };
+            CHECK(index.anchor[i] == anchor);
+            CHECK(match() == int(i));
+            // Flip every bit, including the unused corners of the window.
+            // The same entry must match exactly outside its Moore-2 halo.
+            for (int y = 0; y < 10; ++y) {
+                for (int x = 0; x < 16; ++x) {
+                    bool touches = false;
+                    for (int r = std::max(0, y - 2); r <= std::min(9, y + 2); ++r) {
+                        for (int c = std::max(0, x - 2); c <= std::min(15, x + 2); ++c) {
+                            touches |= ((rows[r] >> c) & 1u) != 0u;
+                        }
+                    }
+                    rows[y] ^= 1u << x;
+                    CHECK((match() == int(i)) == !touches);
+                    rows[y] ^= 1u << x;
+                }
+            }
+        }
+    }
+    // Same 12-bit key, different suffixes, a duplicate and a disconnected shape.
+    GpuShipPeelTable table{};
+    table.num_entries = 4;
+    table.entries[0].bb = 15;
+    table.entries[0].w = 4;
+    table.entries[0].h = 1;
+    table.entries[1] = table.entries[0];
+    table.entries[1].bb = 7;
+    table.entries[1].w = 3;
+    table.entries[2] = table.entries[1];
+    table.entries[3] = table.entries[0];
+    table.entries[3].bb = 9;
+    const auto index = cuda::detail::make_device_ships(&table);
+    auto match = [&](uint32_t bits) {
+        return cuda::detail::match_ship_window(index, [&](int y) { return y == 2 ? bits << 7 : 0u; });
+    };
+    CHECK(match(15) == 0);
+    CHECK(match(7) == 1);
+    CHECK(match(9) == -1);
+}
+
 void test_indexed_period_history() {
     // Include deliberate bucket collisions, resets without clearing memory,
     // wraparound, periods 1 and 32, and different populations at equal hash.
@@ -1311,6 +1369,7 @@ void test_progress_streaming_and_exhaustive_wide() {
 }  // namespace
 
 int main() {
+    test_ship_index();
     test_indexed_period_history();
     test_gpu_rule_plan_and_512_masks();
     test_hashsoup_batch_cuda();

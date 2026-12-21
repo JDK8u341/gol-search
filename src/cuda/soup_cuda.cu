@@ -17,7 +17,7 @@ namespace golx::cuda {
 namespace {
 
 __constant__ detail::DeviceRulePlan c_soup_plan{};
-__constant__ GpuShipPeelTable c_soup_ships;
+__constant__ detail::DeviceShipTable c_soup_ships{};
 
 // A pair of generations has radius two. If the inputs match the preceding
 // even phase over all 32 rows plus a two-row halo, both outputs can be
@@ -3602,9 +3602,8 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
     if (cudaMemcpyToSymbol(c_soup_plan, &device_plan, sizeof(device_plan)) != cudaSuccess) {
         return false;
     }
-    GpuShipPeelTable empty_ships{};
-    const GpuShipPeelTable* ship_src = cfg.ship_table ? cfg.ship_table : &empty_ships;
-    if (cudaMemcpyToSymbol(c_soup_ships, ship_src, sizeof(GpuShipPeelTable)) != cudaSuccess) {
+    const auto ships = detail::make_device_ships(cfg.ship_table);
+    if (cudaMemcpyToSymbol(c_soup_ships, &ships, sizeof(ships)) != cudaSuccess) {
         return false;
     }
     if (!cfg.seed_prefix.empty()) {

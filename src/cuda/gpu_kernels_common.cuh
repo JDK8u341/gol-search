@@ -7,6 +7,7 @@
 
 #include "golx/cuda/gpu_rule_plan.hpp"
 #include "../rules/isotropic.hpp"
+#include "ship_match.hpp"
 
 namespace golx::cuda::detail {
 
@@ -972,7 +973,7 @@ __device__ __forceinline__ int try_match_isolated_ash4(
 template <int H, int W_WORDS, int STRIDE = W_WORDS>
 __device__ __forceinline__ int try_match_isolated_ship6(
     const uint32_t s_plane[][STRIDE],
-    const GpuShipPeelTable& ship_tbl,
+    const DeviceShipTable& ship_tbl,
     int sx,
     int sy,
     int& out_x0,
@@ -980,113 +981,21 @@ __device__ __forceinline__ int try_match_isolated_ship6(
     uint8_t& out_w,
     uint8_t& out_h,
     uint32_t out_rows6[6]) {
-    if (ship_tbl.num_entries == 0u) return -1;
-
-    uint32_t win[10];
-    const int x_base = sx - 7;
-    #pragma unroll
-    for (int ry = 0; ry < 10; ++ry) {
-        const int gy = sy - 2 + ry;
-        if (gy >= 0 && gy < H) {
-            win[ry] = extract_window16<W_WORDS>(s_plane[gy + 1], x_base);
-        } else {
-            win[ry] = 0u;
-        }
-    }
-
-    uint32_t comp[10] = {0u, 0u, 1u << 7, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-    uint32_t front[10] = {0u, 0u, 1u << 7, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-    win[2] &= ~(1u << 7);
-
-    #pragma unroll
-    for (int iter = 0; iter < 6; ++iter) {
-        uint32_t hd[10];
-        uint32_t any_f = 0u;
-        #pragma unroll
-        for (int r = 0; r < 10; ++r) {
-            const uint32_t f = front[r];
-            any_f |= f;
-            hd[r] = (f | (f << 1) | (f << 2) | (f >> 1) | (f >> 2)) & 0xFFFFu;
-            front[r] = 0u;
-        }
-        if (any_f == 0u) break;
-
-        uint32_t new_any = 0u;
-        #pragma unroll
-        for (int r = 0; r < 10; ++r) {
-            uint32_t v = hd[r];
-            if (r >= 1) v |= hd[r - 1];
-            if (r >= 2) v |= hd[r - 2];
-            if (r + 1 < 10) v |= hd[r + 1];
-            if (r + 2 < 10) v |= hd[r + 2];
-            const uint32_t hit = v & win[r];
-            if (hit != 0u) {
-                front[r] = hit;
-                comp[r] |= hit;
-                win[r] ^= hit;
-                new_any |= hit;
-            }
-        }
-        if (new_any == 0u) break;
-    }
-
-    if ((comp[0] | comp[1] | comp[8] | comp[9]) != 0u) return -1;
-    uint32_t or_x = comp[2] | comp[3] | comp[4] | comp[5] | comp[6] | comp[7];
-    if ((or_x & 0xC003u) != 0u) return -1;
-
-    // Verify zero remaining Moore-2 neighbor in win[]
-    {
-        uint32_t hd[6];
-        #pragma unroll
-        for (int r = 0; r < 6; ++r) {
-            const uint32_t f = comp[r + 2];
-            hd[r] = (f | (f << 1) | (f << 2) | (f >> 1) | (f >> 2)) & 0xFFFFu;
-        }
-        uint32_t rem_touch = 0u;
-        #pragma unroll
-        for (int r = 0; r < 10; ++r) {
-            uint32_t v = 0u;
-            #pragma unroll
-            for (int k = 0; k < 6; ++k) {
-                const int d = r - (k + 2);
-                if (d >= -2 && d <= 2) v |= hd[k];
-            }
-            rem_touch |= (v & win[r]);
-        }
-        if (rem_touch != 0u) return -1;
-    }
-
-    // Canonical uniqueness: bit 7 must be the left-most live cell in top row comp[2]
-    if ((comp[2] & 0x007Fu) != 0u) return -1;
-
-    const int lx0 = __ffs(static_cast<int>(or_x)) - 1;
-    const int lx1 = 31 - __clz(static_cast<int>(or_x));
-    const int w = lx1 - lx0 + 1;
-    if (w > 6) return -1;
-
-    int ly1 = 0;
-    uint64_t bb = 0ULL;
+    const int index = match_ship_window(ship_tbl, [&](int r) {
+        const int y = sy - 2 + r;
+        return (y >= 0 && y < H) ? extract_window16<W_WORDS>(s_plane[y + 1], sx - 7) : 0u;
+    });
+    if (index < 0) return -1;
+    const auto& e = ship_tbl.entries[index];
+    out_x0 = sx - ship_tbl.anchor[index];
+    out_y0 = sy;
+    out_w = e.w;
+    out_h = e.h;
     #pragma unroll
     for (int r = 0; r < 6; ++r) {
-        const uint32_t row_b = (comp[r + 2] >> lx0) & 0x3Fu;
-        out_rows6[r] = row_b;
-        if (row_b != 0u) ly1 = r;
-        bb |= (static_cast<uint64_t>(row_b) << (r * 8));
+        out_rows6[r] = static_cast<uint32_t>(e.bb >> (r * 8)) & 0x3Fu;
     }
-    const int h = ly1 + 1;
-
-    const uint32_t ne = ship_tbl.num_entries;
-    for (uint32_t i = 0; i < ne; ++i) {
-        const GpuShipEntry& e = ship_tbl.entries[i];
-        if (e.bb == bb && e.w == static_cast<uint8_t>(w) && e.h == static_cast<uint8_t>(h)) {
-            out_x0 = x_base + lx0;
-            out_y0 = sy;
-            out_w = e.w;
-            out_h = e.h;
-            return static_cast<int>(i);
-        }
-    }
-    return -1;
+    return index;
 }
 
 __device__ __forceinline__ uint32_t eval_rule_word(

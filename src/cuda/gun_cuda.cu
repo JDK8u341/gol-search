@@ -18,7 +18,7 @@ namespace {
 static_assert(sizeof(GpuRulePlan) % 4 == 0, "GpuRulePlan must be 4-byte aligned");
 
 __constant__ detail::DeviceRulePlan c_gun_plan{};
-__constant__ GpuShipPeelTable c_gun_ships;
+__constant__ detail::DeviceShipTable c_gun_ships{};
 
 // =============================================================================
 // Device Helpers: PRNG Soup (splitmix64), Bit Conversions, Hashing & Rim Ships
@@ -1362,14 +1362,12 @@ bool run_gun_chunk(GunCudaWorkspace& ws,
 
 bool upload_gun_constants(cudaStream_t stream,
                           const detail::DeviceRulePlan& plan,
-                          const GpuShipPeelTable* ship_table) {
+                          const detail::DeviceShipTable& ships) {
     if (cudaMemcpyToSymbolAsync(c_gun_plan, &plan, sizeof(plan), 0,
                                 cudaMemcpyHostToDevice, stream) != cudaSuccess) {
         return false;
     }
-    GpuShipPeelTable empty_tbl{};
-    const GpuShipPeelTable* src_tbl = ship_table ? ship_table : &empty_tbl;
-    if (cudaMemcpyToSymbolAsync(c_gun_ships, src_tbl, sizeof(GpuShipPeelTable), 0,
+    if (cudaMemcpyToSymbolAsync(c_gun_ships, &ships, sizeof(ships), 0,
                                 cudaMemcpyHostToDevice, stream) != cudaSuccess) {
         return false;
     }
@@ -1417,7 +1415,8 @@ bool screen_guns_soup_cuda(const GpuRulePlan& plan,
     }
 
     const auto device_plan = detail::make_device_plan(plan);
-    if (!upload_gun_constants(ws.stream, device_plan, req.ship_table)) return false;
+    const auto ships = detail::make_device_ships(req.ship_table);
+    if (!upload_gun_constants(ws.stream, device_plan, ships)) return false;
     if (!use_fallback_upload && req.use_hashsoup && !prehash_prefix.empty()) {
         if (cudaMemcpyAsync(ws.d_prefix, prehash_prefix.data(), prehash_prefix.size(),
                             cudaMemcpyHostToDevice, ws.stream) != cudaSuccess) {
@@ -1500,7 +1499,8 @@ bool screen_guns_reaction_cuda_ptr(const GpuRulePlan& plan,
         return false;
     }
     const auto device_plan = detail::make_device_plan(plan);
-    if (!upload_gun_constants(ws.stream, device_plan, ship_table)) return false;
+    const auto ships = detail::make_device_ships(ship_table);
+    if (!upload_gun_constants(ws.stream, device_plan, ships)) return false;
 
     const int eff_screen_gen = std::max(0, screen_gen);
     const int eff_max_gen = (max_gen > 0) ? max_gen : eff_screen_gen;
