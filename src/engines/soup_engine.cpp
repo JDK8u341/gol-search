@@ -1335,9 +1335,7 @@ inline __m512i b3s23_eval_512(__m512i c, __m512i hsn, __m512i hsc, __m512i hss,
     const __m512i c12 = fa_carry_512(hcn, hcc, hcs);
     const __m512i eq1 = _mm512_ternarylogic_epi64(c12, s12, c1a, 0x06);
     const __m512i eq2 = _mm512_ternarylogic_epi64(c12, s12, c1a, 0x18);
-    const __m512i p3  = _mm512_and_si512(b0, eq1);
-    const __m512i p4c = _mm512_ternarylogic_epi64(b0, eq2, c, 0x08);
-    return _mm512_or_si512(p3, p4c);
+    return _mm512_ternarylogic_epi64(b0, eq1, _mm512_and_si512(eq2, c), 0xCA);
 }
 
 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))
@@ -2231,7 +2229,31 @@ struct FastSparseGrid24 {
 };
 
 #if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vpopcntdq,avx2"), always_inline))
+__attribute__((target("avx512f,avx512vpopcntdq")))
+inline uint16_t popcnt_tb_native(__m512i vt, __m512i vb) {
+    return static_cast<uint16_t>(_mm512_reduce_add_epi64(
+        _mm512_add_epi64(_mm512_popcnt_epi64(vt), _mm512_popcnt_epi64(vb))));
+}
+
+// AVX-512BW predates vector popcount. On those CPUs count two nibbles
+// per byte with a lane-local table and reduce both halves in one SAD.
+template<bool NativePopcount>
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2"), always_inline))
+inline uint16_t popcnt_tb_512(__m512i vt, __m512i vb) {
+    if constexpr (NativePopcount) return popcnt_tb_native(vt, vb);
+    const __m512i lut = _mm512_broadcast_i32x4(
+        _mm_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4));
+    const __m512i mask = _mm512_set1_epi8(15);
+    const __m512i tl = _mm512_shuffle_epi8(lut, _mm512_and_si512(vt, mask));
+    const __m512i th = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(vt, 4), mask));
+    const __m512i bl = _mm512_shuffle_epi8(lut, _mm512_and_si512(vb, mask));
+    const __m512i bh = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(vb, 4), mask));
+    const __m512i sum = _mm512_add_epi8(_mm512_add_epi8(tl, th), _mm512_add_epi8(bl, bh));
+    return static_cast<uint16_t>(_mm512_reduce_add_epi64(_mm512_sad_epu8(sum, _mm512_setzero_si512())));
+}
+
+template<bool NativePopcount>
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2"), always_inline))
 inline bool update_tile24_boundary_avx512(const FastSparseGrid24& g, Tile24& t) {
     const uint8_t dm = t.dirty_mask;
     if (dm == 0) {
@@ -2416,46 +2438,27 @@ inline bool update_tile24_boundary_avx512(const FastSparseGrid24& g, Tile24& t) 
     if (t.pop != 0 || t.r1_nz) return true;
     const uint32_t nz = _mm512_test_epi32_mask(r_top, r_top) | _mm512_test_epi32_mask(r_bot, r_bot);
     if (nz == 0) return false;
-    const uint32_t hpop = static_cast<uint32_t>(_mm512_reduce_add_epi32(
-        _mm512_add_epi32(_mm512_popcnt_epi32(r_top), _mm512_popcnt_epi32(r_bot))));
-    return hpop >= 3;
+    return popcnt_tb_512<NativePopcount>(r_top, r_bot) >= 3;
 }
 
 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2"), always_inline))
 inline uint8_t compute_tile24_wm_branchless(__m512i vt, __m512i vb, __m512i mw, __m512i me) {
-    (void)mw; (void)me;
-    const __m512i zero = _mm512_setzero_si512();
-    const __m512i mt = _mm512_mask_mov_epi32(zero, 0xFFF0u, vt);
-    const __m512i mb = _mm512_mask_mov_epi32(zero, 0x0FFFu, vb);
-    // Horizontal OR of rows[4..7] (lane 1 of mt) -> n_or; rows[24..27] (lane 2 of mb) -> s_or; all -> all_or
-    const __m128i n4 = _mm512_extracti32x4_epi32(mt, 1);
-    const __m128i s4 = _mm512_extracti32x4_epi32(mb, 2);
-    const __m512i all512 = _mm512_or_si512(mt, mb);
-    const __m256i all256 = _mm256_or_si256(_mm512_castsi512_si256(all512), _mm512_extracti64x4_epi64(all512, 1));
-    const __m128i all128 = _mm_or_si128(_mm256_castsi256_si128(all256), _mm256_extracti128_si256(all256, 1));
-    const __m128i n2 = _mm_or_si128(n4, _mm_shuffle_epi32(n4, 0x4E));
-    const __m128i s2 = _mm_or_si128(s4, _mm_shuffle_epi32(s4, 0x4E));
-    const __m128i a2 = _mm_or_si128(all128, _mm_shuffle_epi32(all128, 0x4E));
-    const uint32_t n_or = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_or_si128(n2, _mm_shuffle_epi32(n2, 0xB1))));
-    const uint32_t s_or = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_or_si128(s2, _mm_shuffle_epi32(s2, 0xB1))));
-    const uint32_t a_or = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_or_si128(a2, _mm_shuffle_epi32(a2, 0xB1))));
-    uint32_t wm = 0;
-    if (n_or != 0) {
-        wm |= 2u;
-        if (n_or & 0x000000F0U) wm |= 1u;
-        if (n_or & 0x0F000000U) wm |= 4u;
-    }
-    if (a_or & 0x000000F0U) wm |= 8u;
-    if (a_or & 0x0F000000U) wm |= 16u;
-    if (s_or != 0) {
-        wm |= 64u;
-        if (s_or & 0x000000F0U) wm |= 32u;
-        if (s_or & 0x0F000000U) wm |= 128u;
-    }
-    return static_cast<uint8_t>(wm);
+    // VTEST produces a bit per row. Keep the edge nibbles in bits
+    // 4..7 and 24..27 so the diagonal tests need no horizontal shuffles.
+    const uint32_t west = (_mm512_test_epi32_mask(vt, mw) |
+                          (uint32_t(_mm512_test_epi32_mask(vb, mw)) << 16)) & 0x0FFFFFF0u;
+    const uint32_t east = (_mm512_test_epi32_mask(vt, me) |
+                          (uint32_t(_mm512_test_epi32_mask(vb, me)) << 16)) & 0x0FFFFFF0u;
+    const uint32_t north = _mm512_test_epi32_mask(vt, vt) & 0x00F0u;
+    const uint32_t south = _mm512_test_epi32_mask(vb, vb) & 0x0F00u;
+    return static_cast<uint8_t>(((west & 0xF0u) != 0) | ((north != 0) << 1) |
+                               (((east & 0xF0u) != 0) << 2) | ((west != 0) << 3) |
+                               ((east != 0) << 4) | (((west >> 24) != 0) << 5) |
+                               ((south != 0) << 6) | (((east >> 24) != 0) << 7));
 }
 
-__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vpopcntdq,avx2"), always_inline))
+template<bool NativePopcount>
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2"), always_inline))
 inline bool eval_tile24_4gen_inplace_2zmm_avx512(Tile24& __restrict t,
                                                  __m512i& acc_d1,
                                                  __m512i& acc_d2,
@@ -2521,23 +2524,15 @@ inline bool eval_tile24_4gen_inplace_2zmm_avx512(Tile24& __restrict t,
     _mm512_mask_store_epi32(t.row, 0xFFF0u, _mm512_ternarylogic_epi32(orig_top, c_v4t, mask24, 0xD8));
     _mm512_mask_store_epi32(t.row + 16, 0x0FFFu, _mm512_ternarylogic_epi32(orig_bot, c_v4b, mask24, 0xD8));
 
-    const uint16_t pop_s = static_cast<uint16_t>(_mm512_reduce_add_epi32(
-        _mm512_add_epi32(_mm512_popcnt_epi32(c_v4t), _mm512_popcnt_epi32(c_v4b))));
+    const uint16_t pop_s = popcnt_tb_512<NativePopcount>(c_v4t, c_v4b);
     out_pop = pop_s;
     t.rim_wm = compute_tile24_wm_branchless(_mm512_or_si512(c_v4t, c_v3t), _mm512_or_si512(c_v4b, c_v3b), mw, me);
     out_v4_wm = (pop_s == 0) ? 0u : (((out_dt_wm & static_cast<uint8_t>(~t.nbr_nz_mask)) != 0) ? compute_tile24_wm_branchless(c_v4t, c_v4b, mw, me) : 0xFFu);
     return true;
 }
 
-__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vpopcntdq,avx2"), always_inline))
-inline uint16_t popcnt_tb_512(__m512i vt, __m512i vb) {
-    const __m512i p64 = _mm512_add_epi64(_mm512_popcnt_epi64(vt), _mm512_popcnt_epi64(vb));
-    const __m256i p256 = _mm256_add_epi64(_mm512_castsi512_si256(p64), _mm512_extracti64x4_epi64(p64, 1));
-    const __m128i p128 = _mm_add_epi64(_mm256_castsi256_si128(p256), _mm256_extracti128_si256(p256, 1));
-    return static_cast<uint16_t>(_mm_cvtsi128_si64(p128) + _mm_extract_epi64(p128, 1));
-}
-
-__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vpopcntdq,avx2"), always_inline))
+template<bool NativePopcount>
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2"), always_inline))
 inline void eval_tile24_4gen_inplace_2zmm_pair_avx512(Tile24& __restrict ta,
                                                       Tile24& __restrict tb,
                                                       __m512i& acc_d1,
@@ -2628,7 +2623,7 @@ inline void eval_tile24_4gen_inplace_2zmm_pair_avx512(Tile24& __restrict ta,
         _mm512_mask_store_epi32(ta.row, 0xFFF0u, _mm512_ternarylogic_epi32(old_ta_t, c_v4t, mask24, 0xD8));
         _mm512_mask_store_epi32(ta.row + 16, 0x0FFFu, _mm512_ternarylogic_epi32(old_ta_b, c_v4b, mask24, 0xD8));
 
-        const uint16_t pop_s = popcnt_tb_512(c_v4t, c_v4b);
+        const uint16_t pop_s = popcnt_tb_512<NativePopcount>(c_v4t, c_v4b);
         ta.r1_nz = (pop_s != 0) ? true : ((_mm512_test_epi32_mask(c_v3t, c_v3t) | _mm512_test_epi32_mask(c_v3b, c_v3b)) != 0);
         out_pop_a = pop_s;
         ta.rim_wm = compute_tile24_wm_branchless(_mm512_or_si512(c_v4t, c_v3t), _mm512_or_si512(c_v4b, c_v3b), mw, me);
@@ -2648,7 +2643,7 @@ inline void eval_tile24_4gen_inplace_2zmm_pair_avx512(Tile24& __restrict ta,
         _mm512_mask_store_epi32(tb.row, 0xFFF0u, _mm512_ternarylogic_epi32(old_tb_t, c_v4t, mask24, 0xD8));
         _mm512_mask_store_epi32(tb.row + 16, 0x0FFFu, _mm512_ternarylogic_epi32(old_tb_b, c_v4b, mask24, 0xD8));
 
-        const uint16_t pop_s = popcnt_tb_512(c_v4t, c_v4b);
+        const uint16_t pop_s = popcnt_tb_512<NativePopcount>(c_v4t, c_v4b);
         tb.r1_nz = (pop_s != 0) ? true : ((_mm512_test_epi32_mask(c_v3t, c_v3t) | _mm512_test_epi32_mask(c_v3b, c_v3b)) != 0);
         out_pop_b = pop_s;
         tb.rim_wm = compute_tile24_wm_branchless(_mm512_or_si512(c_v4t, c_v3t), _mm512_or_si512(c_v4b, c_v3b), mw, me);
@@ -3207,7 +3202,7 @@ struct WorkerContext {
           cpu(cf),
 #if defined(__GNUC__) || defined(__clang__)
           use_avx512(r.kind == RuleKind::B3S23 && cf.avx512f && cf.avx512bw &&
-                     cf.avx512dq && cf.avx512vl && cf.avx512vpopcntdq && cf.avx2),
+                     cf.avx512dq && cf.avx512vl && cf.avx2),
           use_tile24(use_avx512 || (r.kind == RuleKind::B3S23 && cf.avx2)),
 #else
           use_avx512(false),
@@ -6085,6 +6080,17 @@ struct WorkerContext {
 
     __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vpopcntdq,avx2")))
     void step4_grid24_avx512(FastSparseGrid24& g) {
+        step4_grid24_avx512_impl<true>(g);
+    }
+
+    __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2")))
+    void step4_grid24_avx512_bw(FastSparseGrid24& g) {
+        step4_grid24_avx512_impl<false>(g);
+    }
+
+    template<bool NativePopcount>
+    __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2"), always_inline))
+    inline void step4_grid24_avx512_impl(FastSparseGrid24& g) {
         g.next_active_tiles.clear();
         eval24_tids.clear();
         sleep24_tids.clear();
@@ -6122,7 +6128,7 @@ struct WorkerContext {
                     }
                 }
             }
-            if (update_tile24_boundary_avx512(g, g.tiles[tid])) {
+            if (update_tile24_boundary_avx512<NativePopcount>(g, g.tiles[tid])) {
                 eval24_tids.push_back(tid);
             } else {
                 sleep24_tids.push_back(tid);
@@ -6158,7 +6164,7 @@ struct WorkerContext {
             bool act_a = false, act_b = false;
             uint8_t dtwm_a = 0, v4wm_a = 0, dtwm_b = 0, v4wm_b = 0;
             uint16_t pop_a = 0, pop_b = 0;
-            eval_tile24_4gen_inplace_2zmm_pair_avx512(
+            eval_tile24_4gen_inplace_2zmm_pair_avx512<NativePopcount>(
                 g.tiles[tid_a], g.tiles[tid_b],
                 acc_d1, acc_d2, acc_d3, acc_d4,
                 act_a, dtwm_a, v4wm_a, pop_a,
@@ -6173,7 +6179,7 @@ struct WorkerContext {
             Tile24& t = g.tiles[tid];
             uint8_t dtwm = 0, v4wm = 0;
             uint16_t new_pop = 0;
-            if (eval_tile24_4gen_inplace_2zmm_avx512(t, acc_d1, acc_d2, acc_d3, acc_d4, dtwm, v4wm, new_pop)) {
+            if (eval_tile24_4gen_inplace_2zmm_avx512<NativePopcount>(t, acc_d1, acc_d2, acc_d3, acc_d4, dtwm, v4wm, new_pop)) {
                 commit_tile24_result(g, tid, dtwm, v4wm, new_pop);
             } else if (!g.tiles[tid].queued) {
                 g.tiles[tid].active = false;
@@ -6321,7 +6327,8 @@ struct WorkerContext {
 
             if (!g.active_tiles.empty()) {
                 if (use_avx512) {
-                    step4_grid24_avx512(g);
+                    if (cpu.avx512vpopcntdq) step4_grid24_avx512(g);
+                    else step4_grid24_avx512_bw(g);
                 } else {
                     step4_grid24_avx2(g);
                 }
@@ -6856,19 +6863,21 @@ struct WorkerContext {
 
     template <int NLanes>
     void process_gpu_view_generic(const cuda::GpuSoupChunkView& view,
-                                  std::atomic<size_t>& next_item) {
+                                  std::atomic<size_t>& next_item,
+                                  const uint32_t* order) {
         const size_t n_a = view.n_a_items;
         const size_t n_b = view.n_b_items;
         const size_t n_b2 = view.n_b2_items;
         const size_t n_b3 = view.n_b3_items;
         const size_t total = n_a + n_b + n_b2 + n_b3;
-        const size_t kBatch = (total >= 2048) ? 8 : 1;
+        const size_t kBatch = (!order && total >= 2048) ? 8 : 1;
 
         while (true) {
             const size_t start = next_item.fetch_add(kBatch, std::memory_order_relaxed);
             if (start >= total) break;
             const size_t end = std::min(total, start + kBatch);
-            for (size_t idx = start; idx < end; ++idx) {
+            for (size_t pos = start; pos < end; ++pos) {
+                const size_t idx = order ? order[pos] : pos;
                 if (idx < n_a) {
                     const cuda::GpuSoupCompactHeader& h = view.a_headers[idx];
                     const uint64_t soup_idx = view.base_soup_idx + h.local_idx;
@@ -7072,13 +7081,14 @@ struct WorkerContext {
     }
 
     void process_gpu_view(const cuda::GpuSoupChunkView& view,
-                          std::atomic<size_t>& next_item) {
+                          std::atomic<size_t>& next_item,
+                          const uint32_t* order = nullptr) {
         if (cpu.avx512f && cpu.avx512bw && cpu.avx512dq && cpu.avx512vl) {
-            process_gpu_view_generic<8>(view, next_item);
+            process_gpu_view_generic<8>(view, next_item, order);
         } else if (cpu.avx2) {
-            process_gpu_view_generic<4>(view, next_item);
+            process_gpu_view_generic<4>(view, next_item, order);
         } else {
-            process_gpu_view_generic<1>(view, next_item);
+            process_gpu_view_generic<1>(view, next_item, order);
         }
     }
 };
@@ -7259,6 +7269,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
         std::condition_variable cv_work;
         std::condition_variable cv_done;
         const cuda::GpuSoupChunkView* cur_view = nullptr;
+        std::vector<uint32_t> order;
         std::atomic<size_t> next_item{0};
         uint64_t epoch = 0;
         int active_workers = 0;
@@ -7280,7 +7291,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
                         lk.unlock();
 
                         if (view_ptr) {
-                            ctx.process_gpu_view(*view_ptr, next_item);
+                            ctx.process_gpu_view(*view_ptr, next_item, order.empty() ? nullptr : order.data());
                         }
 
                         lk.lock();
@@ -7439,6 +7450,28 @@ SoupResult run_soup_search(const SoupConfig& cfg,
                     next_item.store(0, std::memory_order_relaxed);
                     workers[0]->process_gpu_view(view, next_item);
                 } else {
+                    // A CPU continuation can take thousands of generations.
+                    // Distribute these first, one per claim, then use the cheap
+                    // ash extractions to fill the tail of the batch. Build the
+                    // index before waking the pool and keep the view immutable.
+                    order.clear();
+                    if (total_items >= 256 && !use_gpu_ash_screen) {
+                        order.resize(static_cast<size_t>(total_items));
+                        uint32_t front = 0, back = static_cast<uint32_t>(total_items);
+                        uint32_t index = 0;
+                        auto enqueue = [&](const cuda::GpuSoupCompactHeader* headers, uint32_t count,
+                                           uint32_t promote_flag) {
+                            for (uint32_t i = 0; i < count; ++i) {
+                                const bool continued = (headers[i].flags & promote_flag) != 0u;
+                                order[continued ? front++ : --back] = index++;
+                            }
+                        };
+                        enqueue(view.a_headers, view.n_a_items, cuda::GPU_SOUP_PROMOTE_CPU_64);
+                        enqueue(view.b_headers, view.n_b_items, cuda::GPU_SOUP_PROMOTE_CPU_128);
+                        enqueue(view.b2_headers, view.n_b2_items, cuda::GPU_SOUP_PROMOTE_CPU_256);
+                        enqueue(view.b3_headers, view.n_b3_items, cuda::GPU_SOUP_PROMOTE_CPU_512);
+                        if (front == 0) order.clear();
+                    }
                     {
                         std::lock_guard<std::mutex> lk(mtx);
                         cur_view = &view;
@@ -7447,7 +7480,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
                         ++epoch;
                         cv_work.notify_all();
                     }
-                    workers[0]->process_gpu_view(view, next_item);
+                    workers[0]->process_gpu_view(view, next_item, order.empty() ? nullptr : order.data());
                     {
                         std::unique_lock<std::mutex> lk(mtx);
                         cv_done.wait(lk, [&]() { return active_workers == 0; });
