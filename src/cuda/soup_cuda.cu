@@ -2974,6 +2974,50 @@ struct StreamSlot {
     GpuSoupCompactHeader* h_b3_headers = nullptr;
     uint4* h_b3_payload = nullptr;
     GpuExportedShip* h_peeled_out = nullptr;
+
+    // These views are only consumed after the stream has completed. Reserve
+    // pinned memory for the actual compacted output, not every possible
+    // promotion and both phases of every soup at every size.
+    uint8_t* host_buffer = nullptr;
+    size_t host_capacity = 0;
+
+    bool prepare_output(uint32_t peeled_cap) {
+        const BatchCounters& c = *h_counts;
+        size_t end = 0;
+        auto reserve = [&](size_t bytes) {
+            const size_t pos = end;
+            end += (bytes + 15u) & ~size_t(15);
+            return pos;
+        };
+        const size_t a = reserve(sizeof(*h_a_headers) * c.n_a_items);
+        const size_t b = reserve(sizeof(*h_b_headers) * c.n_b_items);
+        const size_t b2 = reserve(sizeof(*h_b2_headers) * c.n_b2_items);
+        const size_t b3 = reserve(sizeof(*h_b3_headers) * c.n_b3_items);
+        const size_t pa = reserve(sizeof(*h_a_payload) * c.n_a_u64);
+        const size_t pb = reserve(sizeof(*h_b_payload) * c.n_b_u128);
+        const size_t pb2 = reserve(sizeof(*h_b2_payload) * 2u * c.n_b2_u256);
+        const size_t pb3 = reserve(sizeof(*h_b3_payload) * 4u * c.n_b3_u512);
+        const size_t ships = reserve(sizeof(*h_peeled_out) * std::min(c.n_peeled_out, peeled_cap));
+        if (!host_buffer || end > host_capacity) {
+            constexpr size_t page = 65536;
+            const size_t capacity = (end + end / 8 + page) & ~(page - 1);
+            uint8_t* replacement = nullptr;
+            if (cudaHostAlloc(&replacement, capacity, cudaHostAllocDefault) != cudaSuccess) return false;
+            if (host_buffer) cudaFreeHost(host_buffer);
+            host_buffer = replacement;
+            host_capacity = capacity;
+        }
+        h_a_headers = reinterpret_cast<GpuSoupCompactHeader*>(host_buffer + a);
+        h_b_headers = reinterpret_cast<GpuSoupCompactHeader*>(host_buffer + b);
+        h_b2_headers = reinterpret_cast<GpuSoupCompactHeader*>(host_buffer + b2);
+        h_b3_headers = reinterpret_cast<GpuSoupCompactHeader*>(host_buffer + b3);
+        h_a_payload = reinterpret_cast<uint64_t*>(host_buffer + pa);
+        h_b_payload = reinterpret_cast<uint4*>(host_buffer + pb);
+        h_b2_payload = reinterpret_cast<uint4*>(host_buffer + pb2);
+        h_b3_payload = reinterpret_cast<uint4*>(host_buffer + pb3);
+        h_peeled_out = reinterpret_cast<GpuExportedShip*>(host_buffer + ships);
+        return true;
+    }
 };
 
 struct PipelineWorkspace {
@@ -3018,15 +3062,7 @@ struct PipelineWorkspace {
 
             if (sl.h_init_64) cudaFreeHost(sl.h_init_64);
             if (sl.h_counts) cudaFreeHost(sl.h_counts);
-            if (sl.h_a_headers) cudaFreeHost(sl.h_a_headers);
-            if (sl.h_a_payload) cudaFreeHost(sl.h_a_payload);
-            if (sl.h_b_headers) cudaFreeHost(sl.h_b_headers);
-            if (sl.h_b_payload) cudaFreeHost(sl.h_b_payload);
-            if (sl.h_b2_headers) cudaFreeHost(sl.h_b2_headers);
-            if (sl.h_b2_payload) cudaFreeHost(sl.h_b2_payload);
-            if (sl.h_b3_headers) cudaFreeHost(sl.h_b3_headers);
-            if (sl.h_b3_payload) cudaFreeHost(sl.h_b3_payload);
-            if (sl.h_peeled_out) cudaFreeHost(sl.h_peeled_out);
+            if (sl.host_buffer) cudaFreeHost(sl.host_buffer);
             sl = StreamSlot{};
         }
         if (d_prefix) cudaFree(d_prefix);
@@ -3052,8 +3088,6 @@ struct PipelineWorkspace {
             if (cudaMalloc(&sl.d_b3_work, n512_work * sizeof(uint32_t)) != cudaSuccess) return false;
             if (cudaMalloc(&sl.d_b3_headers, alloc_b3 * sizeof(GpuSoupCompactHeader)) != cudaSuccess) return false;
             if (cudaMalloc(&sl.d_b3_payload, n512_u4 * sizeof(uint4)) != cudaSuccess) return false;
-            if (cudaHostAlloc(&sl.h_b3_headers, alloc_b3 * sizeof(GpuSoupCompactHeader), cudaHostAllocDefault) != cudaSuccess) return false;
-            if (cudaHostAlloc(&sl.h_b3_payload, n512_u4 * sizeof(uint4), cudaHostAllocDefault) != cudaSuccess) return false;
         }
         cap_b3 = alloc_b3;
         has_b3 = true;
@@ -3140,13 +3174,6 @@ struct PipelineWorkspace {
                 if (cudaHostAlloc(&sl.h_init_64, n64 * sizeof(uint64_t), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
             }
             if (cudaHostAlloc(&sl.h_counts, sizeof(BatchCounters), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
-            if (cudaHostAlloc(&sl.h_a_headers, static_cast<size_t>(alloc_batch) * 2u * sizeof(GpuSoupCompactHeader), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
-            if (cudaHostAlloc(&sl.h_a_payload, n64_pay * sizeof(uint64_t), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
-            if (cudaHostAlloc(&sl.h_b_headers, alloc_batch * sizeof(GpuSoupCompactHeader), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
-            if (cudaHostAlloc(&sl.h_b_payload, n128_u4 * sizeof(uint4), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
-            if (cudaHostAlloc(&sl.h_b2_headers, alloc_b2 * sizeof(GpuSoupCompactHeader), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
-            if (cudaHostAlloc(&sl.h_b2_payload, n256_u4 * sizeof(uint4), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
-            if (cudaHostAlloc(&sl.h_peeled_out, static_cast<size_t>(alloc_peeled) * sizeof(GpuExportedShip), cudaHostAllocDefault) != cudaSuccess) { destroy(); return false; }
         }
         if (alloc_b3_flag) {
             if (!alloc_b3_for_slots(alloc_b3)) { destroy(); return false; }
@@ -3686,6 +3713,7 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
     auto issue_payload_d2h = [&](int s) -> bool {
         StreamSlot& sl = ws.slots[s];
         const BatchCounters& c = *sl.h_counts;
+        if (!sl.prepare_output(ws.cap_peeled)) return false;
         if (c.n_a_items > 0u) {
             if (cudaMemcpyAsync(sl.h_a_headers, sl.d_a_headers,
                                 static_cast<size_t>(c.n_a_items) * sizeof(GpuSoupCompactHeader),
