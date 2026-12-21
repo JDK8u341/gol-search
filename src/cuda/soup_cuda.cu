@@ -3223,7 +3223,7 @@ bool launch_soup_tier(StreamSlot& sl,
                       bool enable_stage_b3,
                       uint32_t b3_cap,
                       uint32_t peeled_cap) {
-    const bool need_regs = (Tier == GpuRuleTier::IntPatch || Tier == GpuRuleTier::Robdd3Lut);
+    const bool need_regs = (Tier == GpuRuleTier::Robdd3Lut);
     const uint32_t extra_regs = (need_regs && plan.num_regs > detail::kFastRegCount)
         ? (static_cast<uint32_t>(plan.num_regs) - detail::kFastRegCount) : 0u;
     const size_t dyn_bytes = static_cast<size_t>(extra_regs) * 128u * sizeof(uint32_t);
@@ -3232,7 +3232,7 @@ bool launch_soup_tier(StreamSlot& sl,
     static bool s_smem_configured = false;
     if (!s_smem_configured) {
         s_smem_configured = true;
-        if constexpr (Tier == GpuRuleTier::IntPatch || Tier == GpuRuleTier::Robdd3Lut) {
+        if constexpr (Tier == GpuRuleTier::Robdd3Lut) {
             (void)cudaFuncSetAttribute(stage_b2_256_kernel<Tier>,
                                        cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
             (void)cudaFuncSetAttribute(stage_b2_256_kernel<Tier>,
@@ -3347,7 +3347,9 @@ bool eval_lut_masks_cuda(const GpuRulePlan& plan, uint8_t out_512[512]) {
         cleanup();
         return false;
     }
-    if (cudaMemcpy(d_plan, &plan, sizeof(GpuRulePlan), cudaMemcpyHostToDevice) != cudaSuccess) {
+    GpuRulePlan device_plan = plan;
+    device_plan.tier = detail::kernel_tier(plan);
+    if (cudaMemcpy(d_plan, &device_plan, sizeof(GpuRulePlan), cudaMemcpyHostToDevice) != cudaSuccess) {
         cleanup();
         return false;
     }
@@ -3602,7 +3604,7 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
     std::vector<SoupSeed>& host_seeds = lease.ctx->host_seeds;
 
     auto dispatch_tier = [&](StreamSlot& sl, uint64_t base_idx, uint32_t cnt) -> bool {
-        switch (plan.tier) {
+        switch (detail::kernel_tier(plan)) {
             case GpuRuleTier::B3S23Fast:
                 return launch_soup_tier<GpuRuleTier::B3S23Fast>(
                     sl, plan, cnt, base_idx, cfg.sample_count, eff_stage_a_max, cfg.max_gen,
@@ -4788,7 +4790,7 @@ bool launch_ash_screen_tier(AshScreenWorkspace& ws,
                             uint32_t n_s2_direct,
                             uint32_t n_s3_direct,
                             int max_period) {
-    const bool need_regs = (Tier == GpuRuleTier::IntPatch || Tier == GpuRuleTier::Robdd3Lut);
+    const bool need_regs = (Tier == GpuRuleTier::Robdd3Lut);
     const uint32_t extra_regs = (need_regs && plan.num_regs > detail::kFastRegCount)
         ? (static_cast<uint32_t>(plan.num_regs) - detail::kFastRegCount) : 0u;
     const size_t dyn_128 = static_cast<size_t>(extra_regs) * 128u * sizeof(uint32_t);
@@ -4797,7 +4799,7 @@ bool launch_ash_screen_tier(AshScreenWorkspace& ws,
     static bool s_ash_smem_configured = false;
     if (!s_ash_smem_configured) {
         s_ash_smem_configured = true;
-        if constexpr (Tier == GpuRuleTier::IntPatch || Tier == GpuRuleTier::Robdd3Lut) {
+        if constexpr (Tier == GpuRuleTier::Robdd3Lut) {
             (void)cudaFuncSetAttribute(ash_screen_64_kernel<Tier>,
                                        cudaFuncAttributePreferredSharedMemoryCarveout,
                                        cudaSharedmemCarveoutMaxShared);
@@ -4964,7 +4966,7 @@ bool screen_ash_periods_cuda(const GpuRulePlan& plan,
         }
 
         bool ok = false;
-        switch (plan.tier) {
+        switch (detail::kernel_tier(plan)) {
             case GpuRuleTier::B3S23Fast:
                 ok = launch_ash_screen_tier<GpuRuleTier::B3S23Fast>(ws, plan, n_s1, n_s2, n_s3, limit); break;
             case GpuRuleTier::TotalisticBS:

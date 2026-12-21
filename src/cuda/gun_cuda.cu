@@ -1264,7 +1264,7 @@ bool dispatch_gun_stages(GunCudaWorkspace& ws,
                          int screen_gen,
                          int max_gen,
                          int max_period) {
-    const bool need_regs = (Tier == GpuRuleTier::IntPatch || Tier == GpuRuleTier::Robdd3Lut);
+    const bool need_regs = (Tier == GpuRuleTier::Robdd3Lut);
     const size_t dyn_bytes = need_regs ? (static_cast<size_t>(plan.num_regs) * 128u * sizeof(uint32_t)) : 0u;
     const int base_horizon = std::max(screen_gen, max_gen);
     // Sound lookahead: a true gun emits ships forever and can never stabilize/die at t > max_gen.
@@ -1333,7 +1333,7 @@ bool run_gun_chunk(GunCudaWorkspace& ws,
                    int screen_gen,
                    int max_gen,
                    int max_period) {
-    switch (plan.tier) {
+    switch (detail::kernel_tier(plan)) {
         case GpuRuleTier::B3S23Fast:
             return dispatch_gun_stages<GpuRuleTier::B3S23Fast>(
                 ws, plan, source_mode, base_soup_idx, prefix_len, sym_spec,

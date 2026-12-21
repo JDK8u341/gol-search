@@ -253,7 +253,9 @@ bool eval_catalyst_batch_cuda(const GpuRulePlan& plan,
         return false;
     }
 
-    if (cudaMemcpy(d_plan, &plan, sizeof(GpuRulePlan), cudaMemcpyHostToDevice) != cudaSuccess) {
+    GpuRulePlan device_plan = plan;
+    device_plan.tier = detail::kernel_tier(plan);
+    if (cudaMemcpy(d_plan, &device_plan, sizeof(GpuRulePlan), cudaMemcpyHostToDevice) != cudaSuccess) {
         cleanup();
         return false;
     }
