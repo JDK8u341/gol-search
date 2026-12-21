@@ -72,6 +72,7 @@ public:
         uint8_t stable_streak = 0;
         bool active = false;
         bool queued = false;
+        uint16_t phase_pop[2]{};
     };
 
     struct PeriodInfo {

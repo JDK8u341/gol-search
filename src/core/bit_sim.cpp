@@ -1,6 +1,7 @@
 // Modified for Gol Desktop: opt-in progress counters.
 #include "golx/progress.hpp"
 #include "golx/core/bit_sim.hpp"
+#include "grid_snapshot.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -34,30 +35,28 @@ inline int clz32(uint32_t x) {
     return std::countl_zero(x);
 }
 
-// Count only changed bits of a tile, including when restoring an old
-// phase. POPCNT is separately dispatched for portable baseline builds.
-inline int changed_population(const uint32_t* before, const uint32_t* after) {
-    int delta = 0;
+// The previous population is already known, even for dormant p2 tiles.
+// Count just the newly computed phase, and only when it changed.
+inline uint16_t tile_population(const uint32_t* rows) {
+    int pop = 0;
     for (int i = 0; i < 32; i += 2) {
-        uint64_t a, b;
-        std::memcpy(&a, before + i, sizeof(a));
-        std::memcpy(&b, after + i, sizeof(b));
-        if (a != b) delta += std::popcount(b) - std::popcount(a);
+        uint64_t v;
+        std::memcpy(&v, rows + i, sizeof(v));
+        pop += std::popcount(v);
     }
-    return delta;
+    return static_cast<uint16_t>(pop);
 }
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 __attribute__((target("popcnt")))
-int changed_population_fast(const uint32_t* before, const uint32_t* after) {
-    int delta = 0;
+uint16_t tile_population_fast(const uint32_t* rows) {
+    int pop = 0;
     for (int i = 0; i < 32; i += 2) {
-        uint64_t a, b;
-        std::memcpy(&a, before + i, sizeof(a));
-        std::memcpy(&b, after + i, sizeof(b));
-        delta += __builtin_popcountll(b) - __builtin_popcountll(a);
+        uint64_t v;
+        std::memcpy(&v, rows + i, sizeof(v));
+        pop += __builtin_popcountll(v);
     }
-    return delta;
+    return static_cast<uint16_t>(pop);
 }
 #endif
 
@@ -547,6 +546,7 @@ void SparseTileGrid::set_cell(int64_t x, int64_t y, bool alive) {
         if ((t.phase_rows[p_cur][ly] & bit) == 0) return;
         t.phase_rows[p_cur][ly] &= ~bit;
         --phase_population_[p_cur];
+        --t.phase_pop[p_cur];
         mark_active(static_cast<uint32_t>(idx));
         for (int d = 0; d < 8; ++d) {
             const int32_t ni = find_tile_index(tx + kNbrDx[d], ty + kNbrDy[d]);
@@ -556,7 +556,10 @@ void SparseTileGrid::set_cell(int64_t x, int64_t y, bool alive) {
     }
 
     const uint32_t idx = get_or_create_tile(tx, ty);
-    if (!(tiles_[idx].phase_rows[p_cur][ly] & bit)) ++phase_population_[p_cur];
+    if (!(tiles_[idx].phase_rows[p_cur][ly] & bit)) {
+        ++phase_population_[p_cur];
+        ++tiles_[idx].phase_pop[p_cur];
+    }
     tiles_[idx].phase_rows[p_cur][ly] |= bit;
     mark_active(idx);
 
@@ -604,7 +607,7 @@ bool SparseTileGrid::bounding_box(int64_t& min_x,
                                   int64_t& min_y,
                                   int64_t& max_x,
                                   int64_t& max_y) const {
-    bool any = false;
+    if (population() == 0) return false;
     int64_t x0 = std::numeric_limits<int64_t>::max();
     int64_t y0 = std::numeric_limits<int64_t>::max();
     int64_t x1 = std::numeric_limits<int64_t>::min();
@@ -612,28 +615,27 @@ bool SparseTileGrid::bounding_box(int64_t& min_x,
 
     const int p_cur = static_cast<int>(gen_ & 1u);
     for (const Tile& t : tiles_) {
+        if (t.phase_pop[p_cur] == 0) continue;
         const uint32_t* rows = t.phase_rows[p_cur];
-        uint32_t or_all = 0;
-        int first_y = 32;
-        int last_y = -1;
-        for (int y = 0; y < 32; ++y) {
-            if (rows[y] != 0) {
-                or_all |= rows[y];
-                if (first_y == 32) first_y = y;
-                last_y = y;
-            }
-        }
-        if (or_all == 0) continue;
-        any = true;
         const int64_t bx = static_cast<int64_t>(t.tx) * 32;
         const int64_t by = static_cast<int64_t>(t.ty) * 32;
-        x0 = std::min(x0, bx + ctz32(or_all));
-        x1 = std::max(x1, bx + (31 - clz32(or_all)));
-        y0 = std::min(y0, by + first_y);
-        y1 = std::max(y1, by + last_y);
+        if (bx < x0 || bx + 31 > x1) {
+            uint32_t columns = 0;
+            for (int y = 0; y < 32; ++y) columns |= rows[y];
+            x0 = std::min(x0, bx + ctz32(columns));
+            x1 = std::max(x1, bx + 31 - clz32(columns));
+        }
+        if (by < y0) {
+            int first = 0;
+            while (!rows[first]) ++first;
+            y0 = std::min(y0, by + first);
+        }
+        if (by + 31 > y1) {
+            int last = 31;
+            while (!rows[last]) --last;
+            y1 = std::max(y1, by + last);
+        }
     }
-
-    if (!any) return false;
     min_x = x0;
     min_y = y0;
     max_x = x1;
@@ -652,8 +654,10 @@ Pattern2D SparseTileGrid::to_pattern(int64_t* out_min_x, int64_t* out_min_y) con
     if (out_min_y) *out_min_y = min_y;
 
     std::vector<std::pair<int64_t, int64_t>> abs_cells;
+    abs_cells.reserve(static_cast<size_t>(population()));
     const int p_cur = static_cast<int>(gen_ & 1u);
     for (const Tile& t : tiles_) {
+        if (!t.phase_pop[p_cur]) continue;
         const uint32_t* rows = t.phase_rows[p_cur];
         const int64_t bx = static_cast<int64_t>(t.tx) * 32;
         const int64_t by = static_cast<int64_t>(t.ty) * 32;
@@ -682,6 +686,7 @@ uint64_t SparseTileGrid::canonical_hash() const {
     const int p_cur = static_cast<int>(gen_ & 1u);
 
     for (const Tile& t : tiles_) {
+        if (!t.phase_pop[p_cur]) continue;
         const uint32_t* rows = t.phase_rows[p_cur];
         const int64_t bx = static_cast<int64_t>(t.tx) * 32 - min_x;
         const int64_t by = static_cast<int64_t>(t.ty) * 32 - min_y;
@@ -761,9 +766,9 @@ void SparseTileGrid::step_one(const CompiledRule& rule) {
     const size_t n_active = active_tiles_.size();
     wake_.resize(n_active);
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-    const auto count_delta = cpu_has_popcnt() ? changed_population_fast : changed_population;
+    const auto count_tile = cpu_has_popcnt() ? tile_population_fast : tile_population;
 #else
-    const auto count_delta = changed_population;
+    const auto count_tile = tile_population;
 #endif
     const auto* life = rule.tier() == KernelTier::B3S23Fast ? detail::fixed_kernels(rule.cpu()) : nullptr;
     static const uint32_t kZeroRows[32] = {};
@@ -818,7 +823,9 @@ void SparseTileGrid::step_one(const CompiledRule& rule) {
         const uint32_t diff_r31 = out[31] ^ prev_p[31];
 
         if (diff_any) {
-            phase_population_[p_nxt] += count_delta(prev_p, out);
+            const uint16_t pop = count_tile(out);
+            phase_population_[p_nxt] += int(pop) - int(t.phase_pop[p_nxt]);
+            t.phase_pop[p_nxt] = pop;
             std::memcpy(prev_p, out, sizeof(out));
         }
 
@@ -889,62 +896,15 @@ SparseTileGrid::PeriodInfo SparseTileGrid::detect_period_or_ship(const CompiledR
                                                                    int max_period,
                                                                    int max_steps) {
     PeriodInfo res;
-    int64_t min_x0 = 0, min_y0 = 0, max_x0 = 0, max_y0 = 0;
-    if (!bounding_box(min_x0, min_y0, max_x0, max_y0)) {
+    if (!population()) {
         res.empty = true;
         res.periodic = true;
         res.period = 1;
         return res;
     }
 
-    struct Snapshot {
-        uint64_t gen = 0;
-        uint64_t hash = 0;
-        uint64_t pop = 0;
-        int64_t min_x = 0;
-        int64_t min_y = 0;
-        int width = 0;
-        int height = 0;
-        std::vector<std::pair<int, int>> cells;
-    };
-
-    auto take_snapshot = [&](Snapshot& s) {
-        s.gen = gen_;
-        int64_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-        if (!bounding_box(x0, y0, x1, y1)) {
-            s.pop = 0;
-            s.width = 0;
-            s.height = 0;
-            s.hash = 0;
-            s.cells.clear();
-            return;
-        }
-        Pattern2D pat = to_pattern(&s.min_x, &s.min_y);
-        s.width = pat.width;
-        s.height = pat.height;
-        s.pop = pat.cells.size();
-        s.hash = canonical_hash();
-        s.cells = std::move(pat.cells);
-    };
-
-    auto matches_snapshot = [&](const Snapshot& s) -> bool {
-        if (s.pop == 0) return false;
-        int64_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-        if (!bounding_box(x0, y0, x1, y1)) return false;
-        if (static_cast<int>(x1 - x0 + 1) != s.width ||
-            static_cast<int>(y1 - y0 + 1) != s.height) {
-            return false;
-        }
-        if (population() != s.pop) return false;
-        if (canonical_hash() != s.hash) return false;
-        Pattern2D cur = to_pattern();
-        return cur.cells == s.cells;
-    };
-
-    Snapshot gen0_snap;
-    take_snapshot(gen0_snap);
-
-    Snapshot brent_snap = gen0_snap;
+    const detail::GridSnapshot gen0_snap(*this);
+    detail::GridSnapshot brent_snap = gen0_snap;
     uint64_t brent_power = 1;
     uint64_t brent_lam = 0;
 
@@ -954,15 +914,19 @@ SparseTileGrid::PeriodInfo SparseTileGrid::detect_period_or_ship(const CompiledR
         if (desktop::verifying) desktop::advance("verify", 1, limit);
 
         int64_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-        if (!bounding_box(x0, y0, x1, y1)) {
+        if (!population()) {
             res.empty = true;
             res.periodic = true;
             res.period = 1;
             return res;
         }
 
+        if (population() == gen0_snap.pattern.cells.size() || population() == brent_snap.pattern.cells.size()) {
+            bounding_box(x0, y0, x1, y1);
+        }
+
         // First check direct match against gen 0 (fast path for periodic objects).
-        if (t <= max_period && matches_snapshot(gen0_snap)) {
+        if (t <= max_period && gen0_snap.matches(*this, x0, y0, x1, y1)) {
             res.periodic = true;
             res.period = t;
             res.dx = x0 - gen0_snap.min_x;
@@ -974,7 +938,7 @@ SparseTileGrid::PeriodInfo SparseTileGrid::detect_period_or_ship(const CompiledR
         ++brent_lam;
         if (brent_lam <= static_cast<uint64_t>(max_period) &&
             brent_snap.gen > 0 &&
-            matches_snapshot(brent_snap)) {
+            brent_snap.matches(*this, x0, y0, x1, y1)) {
             res.periodic = true;
             res.period = static_cast<int>(brent_lam);
             res.dx = x0 - brent_snap.min_x;
@@ -983,7 +947,7 @@ SparseTileGrid::PeriodInfo SparseTileGrid::detect_period_or_ship(const CompiledR
         }
 
         if (brent_lam == brent_power || brent_lam >= static_cast<uint64_t>(max_period)) {
-            take_snapshot(brent_snap);
+            brent_snap = detail::GridSnapshot(*this);
             brent_power <<= 1;
             brent_lam = 0;
         }

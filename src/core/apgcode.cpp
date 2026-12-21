@@ -1,4 +1,5 @@
 #include "golx/core/apgcode.hpp"
+#include "grid_snapshot.hpp"
 
 #include <algorithm>
 #include <array>
@@ -274,43 +275,8 @@ std::string encode_apgcode(const Pattern2D& obj,
     SparseTileGrid grid(&compiled);
     grid.load_pattern(obj, 0, 0);
 
-    // Track population periodically to catch linear growth (zz_LINEAR).
-    struct Snap {
-        uint64_t gen = 0;
-        uint64_t hash = 0;
-        uint64_t pop = 0;
-        int64_t min_x = 0;
-        int64_t min_y = 0;
-        int width = 0;
-        int height = 0;
-        std::vector<std::pair<int, int>> cells;
-    };
-
-    auto capture = [&](Snap& s) {
-        s.gen = grid.generation();
-        Pattern2D p = grid.to_pattern(&s.min_x, &s.min_y);
-        s.width = p.width;
-        s.height = p.height;
-        s.pop = p.cells.size();
-        s.hash = grid.canonical_hash();
-        s.cells = std::move(p.cells);
-    };
-
-    auto matches = [&](const Snap& s) -> bool {
-        if (s.pop == 0) return false;
-        int64_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-        if (!grid.bounding_box(x0, y0, x1, y1)) return false;
-        if (static_cast<int>(x1 - x0 + 1) != s.width ||
-            static_cast<int>(y1 - y0 + 1) != s.height) {
-            return false;
-        }
-        if (grid.population() != s.pop) return false;
-        if (grid.canonical_hash() != s.hash) return false;
-        return grid.to_pattern().cells == s.cells;
-    };
-
-    Snap gen0;
-    capture(gen0);
+    const detail::GridSnapshot gen0(grid);
+    const uint64_t initial_pop = gen0.pattern.cells.size();
 
     bool found = false;
     int period = 0;
@@ -328,8 +294,8 @@ std::string encode_apgcode(const Pattern2D& obj,
     if (detect_linear) {
         pop_hist.resize(512, 0);
         span_hist.resize(512, 0);
-        pop_hist[0] = gen0.pop;
-        span_hist[0] = static_cast<int64_t>(gen0.width) + static_cast<int64_t>(gen0.height);
+        pop_hist[0] = initial_pop;
+        span_hist[0] = static_cast<int64_t>(gen0.pattern.width) + static_cast<int64_t>(gen0.pattern.height);
     }
 
     const int limit = std::max(1, max_period);
@@ -337,12 +303,18 @@ std::string encode_apgcode(const Pattern2D& obj,
         grid.step(1);
 
         int64_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-        if (!grid.bounding_box(x0, y0, x1, y1)) {
+        if (grid.population() == 0) {
             // Non-empty at t=0 that died out is an unstabilized transient, not xs0_0.
             return "PATHOLOGICAL";
         }
 
-        if (matches(gen0)) {
+        // The linear-growth checks read span only at multiples of four
+        // (t and t-4*d for t divisible by 64). Other generations only need
+        // bounds when a return to the initial state is still possible.
+        if (grid.population() == initial_pop || (detect_linear && (t & 3) == 0)) {
+            grid.bounding_box(x0, y0, x1, y1);
+        }
+        if (gen0.matches(grid, x0, y0, x1, y1)) {
             found = true;
             period = t;
             dx = x0 - gen0.min_x;
@@ -354,7 +326,7 @@ std::string encode_apgcode(const Pattern2D& obj,
             const uint64_t p_now = grid.population();
             const int64_t s_now = (x1 - x0 + 1) + (y1 - y0 + 1);
             pop_hist[t & 511] = p_now;
-            span_hist[t & 511] = s_now;
+            if ((t & 3) == 0) span_hist[t & 511] = s_now;
 
             if (t >= 512 && (t & 63) == 0) {
                 for (int d = 1; d <= 127; ++d) {
@@ -398,7 +370,7 @@ std::string encode_apgcode(const Pattern2D& obj,
                     const uint64_t d2 = coarse_pop[3] - coarse_pop[2];
                     const uint64_t dmin = std::min({d0, d1, d2});
                     const uint64_t dmax = std::max({d0, d1, d2});
-                    if (dmin > 0 && dmax * 10 <= dmin * 12 && p_now > gen0.pop + 20) {
+                    if (dmin > 0 && dmax * 10 <= dmin * 12 && p_now > initial_pop + 20) {
                         return "zz_LINEAR";
                     }
                 }

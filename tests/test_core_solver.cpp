@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -228,11 +229,16 @@ void test_sparse_grid_against_dense_lut() {
                 set(0, -33, true);
             }
             uint64_t pop = 0;
+            int left = size, top = size, right = -1, bottom = -1;
             for (int y = 1; y < size - 1; ++y) {
                 for (int x = 1; x < size - 1; ++x) {
                     const int k = y * size + x;
                     if (board[k]) {
                         CHECK(grid.get_cell(x - origin, y - origin));
+                        left = std::min(left, x);
+                        top = std::min(top, y);
+                        right = std::max(right, x);
+                        bottom = std::max(bottom, y);
                         ++pop;
                     }
                     const auto* r = &board[k];
@@ -240,6 +246,12 @@ void test_sparse_grid_against_dense_lut() {
                              + r[-1] * 16 + r[1] * 8 + r[size-1] * 4 + r[size] * 2 + r[size+1];
                     next[k] = rule.lut[mask];
                 }
+            }
+            int64_t x0, y0, x1, y1;
+            CHECK(grid.bounding_box(x0, y0, x1, y1) == (pop > 0));
+            if (pop > 0) {
+                CHECK(x0 == left - origin && y0 == top - origin);
+                CHECK(x1 == right - origin && y1 == bottom - origin);
             }
             CHECK(grid.population() == pop);
             CHECK(grid.to_pattern().cells.size() == pop);
