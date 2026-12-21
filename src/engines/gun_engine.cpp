@@ -774,15 +774,23 @@ uint8_t screen_single_64x64_cpu(const CompiledRule& compiled,
     int gen = 0;
     uint64_t prv[64]{};
     uint64_t p2[64]{};
-    uint64_t tmp[64]{};
+    const auto* life = detail::life_kernels(compiled.tier(), compiled.cpu());
+    auto step64 = [&](const uint64_t* in, uint64_t* out) {
+        if (life) life->board64(in, out);
+        else compiled.step_64x64_scalar(in, out);
+    };
+    auto step128 = [&](const auto& in, auto& out) {
+        if (life) life->board128(in.data(), out.data());
+        else step_128x128_cpu(compiled, in, out);
+    };
 
     bool promote_128 = is_border_64(cur, zero_rows);
     if (!promote_128) {
         const int stage_a_cap = (screen_gen < 256) ? (screen_gen & ~1) : 256;
         while (gen < stage_a_cap) {
             std::memcpy(p2, cur, sizeof(cur));
-            compiled.step_64x64_scalar(p2, prv);
-            compiled.step_64x64_scalar(prv, cur);
+            step64(p2, prv);
+            step64(prv, cur);
             gen += 2;
 
             uint64_t any_c = 0ULL;
@@ -808,7 +816,7 @@ uint8_t screen_single_64x64_cpu(const CompiledRule& compiled,
             if (gen < screen_gen) {
                 std::memcpy(p2, prv, sizeof(prv));
                 std::memcpy(prv, cur, sizeof(cur));
-                compiled.step_64x64_scalar(prv, cur);
+                step64(prv, cur);
                 gen += 1;
 
                 uint64_t any_c = 0ULL;
@@ -826,8 +834,6 @@ uint8_t screen_single_64x64_cpu(const CompiledRule& compiled,
             return 1u;
         }
     }
-
-    (void)tmp;
 
     // Stage B: 128x128
     std::array<uint64_t, 256> b_cur{};
@@ -857,8 +863,8 @@ uint8_t screen_single_64x64_cpu(const CompiledRule& compiled,
 
     while (gen + 2 <= screen_gen) {
         b_p2 = b_cur;
-        step_128x128_cpu(compiled, b_p2, b_p1);
-        step_128x128_cpu(compiled, b_p1, b_cur);
+        step128(b_p2, b_p1);
+        step128(b_p1, b_cur);
         gen += 2;
 
         uint64_t any = 0ULL;
@@ -871,7 +877,7 @@ uint8_t screen_single_64x64_cpu(const CompiledRule& compiled,
     if (gen < screen_gen) {
         b_p2 = b_p1;
         b_p1 = b_cur;
-        step_128x128_cpu(compiled, b_p1, b_cur);
+        step128(b_p1, b_cur);
         gen += 1;
 
         uint64_t any = 0ULL;
@@ -888,6 +894,15 @@ uint8_t screen_single_64x64_cpu(const CompiledRule& compiled,
 // Core Isolation, Phase Selection, and Gun Verification (extract_and_verify_gun)
 // =============================================================================
 
+// The separation pass needs only the displacement, not the absolute
+// trajectory envelope. Cache by the entire normalised pattern, per rule
+// and worker, including the common still-life and oscillator negatives.
+struct ShipMotion {
+    int64_t dx;
+    int64_t dy;
+};
+using MotionCache = std::unordered_map<uint64_t, ShipMotion>;
+
 bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
                             uint64_t source_index,
                             const GunConfig& cfg,
@@ -895,7 +910,7 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
                             const CompiledRule& compiled,
                             const char* backend_name,
                             std::chrono::steady_clock::time_point t_start,
-                            GunRecord& out_record) {
+                            MotionCache& motions, GunRecord& out_record) {
     SparseTileGrid sim(&compiled);
     sim.load_64x64(init_rows.data());
     if (sim.population() == 0) return false;
@@ -929,7 +944,7 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
         struct CompTag {
             MooreComponent mc;
             bool is_ship = false;
-            PureShipInfo si;
+            ShipMotion si{};
         };
         std::vector<CompTag> tags;
         tags.reserve(comps.size());
@@ -937,8 +952,20 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
             CompTag ct;
             ct.mc = std::move(mc);
             if (ct.mc.pattern.cells.size() <= 32) {
-                ct.si = detect_pure_spaceship(ct.mc.pattern, ct.mc.min_x, ct.mc.min_y, compiled, 32);
-                ct.is_ship = ct.si.valid;
+                const auto& pattern = ct.mc.pattern;
+                uint64_t key = 0;
+                if (pattern.width <= 8 && pattern.height <= 8) {
+                    for (const auto& [x, y] : pattern.cells) key |= 1ULL << (8 * y + x);
+                }
+                const auto it = key ? motions.find(key) : motions.end();
+                if (it != motions.end()) {
+                    ct.si = it->second;
+                } else {
+                    const auto ship = detect_pure_spaceship(pattern, ct.mc.min_x, ct.mc.min_y, compiled, 32);
+                    if (ship.valid) ct.si = {ship.dx, ship.dy};
+                    if (key && motions.size() < 4096) motions.emplace(key, ct.si);
+                }
+                ct.is_ship = ct.si.dx != 0 || ct.si.dy != 0;
             }
             tags.push_back(std::move(ct));
         }
@@ -1024,9 +1051,8 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
         std::unordered_set<uint64_t> active_halo;
         for (int t = 1; t <= pg; ++t) {
             g.step(1);
-            Pattern2D pt = g.to_pattern();
             int64_t gx = 0, gy = 0;
-            pt = g.to_pattern(&gx, &gy);
+            Pattern2D pt = g.to_pattern(&gx, &gy);
             std::unordered_set<uint64_t> cur_keys;
             cur_keys.reserve(pt.cells.size() * 2 + 1);
             for (const auto& c : pt.cells) {
@@ -1143,6 +1169,42 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
         return false;
     };
 
+    // Test necessary conditions before constructing a full two-cell halo.
+    // A cell that failed containment often rules out many successive phases.
+    auto probe_core = [&](const Pattern2D& core, int settle_gen) {
+        SparseTileGrid probe(&compiled);
+        probe.load_pattern(core);
+        const uint64_t core_pop = probe.population();
+        if (!core_pop) return false;
+        size_t missing = 0;
+        CellSet base;
+        std::vector<std::pair<int64_t, int64_t>> halo;
+        for (int t = 1; t <= max_p; ++t) {
+            probe.step();
+            const uint64_t pop = probe.population();
+            if (!pop) break;
+            if (t < min_p || pop <= core_pop) continue;
+            const auto& anchor = core.cells[missing];
+            if (!probe.get_cell(anchor.first, anchor.second)) continue;
+            size_t i = 0;
+            for (; i < core.cells.size(); ++i) {
+                const auto& [x, y] = core.cells[i];
+                if (!probe.get_cell(x, y)) break;
+            }
+            if (i < core.cells.size()) {
+                missing = i;
+                continue;
+            }
+            if (base.empty()) {
+                base = CellSet::from_pattern(core);
+                halo = build_halo2_minus_core(base);
+            }
+            if (check_grid_core_and_halo(probe, base, halo, true) &&
+                try_phase_adjust_and_verify(core, t, settle_gen)) return true;
+        }
+        return false;
+    };
+
     int cur_g = 0;
     const size_t hist_len = static_cast<size_t>(max_p) + 64u;
     std::vector<uint64_t> pop_hist;
@@ -1194,22 +1256,7 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
             continue;
         }
 
-        // Probe base_core for recurrence over t = min_p .. max_p
-        const CellSet c_base = CellSet::from_pattern(base_core, 0, 0);
-        const auto halo2_base = build_halo2_minus_core(c_base);
-
-        SparseTileGrid probe(&compiled);
-        probe.load_pattern(base_core, 0, 0);
-
-        for (int t = 1; t <= max_p; ++t) {
-            probe.step(1);
-            if (probe.population() == 0) break;
-            if (t >= min_p && check_grid_core_and_halo(probe, c_base, halo2_base, true)) {
-                if (try_phase_adjust_and_verify(base_core, t, cur_g)) {
-                    return true;
-                }
-            }
-        }
+        if (probe_core(base_core, cur_g)) return true;
 
         // Stripping at cur_g + 16 handles the case where a ship was just detaching at cur_g
         if (cur_g + 16 <= max_gen) {
@@ -1223,21 +1270,8 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
             Pattern2D base2;
             int64_t ox2 = 0, oy2 = 0;
             bool had_ships2 = false;
-            if (strip_outward_ships(sim, base2, ox2, oy2, had_ships2) && had_ships2) {
-                const CellSet c2 = CellSet::from_pattern(base2, 0, 0);
-                const auto halo2_2 = build_halo2_minus_core(c2);
-                SparseTileGrid probe2(&compiled);
-                probe2.load_pattern(base2, 0, 0);
-                for (int t = 1; t <= max_p; ++t) {
-                    probe2.step(1);
-                    if (probe2.population() == 0) break;
-                    if (t >= min_p && check_grid_core_and_halo(probe2, c2, halo2_2, true)) {
-                        if (try_phase_adjust_and_verify(base2, t, cur_g)) {
-                            return true;
-                        }
-                    }
-                }
-            }
+            if (strip_outward_ships(sim, base2, ox2, oy2, had_ships2) && had_ships2 &&
+                probe_core(base2, cur_g)) return true;
         }
         if (is_pop_settled()) return false;
     }
@@ -1865,6 +1899,7 @@ GunResult run_gun_search(const GunConfig& cfg,
                 std::atomic<bool> stop_verify{false};
 
                 auto worker_verify = [&](int tid) {
+                    MotionCache motions;
                     std::array<uint64_t, 64> rows{};
                     while (!stop_verify.load(std::memory_order_relaxed)) {
                         const size_t h = next_h.fetch_add(1, std::memory_order_relaxed);
@@ -1884,7 +1919,7 @@ GunResult run_gun_search(const GunConfig& cfg,
                             generate_prng_64x64(sidx, seed_hash, cfg.width, cfg.height, cfg.density_pct, rows);
                         }
                         GunRecord rec;
-                        if (extract_and_verify_gun(rows, sidx, cfg, rule, compiled, bname, t_start, rec)) {
+                        if (extract_and_verify_gun(rows, sidx, cfg, rule, compiled, bname, t_start, motions, rec)) {
                             thread_recs[static_cast<size_t>(tid)].push_back(std::move(rec));
                         }
                     }
@@ -1979,6 +2014,7 @@ GunResult run_gun_search(const GunConfig& cfg,
                 std::atomic<bool> stop_verify{false};
 
                 auto worker_verify = [&](int tid) {
+                    MotionCache motions;
                     while (!stop_verify.load(std::memory_order_relaxed)) {
                         const size_t h = next_h.fetch_add(1, std::memory_order_relaxed);
                         if (h >= hit_indices.size()) break;
@@ -1989,7 +2025,7 @@ GunResult run_gun_search(const GunConfig& cfg,
                         const size_t sidx = hit_indices[h];
                         GunRecord rec;
                         if (extract_and_verify_gun(seeds[sidx], static_cast<uint64_t>(sidx),
-                                                   cfg, rule, compiled, bname, t_start, rec)) {
+                                                   cfg, rule, compiled, bname, t_start, motions, rec)) {
                             thread_recs[static_cast<size_t>(tid)].push_back(std::move(rec));
                         }
                     }

@@ -1,4 +1,5 @@
 #include "golx/rules/rule_compiler.hpp"
+#include "life_simd.hpp"
 
 #include <algorithm>
 #include <array>
@@ -189,7 +190,43 @@ void eval_ops_8x64_avx512(const KernelPlan& plan, const __m512i in_padded[66], _
     }
 }
 
+struct LifeOps {
+    using V = __m512i;
+    static V sum(V a, V b, V c) { return fa_sum_a512(a, b, c); }
+    static V carry(V a, V b, V c) { return fa_carry_a512(a, b, c); }
+    static V eval(V c, V sn, V sc, V ss, V hn, V hc, V hs) {
+        return b3s23_eval_a512(c, sn, sc, ss, hn, hc, hs);
+    }
+    static V broadcast(uint64_t x) { return _mm512_set1_epi32(static_cast<int>(x)); }
+    static V left(V w, V c) {
+        return _mm512_or_si512(_mm512_slli_epi32(c, 1), _mm512_srli_epi32(w, 31));
+    }
+    static V right(V c, V e) {
+        return _mm512_or_si512(_mm512_srli_epi32(c, 1), _mm512_slli_epi32(e, 31));
+    }
+
+    template<int width>
+    static void sides(V c, V& w, V& e) {
+        w = _mm512_slli_epi64(c, 1);
+        e = _mm512_srli_epi64(c, 1);
+        if constexpr (width == 128) {
+            const V other = _mm512_shuffle_epi32(c, static_cast<_MM_PERM_ENUM>(_MM_SHUFFLE(1, 0, 3, 2)));
+            w = _mm512_or_si512(w, _mm512_maskz_srli_epi64(0xAA, other, 63));
+            e = _mm512_or_si512(e, _mm512_maskz_slli_epi64(0x55, other, 63));
+        }
+    }
+
+    template<int bytes>
+    static V north(V prev, V cur) { return _mm512_alignr_epi32(cur, prev, 16 - bytes / 4); }
+    template<int bytes>
+    static V south(V cur, V next) { return _mm512_alignr_epi32(next, cur, bytes / 4); }
+};
+
+using Life = LifeSimd<LifeOps>;
+
 }  // namespace
+
+const LifeKernels life_avx512{Life::board<64>, Life::board<128>, Life::tile};
 
 void step_8x64_avx512_impl(const KernelPlan& plan, const uint64_t* in_soa_rows_64x8,
                            uint64_t* out_soa_rows_64x8) {

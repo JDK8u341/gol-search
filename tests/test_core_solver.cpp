@@ -141,6 +141,118 @@ void test_batch_grid_8x64() {
     CHECK(min_x5 - min_x0 == 0 && min_y5 - min_y0 == 1);
 }
 
+void test_life_simd_boards() {
+    using namespace golx;
+    const auto cpu = detect_cpu_features();
+    const CompiledRule rule(parse_rule("B3/S23"), CpuFeatures{});
+    auto exercise = [&](const detail::LifeKernels& kernels) {
+        uint64_t rnd = 42;
+        auto next = [&]() {
+            rnd ^= rnd << 13;
+            rnd ^= rnd >> 7;
+            rnd ^= rnd << 17;
+            return rnd;
+        };
+        for (int trial = 0; trial < 20; ++trial) {
+            uint64_t in[256], out[256], ref[64];
+            for (auto& r : in) r = next();
+            kernels.board64(in, out);
+            rule.step_64x64_scalar(in, ref);
+            for (int y = 0; y < 64; ++y) CHECK(out[y] == ref[y]);
+
+            kernels.board128(in, out);
+            auto live = [&](int x, int y) {
+                if (x < 0 || x >= 128 || y < 0 || y >= 128) return 0;
+                return int((in[2 * y + x / 64] >> (x % 64)) & 1u);
+            };
+            for (int y = 0; y < 128; ++y) {
+                for (int x = 0; x < 128; ++x) {
+                    int sum = 0;
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        for (int dx = -1; dx <= 1; ++dx) sum += live(x + dx, y + dy);
+                    }
+                    const bool expected = sum == 3 || (sum == 4 && live(x, y));
+                    CHECK(((out[2 * y + x / 64] >> (x % 64)) & 1u) == expected);
+                }
+            }
+            uint32_t west[32], center[32], east[32], actual[32], expected[32];
+            uint64_t halo[34];
+            halo[0] = next() & 0x3ffffffffULL;
+            halo[33] = next() & 0x3ffffffffULL;
+            for (int y = 0; y < 32; ++y) {
+                west[y] = static_cast<uint32_t>(next());
+                center[y] = static_cast<uint32_t>(next());
+                east[y] = static_cast<uint32_t>(next());
+                halo[y + 1] = (west[y] >> 31) | (uint64_t(center[y]) << 1) |
+                              (uint64_t(east[y] & 1u) << 33);
+            }
+            kernels.tile32(west, center, east, halo[0], halo[33], actual);
+            rule.step_tile32x32(halo, expected);
+            for (int y = 0; y < 32; ++y) CHECK(actual[y] == expected[y]);
+        }
+    };
+    if (cpu.avx2 && cpu.bmi2) exercise(detail::life_avx2);
+    if (detail::supports_avx512_kernels(cpu)) exercise(detail::life_avx512);
+}
+
+void test_sparse_grid_against_dense_lut() {
+    using namespace golx;
+    // Cross positive and negative seams, grow past the initial hash table,
+    // wake dormant neighbours and edit either phase, including idempotent edits.
+    constexpr int size = 320, origin = 160;
+    for (const char* name : {"B3/S23", "B36/S23", "B3/S2-i34q"}) {
+        const RuleSpec rule = parse_rule(name);
+        const CompiledRule compiled(rule);
+        SparseTileGrid grid(&compiled);
+        std::vector<uint8_t> board(size * size), next(size * size);
+        auto set = [&](int x, int y, bool alive) {
+            board[(origin + y) * size + origin + x] = alive;
+            grid.set_cell(x, y, alive);
+            grid.set_cell(x, y, alive);
+        };
+        uint32_t seed = 123456789;
+        for (int y = -96; y <= 96; y += 32) {
+            for (int x = -96; x <= 96; x += 32) {
+                for (int i = -3; i < 4; ++i) {
+                    for (int j = -3; j < 4; ++j) {
+                        seed = seed * 1664525u + 1013904223u;
+                        if (seed >> 31) set(x + i, y + j, true);
+                    }
+                }
+            }
+        }
+        for (int g = 0; g < 36; ++g) {
+            if (g == 21 || g == 26) {
+                set(-1, -32, true);
+                set(0, -32, false);
+                set(0, -33, true);
+            }
+            uint64_t pop = 0;
+            for (int y = 1; y < size - 1; ++y) {
+                for (int x = 1; x < size - 1; ++x) {
+                    const int k = y * size + x;
+                    if (board[k]) {
+                        CHECK(grid.get_cell(x - origin, y - origin));
+                        ++pop;
+                    }
+                    const auto* r = &board[k];
+                    int mask = r[0] * 256 + r[-size-1] * 128 + r[-size] * 64 + r[-size+1] * 32
+                             + r[-1] * 16 + r[1] * 8 + r[size-1] * 4 + r[size] * 2 + r[size+1];
+                    next[k] = rule.lut[mask];
+                }
+            }
+            CHECK(grid.population() == pop);
+            CHECK(grid.to_pattern().cells.size() == pop);
+            grid.step();
+            board.swap(next);
+        }
+        grid.clear();
+        CHECK(grid.population() == 0);
+        grid.step(5);
+        CHECK(grid.population() == 0);
+    }
+}
+
 void test_sparse_tile_grid_and_components() {
     using namespace golx;
     const RuleSpec life = parse_rule("B3/S23");
@@ -313,6 +425,8 @@ int main() {
     test_hashsoup_parity();
     test_batch_grid_8x64();
     test_sparse_tile_grid_and_components();
+    test_life_simd_boards();
+    test_sparse_grid_against_dense_lut();
     test_apgcode_and_fast_cache();
     test_mini_cdcl_and_cell_encoder();
     if (g_failures == 0) {

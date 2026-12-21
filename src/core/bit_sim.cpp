@@ -34,6 +34,33 @@ inline int clz32(uint32_t x) {
     return std::countl_zero(x);
 }
 
+// Count only changed bits of a tile, including when restoring an old
+// phase. POPCNT is separately dispatched for portable baseline builds.
+inline int changed_population(const uint32_t* before, const uint32_t* after) {
+    int delta = 0;
+    for (int i = 0; i < 32; i += 2) {
+        uint64_t a, b;
+        std::memcpy(&a, before + i, sizeof(a));
+        std::memcpy(&b, after + i, sizeof(b));
+        if (a != b) delta += std::popcount(b) - std::popcount(a);
+    }
+    return delta;
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+__attribute__((target("popcnt")))
+int changed_population_fast(const uint32_t* before, const uint32_t* after) {
+    int delta = 0;
+    for (int i = 0; i < 32; i += 2) {
+        uint64_t a, b;
+        std::memcpy(&a, before + i, sizeof(a));
+        std::memcpy(&b, after + i, sizeof(b));
+        delta += __builtin_popcountll(b) - __builtin_popcountll(a);
+    }
+    return delta;
+}
+#endif
+
 inline void step_dispatch_8x64(const CompiledRule& rule,
                                const CpuFeatures& cpu,
                                uint8_t active_mask,
@@ -379,6 +406,7 @@ SparseTileGrid::SparseTileGrid(const CompiledRule* rule) : rule_(rule) {
 
 void SparseTileGrid::clear() {
     gen_ = 0;
+    phase_population_[0] = phase_population_[1] = 0;
     struct_epoch_ = 1;
     tiles_.clear();
     if (buckets_.size() > 1024) {
@@ -389,7 +417,7 @@ void SparseTileGrid::clear() {
     num_buckets_filled_ = 0;
     active_tiles_.clear();
     next_active_tiles_.clear();
-    scratch_out_.clear();
+    wake_.clear();
 }
 
 void SparseTileGrid::rehash(size_t new_cap) {
@@ -447,7 +475,16 @@ uint32_t SparseTileGrid::get_or_create_tile(int32_t tx, int32_t ty) {
     t.tx = tx;
     t.ty = ty;
     tiles_.push_back(t);
-    ++struct_epoch_;
+    // Coordinates and indices never change. Link the new tile once instead
+    // of invalidating every neighbour cache when an object crosses a seam.
+    tiles_[new_idx].nbr_epoch = ++struct_epoch_;
+    for (int d = 0; d < 8; ++d) {
+        const int32_t ni = find_tile_index(tx + kNbrDx[d], ty + kNbrDy[d]);
+        if (ni >= 0) {
+            tiles_[new_idx].nbr[d] = ni;
+            tiles_[static_cast<uint32_t>(ni)].nbr[7 - d] = static_cast<int32_t>(new_idx);
+        }
+    }
 
     uint64_t key = pack_key(tx, ty);
     uint32_t tile_idx = new_idx;
@@ -488,17 +525,14 @@ void SparseTileGrid::mark_next_active(uint32_t tile_idx) {
     }
 }
 
-void SparseTileGrid::refresh_neighbors(uint32_t tile_idx) {
-    Tile& t = tiles_[tile_idx];
-    const int32_t tx = t.tx;
-    const int32_t ty = t.ty;
-    for (int d = 0; d < 8; ++d) {
-        t.nbr[d] = find_tile_index(tx + kNbrDx[d], ty + kNbrDy[d]);
-    }
-    t.nbr_epoch = struct_epoch_;
+uint32_t SparseTileGrid::ensure_neighbor(uint32_t idx, int d) {
+    const Tile& t = tiles_[idx];
+    if (t.nbr[d] >= 0) return static_cast<uint32_t>(t.nbr[d]);
+    return get_or_create_tile(t.tx + kNbrDx[d], t.ty + kNbrDy[d]);
 }
 
 void SparseTileGrid::set_cell(int64_t x, int64_t y, bool alive) {
+    edited_ = true;
     const int32_t tx = static_cast<int32_t>(x >> 5);
     const int32_t ty = static_cast<int32_t>(y >> 5);
     const uint32_t lx = static_cast<uint32_t>(x) & 31u;
@@ -512,6 +546,7 @@ void SparseTileGrid::set_cell(int64_t x, int64_t y, bool alive) {
         Tile& t = tiles_[static_cast<uint32_t>(idx)];
         if ((t.phase_rows[p_cur][ly] & bit) == 0) return;
         t.phase_rows[p_cur][ly] &= ~bit;
+        --phase_population_[p_cur];
         mark_active(static_cast<uint32_t>(idx));
         for (int d = 0; d < 8; ++d) {
             const int32_t ni = find_tile_index(tx + kNbrDx[d], ty + kNbrDy[d]);
@@ -521,6 +556,7 @@ void SparseTileGrid::set_cell(int64_t x, int64_t y, bool alive) {
     }
 
     const uint32_t idx = get_or_create_tile(tx, ty);
+    if (!(tiles_[idx].phase_rows[p_cur][ly] & bit)) ++phase_population_[p_cur];
     tiles_[idx].phase_rows[p_cur][ly] |= bit;
     mark_active(idx);
 
@@ -561,18 +597,7 @@ void SparseTileGrid::load_64x64(const uint64_t rows[64], int64_t offset_x, int64
 }
 
 uint64_t SparseTileGrid::population() const {
-    uint64_t pop = 0;
-    const int p_cur = static_cast<int>(gen_ & 1u);
-    for (const Tile& t : tiles_) {
-        const uint32_t* rows = t.phase_rows[p_cur];
-        uint32_t or_all = 0;
-        for (int y = 0; y < 32; ++y) or_all |= rows[y];
-        if (or_all == 0) continue;
-        for (int y = 0; y < 32; ++y) {
-            pop += static_cast<uint64_t>(std::popcount(rows[y]));
-        }
-    }
-    return pop;
+    return phase_population_[gen_ & 1u];
 }
 
 bool SparseTileGrid::bounding_box(int64_t& min_x,
@@ -691,7 +716,11 @@ void SparseTileGrid::step_one(const CompiledRule& rule) {
     const int p_nxt = static_cast<int>((gen_ + 1u) & 1u);
 
     // Phase 1: Ensure neighbors touching live border cells exist and are queued.
-    const size_t orig_count = active_tiles_.size();
+    // After initialisation (or an edit), a neighbour only needs waking
+    // if its input strip differs from two generations ago. Phase 3 already
+    // propagates these changes, including into newly allocated tiles.
+    const size_t orig_count = edited_ ? active_tiles_.size() : 0;
+    edited_ = false;
     for (size_t i = 0; i < orig_count; ++i) {
         const uint32_t idx = active_tiles_[i];
         const Tile& t = tiles_[idx];
@@ -710,8 +739,6 @@ void SparseTileGrid::step_one(const CompiledRule& rule) {
 
         if (!(touch_w || touch_e || touch_n || touch_s)) continue;
 
-        const int32_t tx = t.tx;
-        const int32_t ty = t.ty;
         uint8_t exp_mask = 0;
         if (r0 & 1u) exp_mask |= (1u << 0);
         if (touch_n) exp_mask |= (1u << 1);
@@ -722,25 +749,28 @@ void SparseTileGrid::step_one(const CompiledRule& rule) {
         if (touch_s) exp_mask |= (1u << 6);
         if (r31 >> 31) exp_mask |= (1u << 7);
 
-        for (int d = 0; d < 8; ++d) {
-            if (exp_mask & (1u << d)) {
-                const uint32_t ni = get_or_create_tile(tx + kNbrDx[d], ty + kNbrDy[d]);
-                mark_active(ni);
-            }
+        while (exp_mask) {
+            const int d = ctz32(exp_mask);
+            exp_mask &= exp_mask - 1;
+            mark_active(ensure_neighbor(idx, d));
         }
     }
 
-    // Phase 2: Assemble 34-row x 34-bit halos and compute step_tile32x32.
+    // Phase 2: All inputs live in p_cur. Commit p_nxt immediately, but
+    // defer queuing until every current tile has cleared its queued bit.
     const size_t n_active = active_tiles_.size();
-    scratch_out_.resize(n_active * 32);
-
+    wake_.resize(n_active);
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    const auto count_delta = cpu_has_popcnt() ? changed_population_fast : changed_population;
+#else
+    const auto count_delta = changed_population;
+#endif
+    const auto* life = detail::life_kernels(rule.tier(), rule.cpu());
     static const uint32_t kZeroRows[32] = {};
     for (size_t k = 0; k < n_active; ++k) {
         const uint32_t idx = active_tiles_[k];
-        if (tiles_[idx].nbr_epoch != struct_epoch_) {
-            refresh_neighbors(idx);
-        }
-        const Tile& t = tiles_[idx];
+        Tile& t = tiles_[idx];
+        t.queued = false;
         const uint32_t* c_rows = t.phase_rows[p_cur];
 
         auto get_rows = [&](int d) -> const uint32_t* {
@@ -757,47 +787,40 @@ void SparseTileGrid::step_one(const CompiledRule& rule) {
         const uint32_t* s_rows = get_rows(6);
         const uint32_t* se_rows = get_rows(7);
 
-        uint64_t halo[34];
-        halo[0] = (static_cast<uint64_t>(nw_rows[31] >> 31) & 1ULL) |
-                  (static_cast<uint64_t>(n_rows[31]) << 1) |
-                  (static_cast<uint64_t>(ne_rows[31] & 1u) << 33);
-        for (int y = 0; y < 32; ++y) {
-            halo[y + 1] = (static_cast<uint64_t>(w_rows[y] >> 31) & 1ULL) |
-                          (static_cast<uint64_t>(c_rows[y]) << 1) |
-                          (static_cast<uint64_t>(e_rows[y] & 1u) << 33);
+        const uint64_t top = (nw_rows[31] >> 31) |
+                             (static_cast<uint64_t>(n_rows[31]) << 1) |
+                             (static_cast<uint64_t>(ne_rows[31] & 1u) << 33);
+        const uint64_t bottom = (sw_rows[0] >> 31) |
+                                (static_cast<uint64_t>(s_rows[0]) << 1) |
+                                (static_cast<uint64_t>(se_rows[0] & 1u) << 33);
+        uint32_t out[32];
+        if (life) {
+            life->tile32(w_rows, c_rows, e_rows, top, bottom, out);
+        } else {
+            uint64_t halo[34];
+            halo[0] = top;
+            halo[33] = bottom;
+            for (int y = 0; y < 32; ++y) {
+                halo[y + 1] = (w_rows[y] >> 31) |
+                              (static_cast<uint64_t>(c_rows[y]) << 1) |
+                              (static_cast<uint64_t>(e_rows[y] & 1u) << 33);
+            }
+            rule.step_tile32x32(halo, out);
         }
-        halo[33] = (static_cast<uint64_t>(sw_rows[0] >> 31) & 1ULL) |
-                   (static_cast<uint64_t>(s_rows[0]) << 1) |
-                   (static_cast<uint64_t>(se_rows[0] & 1u) << 33);
-
-        rule.step_tile32x32(halo, &scratch_out_[k * 32]);
-    }
-
-    // Phase 3a: Commit outputs, clear queued flags, compute wake masks.
-    std::vector<uint8_t> wake_masks(n_active, 0);
-    std::vector<uint8_t> keep_self(n_active, 0);
-
-    for (size_t k = 0; k < n_active; ++k) {
-        const uint32_t idx = active_tiles_[k];
-        Tile& t = tiles_[idx];
-        t.queued = false;
-
-        const uint32_t* out = &scratch_out_[k * 32];
         uint32_t* prev_p = t.phase_rows[p_nxt];
 
         uint32_t diff_any = 0;
-        uint32_t diff_col0 = 0;
-        uint32_t diff_col31 = 0;
         for (int y = 0; y < 32; ++y) {
             const uint32_t d = out[y] ^ prev_p[y];
             diff_any |= d;
-            diff_col0 |= (d & 1u);
-            diff_col31 |= (d >> 31);
         }
         const uint32_t diff_r0 = out[0] ^ prev_p[0];
         const uint32_t diff_r31 = out[31] ^ prev_p[31];
 
-        std::memcpy(prev_p, out, 32 * sizeof(uint32_t));
+        if (diff_any) {
+            phase_population_[p_nxt] += count_delta(prev_p, out);
+            std::memcpy(prev_p, out, sizeof(out));
+        }
 
         if (gen_ > 0 && diff_any == 0) {
             if (t.stable_streak < 4) ++t.stable_streak;
@@ -805,31 +828,29 @@ void SparseTileGrid::step_one(const CompiledRule& rule) {
             t.stable_streak = 0;
         }
 
-        if (t.stable_streak < 2) {
-            keep_self[k] = 1;
-        } else {
-            t.active = false;
-        }
+        t.active = t.stable_streak < 2;
+        uint32_t flags = t.active ? 0x100u : 0u;
 
         if (diff_any != 0) {
             uint8_t wm = 0;
             if (diff_r0 & 1u) wm |= (1u << 0);
             if (diff_r0 != 0) wm |= (1u << 1);
             if (diff_r0 >> 31) wm |= (1u << 2);
-            if (diff_col0 != 0) wm |= (1u << 3);
-            if (diff_col31 != 0) wm |= (1u << 4);
+            if (diff_any & 1u) wm |= (1u << 3);
+            if (diff_any >> 31) wm |= (1u << 4);
             if (diff_r31 & 1u) wm |= (1u << 5);
             if (diff_r31 != 0) wm |= (1u << 6);
             if (diff_r31 >> 31) wm |= (1u << 7);
-            wake_masks[k] = wm;
+            flags |= wm;
         }
+        wake_[k] = flags;
     }
 
-    // Phase 3b: Populate next_active_tiles_ without queued-flag races.
+    // Phase 3: Populate next_active_tiles_ without queued-flag races.
     next_active_tiles_.clear();
     for (size_t k = 0; k < n_active; ++k) {
         const uint32_t idx = active_tiles_[k];
-        if (keep_self[k]) {
+        if (wake_[k] & 0x100u) {
             Tile& t = tiles_[idx];
             t.active = true;
             if (!t.queued) {
@@ -837,16 +858,11 @@ void SparseTileGrid::step_one(const CompiledRule& rule) {
                 next_active_tiles_.push_back(idx);
             }
         }
-        const uint8_t wm = wake_masks[k];
-        if (wm != 0) {
-            const int32_t tx = tiles_[idx].tx;
-            const int32_t ty = tiles_[idx].ty;
-            for (int d = 0; d < 8; ++d) {
-                if (wm & (1u << d)) {
-                    const uint32_t ni = get_or_create_tile(tx + kNbrDx[d], ty + kNbrDy[d]);
-                    mark_next_active(ni);
-                }
-            }
+        uint32_t wm = wake_[k] & 0xffu;
+        while (wm) {
+            const int d = ctz32(wm);
+            wm &= wm - 1;
+            mark_next_active(ensure_neighbor(idx, d));
         }
     }
 

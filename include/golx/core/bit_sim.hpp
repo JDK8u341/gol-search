@@ -129,7 +129,10 @@ private:
 
     const CompiledRule* rule_ = nullptr;
     uint64_t gen_ = 0;
+    // Each phase also contains dormant tiles, which may have period two.
+    uint64_t phase_population_[2]{};
     uint32_t struct_epoch_ = 1;
+    bool edited_ = false;
 
     std::vector<Tile> tiles_;
     std::vector<Bucket> buckets_;
@@ -137,7 +140,8 @@ private:
 
     std::vector<uint32_t> active_tiles_;
     std::vector<uint32_t> next_active_tiles_;
-    std::vector<uint32_t> scratch_out_;
+    // Bits 0..7 wake neighbours, bit 8 keeps this tile active.
+    std::vector<uint32_t> wake_;
 
     static uint64_t pack_key(int32_t tx, int32_t ty) {
         return (static_cast<uint64_t>(static_cast<uint32_t>(tx)) << 32) |
@@ -148,7 +152,7 @@ private:
     uint32_t get_or_create_tile(int32_t tx, int32_t ty);
     void mark_active(uint32_t tile_idx);
     void mark_next_active(uint32_t tile_idx);
-    void refresh_neighbors(uint32_t tile_idx);
+    uint32_t ensure_neighbor(uint32_t idx, int direction);
     void step_one(const CompiledRule& rule);
 };
 

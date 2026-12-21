@@ -66,6 +66,31 @@ struct KernelPlan {
     uint8_t ssa_lut3_out_reg = 9;
 };
 
+// Fixed-size boards have zero outside the edges. The sparse variant reads
+// adjacent columns directly and accepts two 34-bit rows including corners.
+struct LifeKernels {
+    using Board = void (*)(const uint64_t*, uint64_t*);
+    using Tile = void (*)(const uint32_t*, const uint32_t*, const uint32_t*,
+                          uint64_t, uint64_t, uint32_t*);
+    Board board64;
+    Board board128;
+    Tile tile32;
+};
+
+extern const LifeKernels life_avx512;
+extern const LifeKernels life_avx2;
+
+inline bool supports_avx512_kernels(const CpuFeatures& cpu) {
+    return cpu.avx512f && cpu.avx512bw && cpu.avx512dq && cpu.avx512vl && cpu.bmi2;
+}
+
+inline const LifeKernels* life_kernels(KernelTier tier, const CpuFeatures& cpu) {
+    if (tier != KernelTier::B3S23Fast) return nullptr;
+    if (supports_avx512_kernels(cpu)) return &life_avx512;
+    if (cpu.avx2 && cpu.bmi2) return &life_avx2;
+    return nullptr;
+}
+
 void step_8x64_avx512_impl(const KernelPlan& plan, const uint64_t* in_soa_rows_64x8,
                            uint64_t* out_soa_rows_64x8);
 void step_tile32x32_avx512_impl(const KernelPlan& plan, const uint64_t in_halo_34rows[34],

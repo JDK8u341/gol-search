@@ -59,7 +59,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/rules/rule_kernels_avx512.cpp")
             PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     else()
         set_source_files_properties(src/rules/rule_kernels_avx512.cpp
-            PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512vpopcntdq;-mbmi2")
+            PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mbmi2")
     endif()
 endif()
 

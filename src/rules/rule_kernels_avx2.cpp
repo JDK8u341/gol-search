@@ -1,4 +1,5 @@
 #include "golx/rules/rule_compiler.hpp"
+#include "life_simd.hpp"
 
 #include <algorithm>
 #include <array>
@@ -255,7 +256,50 @@ void eval_ops_4x64_avx2(const KernelPlan& plan, const __m256i in_padded[66], __m
     }
 }
 
+struct LifeOps {
+    using V = __m256i;
+    static V sum(V a, V b, V c) { return fa_sum_a2(a, b, c); }
+    static V carry(V a, V b, V c) { return fa_carry_a2(a, b, c); }
+    static V eval(V c, V sn, V sc, V ss, V hn, V hc, V hs) {
+        return b3s23_eval_a2(c, sn, sc, ss, hn, hc, hs);
+    }
+    static V broadcast(uint64_t x) { return _mm256_set1_epi32(static_cast<int>(x)); }
+    static V left(V w, V c) {
+        return _mm256_or_si256(_mm256_slli_epi32(c, 1), _mm256_srli_epi32(w, 31));
+    }
+    static V right(V c, V e) {
+        return _mm256_or_si256(_mm256_srli_epi32(c, 1), _mm256_slli_epi32(e, 31));
+    }
+
+    template<int width>
+    static void sides(V c, V& w, V& e) {
+        w = _mm256_slli_epi64(c, 1);
+        e = _mm256_srli_epi64(c, 1);
+        if constexpr (width == 128) {
+            w = _mm256_or_si256(w, _mm256_srli_epi64(_mm256_slli_si256(c, 8), 63));
+            e = _mm256_or_si256(e, _mm256_slli_epi64(_mm256_srli_si256(c, 8), 63));
+        }
+    }
+
+    template<int bytes>
+    static V north(V prev, V cur) {
+        const V bridge = _mm256_permute2x128_si256(prev, cur, 0x21);
+        if constexpr (bytes == 16) return bridge;
+        return _mm256_alignr_epi8(cur, bridge, 16 - bytes);
+    }
+    template<int bytes>
+    static V south(V cur, V next) {
+        const V bridge = _mm256_permute2x128_si256(cur, next, 0x21);
+        if constexpr (bytes == 16) return bridge;
+        return _mm256_alignr_epi8(bridge, cur, bytes);
+    }
+};
+
+using Life = LifeSimd<LifeOps>;
+
 }  // namespace
+
+const LifeKernels life_avx2{Life::board<64>, Life::board<128>, Life::tile};
 
 void step_4x64_avx2_impl(const KernelPlan& plan, const uint64_t* in_soa_rows_64x4,
                          uint64_t* out_soa_rows_64x4) {

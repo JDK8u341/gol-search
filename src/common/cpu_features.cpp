@@ -77,6 +77,19 @@ CpuFeatures detect_cpu_features_impl() {
 
 }  // namespace
 
+bool cpu_has_popcnt() {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    static const bool available = [] {
+        uint32_t eax, ebx, ecx, edx;
+        query_cpuid(1, 0, eax, ebx, ecx, edx);
+        return (ecx & (1u << 23)) != 0;
+    }();
+    return available;
+#else
+    return false;
+#endif
+}
+
 CpuFeatures detect_cpu_features() {
     static const CpuFeatures cached = detect_cpu_features_impl();
     return cached;
