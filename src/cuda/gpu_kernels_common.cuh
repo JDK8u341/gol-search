@@ -382,6 +382,9 @@ inline DeviceRulePlan make_device_plan(const GpuRulePlan& plan) {
 static __device__ __noinline__ uint32_t eval_int_general(
     const DeviceRulePlan& plan, uint32_t se, uint32_t s, uint32_t sw,
     uint32_t e, uint32_t w, uint32_t ne, uint32_t n, uint32_t nw, uint32_t c) {
+    if (plan.orbits.parity_orbits) {
+        return golx::detail::eval_parity_orbits(plan.orbits, se, s, sw, e, w, ne, n, nw, c);
+    }
     return golx::detail::eval_orbits(plan.orbits, se, s, sw, e, w, ne, n, nw, c);
 }
 

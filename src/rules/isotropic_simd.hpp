@@ -39,6 +39,9 @@ struct OrbitSimd {
                                      Ops::carry(nw, n, ne), Ops::carry(w, c, e), Ops::carry(sw, s, se));
             return Ops::bit_xor(life, life_correction<Bits>(table, se, s, sw, e, w, ne, n, nw, c).v);
         }
+        if (table.parity_orbits) {
+            return eval_parity_orbits<Bits>(table, se, s, sw, e, w, ne, n, nw, c).v;
+        }
         return eval_orbits<Bits>(table, se, s, sw, e, w, ne, n, nw, c).v;
     }
 

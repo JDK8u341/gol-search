@@ -23,6 +23,7 @@ struct OrbitTable {
     Entry values[51];
     Entry two_i, four_q;
     bool life_patch;
+    bool parity_orbits;
 };
 
 // In cyclic order a quartet has six classes: 0, 1, 2 adjacent, 3, 4 and
@@ -77,6 +78,32 @@ GOLX_HD inline Word eval_orbits(const OrbitTable& table, Word se, Word s, Word s
         corners.select(value(44), value(45), pair(edge_between,46,47), value(48), value(49), value(50)));
 }
 
+// In a second family of rules the relative orientation of the two
+// quartets matters only through the parity of contacts on the 8-cell
+// ring. A singleton touching both neighbours has the same parity as a
+// singleton touching neither. Apart from the full ring, counts above
+// four give zero. The compiler checks these restrictions on all masks.
+template<class Word>
+GOLX_HD inline Word eval_parity_orbits(const OrbitTable& table, Word se, Word s, Word sw,
+                                      Word e, Word w, Word ne, Word n, Word nw, Word c) {
+    const Quartet<Word> edges(n, e, s, w), corners(ne, se, sw, nw);
+    const Word parity = ((n ^ e) & ne) ^ ((e ^ s) & se) ^ ((s ^ w) & sw) ^ ((w ^ n) & nw);
+    auto value = [&](unsigned i) { return table.values[i].apply(c); };
+    auto orient = [&](unsigned even, unsigned odd) {
+        return (~parity & value(even)) | (parity & value(odd));
+    };
+    const Word zero(0);
+    const Word no_corners = ~(ne | se | sw | nw);
+    const Word one_corner = corners.odd & ~corners.many;
+    return edges.select(
+        corners.select(value(0), value(1), value(2), value(3), value(4), value(5)),
+        corners.select(value(6), orient(7, 8), orient(9, 10), orient(12, 13), zero, value(15)),
+        corners.select(value(16), orient(17, 18), value(20), zero, zero, value(26)),
+        (no_corners & value(28)) | (one_corner & orient(29, 30)),
+        (no_corners & value(38)) | ((ne & se & sw & nw) & value(42)),
+        corners.select(value(44), value(45), value(46), zero, zero, value(50)));
+}
+
 // An inexpensive correction for rules differing from Life only at 2i
 // (two opposite edges) and/or 4q (two opposite corners plus two adjacent
 // edges meeting at one of the live corners). Supports both centre states.
@@ -111,6 +138,7 @@ inline bool build_orbits(OrbitTable& table, Lookup lut) {
     table.two_i.flip ^= -1; // Life survives at 2i.
     table.four_q = table.values[27];
     table.life_patch = true;
+    table.parity_orbits = true;
     // Only select a circuit after checking the entire rule, including MAP
     // inputs and centre bit, without consulting a name or a heuristic.
     for (unsigned i = 0; i < 16; ++i) {
@@ -119,6 +147,10 @@ inline bool build_orbits(OrbitTable& table, Lookup lut) {
         const uint32_t ne = 0u - (i & 1u), n = 0u - ((i >> 1) & 1u);
         const uint32_t nw = 0u - ((i >> 2) & 1u), c = 0u - (i >> 3);
         const uint32_t word = eval_orbits(table, se, s, sw, e, w, ne, n, nw, c);
+        if (table.parity_orbits &&
+            word != eval_parity_orbits(table, se, s, sw, e, w, ne, n, nw, c)) {
+            table.parity_orbits = false;
+        }
         const uint32_t corrected = word ^ life_correction(table, se, s, sw, e, w, ne, n, nw, c);
         for (unsigned bit = 0; bit < 32; ++bit) {
             const unsigned m = 32 * i + bit;

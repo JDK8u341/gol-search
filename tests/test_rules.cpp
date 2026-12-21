@@ -10,6 +10,7 @@
 #include "golx/common/rle.hpp"
 #include "golx/rules/rule_compiler.hpp"
 #include "golx/rules/rule_ir.hpp"
+#include "../src/rules/isotropic.hpp"
 
 namespace {
 
@@ -205,6 +206,7 @@ void test_compiled_kernels_all_512() {
         "B36/S23",
         "B3/S2-i34q",
         "B3aijr4cek/S2-i3-a4q",
+        "B2e3-jnqr8/S234cijrty",
         "B3/S23-a5",
         encode_map(parity_lut),
         encode_map(asym_lut),
@@ -216,6 +218,7 @@ void test_compiled_kernels_all_512() {
 
         if (spec.kind == RuleKind::B3S23) CHECK(cr.tier() == KernelTier::B3S23Fast);
         else if (spec.kind == RuleKind::TotalisticBS) CHECK(cr.tier() == KernelTier::TotalisticBS);
+        else if (rstr == "B2e3-jnqr8/S234cijrty") CHECK(cr.tier() == KernelTier::Robdd3Lut);
         else if (spec.kind == RuleKind::IsotropicINT) CHECK(cr.tier() == KernelTier::IntPatch);
         else CHECK(cr.tier() == KernelTier::Robdd3Lut);
 
@@ -278,6 +281,34 @@ void test_compiled_kernels_all_512() {
                 }
             }
         }
+    }
+}
+
+void test_orbit_circuits() {
+    using namespace golx;
+    for (const char* name : {"B2e3-jnqr8/S234cijrty", "B3/S2-i34q", "B01c/S23-a5"}) {
+        const auto rule = parse_rule(name);
+        detail::OrbitTable table{};
+        CHECK(detail::build_orbits(table, [&](unsigned i) { return rule.lut[i]; }));
+        CHECK(table.parity_orbits == (std::string(name) == "B2e3-jnqr8/S234cijrty"));
+        CHECK(table.life_patch == (std::string(name) == "B3/S2-i34q"));
+        for (unsigned mask = 0; mask < 512; ++mask) {
+            auto eval = [&](auto circuit) {
+                auto bit = [=](int n) { return uint64_t(0) - ((mask >> n) & 1u); };
+                return circuit(table, bit(0), bit(1), bit(2), bit(3), bit(4),
+                               bit(5), bit(6), bit(7), bit(8));
+            };
+            uint64_t expected = uint64_t(0) - rule.lut[mask];
+            CHECK(eval(detail::eval_orbits<uint64_t>) == expected);
+            if (table.parity_orbits) CHECK(eval(detail::eval_parity_orbits<uint64_t>) == expected);
+            if (table.life_patch) {
+                const int n = std::popcount(mask & 255u);
+                const uint64_t life = uint64_t(0) - (n == 3 || (n == 2 && mask >= 256));
+                CHECK((life ^ eval(detail::life_correction<uint64_t>)) == expected);
+            }
+        }
+        // Flipping a single orientation of a three-cell corner breaks D4.
+        CHECK(!detail::build_orbits(table, [&](unsigned i) { return rule.lut[i] ^ (i == 7); }));
     }
 }
 
@@ -470,6 +501,7 @@ int main() {
     test_rule_parsing_and_symmetries();
     test_malformed_rules_and_rles();
     test_compiled_kernels_all_512();
+    test_orbit_circuits();
     test_fixed_int_boards();
     test_tri_state_dp_and_prime_implicants();
     if (g_failures == 0) {
