@@ -265,6 +265,45 @@ void test_sparse_grid_against_dense_lut() {
     }
 }
 
+void test_sparse_component_seams() {
+    using namespace golx;
+    // Four independent components exercise all eight neighbour links.
+    // The isolated cell at (-64, -64) makes the bounding box exceed 64.
+    SparseTileGrid grid;
+    grid.set_cell(-64, -64, true);
+    for (int x = -2; x <= 66; x += 2) grid.set_cell(x, 0, true);
+    for (int y = -2; y <= 66; y += 2) grid.set_cell(32, y, true);
+    for (int d = -2; d <= 2; ++d) {
+        grid.set_cell(d, 32 + d, true);
+        grid.set_cell(64 + d, 32 - d, true);
+    }
+    grid.set_cell(3, 35, true);
+    grid.set_cell(3, 35, false);
+    const auto comps = extract_moore_components(grid);
+    CHECK(comps.size() == 4);
+    if (comps.size() != 4) return;
+    // Preserve unsigned tile order for seeds and (y, x) order within each component.
+    CHECK(comps[0].min_x == -2 && comps[0].max_x == 66);
+    CHECK(comps[0].min_y == -2 && comps[0].max_y == 66);
+    CHECK(comps[0].pattern.cells.size() == 69);
+    CHECK(comps[1].min_x == -2 && comps[1].min_y == 30);
+    CHECK(comps[2].min_x == 62 && comps[2].min_y == 30);
+    CHECK(comps[3].min_x == -64 && comps[3].min_y == -64);
+    CHECK(comps[1].pattern.cells.size() == 5 && comps[2].pattern.cells.size() == 5);
+    uint64_t seen = 0;
+    for (const auto& c : comps) {
+        int64_t prev_x = -1, prev_y = -1;
+        for (auto [x, y] : c.pattern.cells) {
+            CHECK(y > prev_y || (y == prev_y && x > prev_x));
+            CHECK(grid.get_cell(c.min_x + x, c.min_y + y));
+            prev_x = x;
+            prev_y = y;
+            ++seen;
+        }
+    }
+    CHECK(seen == grid.population());
+}
+
 void test_sparse_tile_grid_and_components() {
     using namespace golx;
     const RuleSpec life = parse_rule("B3/S23");
@@ -437,6 +476,7 @@ int main() {
     test_hashsoup_parity();
     test_batch_grid_8x64();
     test_sparse_tile_grid_and_components();
+    test_sparse_component_seams();
     test_life_simd_boards();
     test_sparse_grid_against_dense_lut();
     test_apgcode_and_fast_cache();

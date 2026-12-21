@@ -1064,6 +1064,7 @@ std::vector<MooreComponent> extract_moore_components(const SparseTileGrid& grid)
         uint64_t rows[64] = {};
         const int p_cur = static_cast<int>(grid.generation() & 1u);
         for (const auto& t : grid.tiles()) {
+            if (!t.phase_pop[p_cur]) continue;
             const int64_t bx = static_cast<int64_t>(t.tx) * 32 - min_x;
             const int64_t by = static_cast<int64_t>(t.ty) * 32 - min_y;
             for (int y = 0; y < 32; ++y) {
@@ -1084,178 +1085,97 @@ std::vector<MooreComponent> extract_moore_components(const SparseTileGrid& grid)
         return extract_moore_components(rows, min_x, min_y);
     }
 
-    // General bit-parallel 32x32 sparse tile flood-fill
-    auto pack_tile_key = [](int32_t tx, int32_t ty) -> uint64_t {
-        return (static_cast<uint64_t>(static_cast<uint32_t>(tx)) << 32) |
-               static_cast<uint64_t>(static_cast<uint32_t>(ty));
-    };
-
-    struct TileBits {
-        int32_t tx = 0;
-        int32_t ty = 0;
-        uint32_t rows[32]{};
-    };
-
-    std::unordered_map<uint64_t, TileBits> rem_map;
-    std::vector<uint64_t> non_empty_keys;
-    const int p_cur = static_cast<int>(grid.generation() & 1u);
-
-    for (const auto& t : grid.tiles()) {
-        uint32_t any = 0;
-        for (int y = 0; y < 32; ++y) any |= t.phase_rows[p_cur][y];
-        if (any == 0) continue;
-        const uint64_t key = pack_tile_key(t.tx, t.ty);
-        TileBits tb;
-        tb.tx = t.tx;
-        tb.ty = t.ty;
-        std::memcpy(tb.rows, t.phase_rows[p_cur], sizeof(tb.rows));
-        rem_map.emplace(key, tb);
-        non_empty_keys.push_back(key);
+    // A work item is a set of newly reached bits in one tile row.
+    // The grid already links all eight neighbours, including the diagonals.
+    // Only copy live tiles, even if a ship left a long trail of empty tiles.
+    const auto& tiles = grid.tiles();
+    const int phase = static_cast<int>(grid.generation() & 1u);
+    struct Rows { uint32_t bits[32]; };
+    struct RowHit { int32_t index; int row; uint32_t bits; };
+    std::vector<int32_t> slot(tiles.size(), -1);
+    std::vector<int32_t> seeds;
+    for (size_t i = 0; i < tiles.size(); ++i) {
+        if (tiles[i].phase_pop[phase]) seeds.push_back(static_cast<int32_t>(i));
+    }
+    // Preserve the packed, unsigned (tx, ty) order of the original flood-fill.
+    std::sort(seeds.begin(), seeds.end(), [&](int32_t a, int32_t b) {
+        if (tiles[a].tx != tiles[b].tx) {
+            return static_cast<uint32_t>(tiles[a].tx) < static_cast<uint32_t>(tiles[b].tx);
+        }
+        return static_cast<uint32_t>(tiles[a].ty) < static_cast<uint32_t>(tiles[b].ty);
+    });
+    std::vector<Rows> remaining(seeds.size());
+    for (size_t i = 0; i < seeds.size(); ++i) {
+        slot[seeds[i]] = static_cast<int32_t>(i);
+        std::memcpy(remaining[i].bits, tiles[seeds[i]].phase_rows[phase], sizeof(Rows));
     }
 
-    std::sort(non_empty_keys.begin(), non_empty_keys.end());
-
     std::vector<MooreComponent> result;
-
-    for (uint64_t seed_key : non_empty_keys) {
-        while (true) {
-            auto seed_it = rem_map.find(seed_key);
-            if (seed_it == rem_map.end()) break;
-
-            int seed_y = -1;
-            uint32_t seed_bit = 0;
-            for (int y = 0; y < 32; ++y) {
-                if (seed_it->second.rows[y] != 0) {
-                    seed_y = y;
-                    seed_bit = seed_it->second.rows[y] & (~seed_it->second.rows[y] + 1u);
-                    seed_it->second.rows[y] ^= seed_bit;
-                    break;
-                }
-            }
-            if (seed_y < 0) {
-                rem_map.erase(seed_it);
-                break;
-            }
-
-            std::unordered_map<uint64_t, TileBits> front_map;
-            std::unordered_map<uint64_t, TileBits> comp_map;
-
-            TileBits init_tb;
-            init_tb.tx = seed_it->second.tx;
-            init_tb.ty = seed_it->second.ty;
-            init_tb.rows[seed_y] = seed_bit;
-            front_map.emplace(seed_key, init_tb);
-            comp_map.emplace(seed_key, init_tb);
-
-            while (!front_map.empty()) {
-                std::unordered_map<uint64_t, TileBits> next_front;
-                for (const auto& kv : front_map) {
-                    const TileBits& ft = kv.second;
-
-                    // Dilate 32x32 horizontally by +-2 into bits [0..35] (2..33 = center).
-                    uint64_t hd[32];
-                    for (int y = 0; y < 32; ++y) {
-                        const uint64_t r = static_cast<uint64_t>(ft.rows[y]) << 2;
-                        hd[y] = r | (r << 1) | (r >> 1) | (r << 2) | (r >> 2);
-                    }
-                    // Dilate vertically by +-2 into 36 rows (2..33 = center).
-                    uint64_t dil[36]{};
-                    for (int y = 0; y < 32; ++y) {
-                        const uint64_t v = hd[y];
-                        if (v == 0) continue;
-                        dil[y + 0] |= v;
-                        dil[y + 1] |= v;
-                        dil[y + 2] |= v;
-                        dil[y + 3] |= v;
-                        dil[y + 4] |= v;
-                    }
-
-                    // Distribute 36x36 mask across 3x3 neighbor tiles (dx, dy in -1..1).
-                    for (int dy = -1; dy <= 1; ++dy) {
-                        const int ry0 = (dy == -1) ? 0 : (dy == 0 ? 2 : 34);
-                        const int ry_cnt = (dy == 0) ? 32 : 2;
-                        const int dst_y0 = (dy == -1) ? 30 : 0;
-
-                        for (int dx = -1; dx <= 1; ++dx) {
-                            const uint64_t nkey = pack_tile_key(ft.tx + dx, ft.ty + dy);
-                            auto rit = rem_map.find(nkey);
-                            if (rit == rem_map.end()) continue;
-
-                            TileBits* dst_nf = nullptr;
-                            TileBits* dst_cm = nullptr;
-                            for (int i = 0; i < ry_cnt; ++i) {
-                                const uint64_t row64 = dil[ry0 + i];
-                                uint32_t mask32 = 0;
-                                if (dx == -1) {
-                                    mask32 = static_cast<uint32_t>((row64 & 3ULL) << 30);
-                                } else if (dx == 0) {
-                                    mask32 = static_cast<uint32_t>((row64 >> 2) & 0xFFFFFFFFULL);
-                                } else {
-                                    mask32 = static_cast<uint32_t>((row64 >> 34) & 3ULL);
-                                }
-                                const int ty_row = dst_y0 + i;
-                                const uint32_t hit = mask32 & rit->second.rows[ty_row];
-                                if (hit != 0) {
-                                    rit->second.rows[ty_row] ^= hit;
-                                    if (!dst_nf) {
-                                        auto& nf_ref = next_front[nkey];
-                                        nf_ref.tx = ft.tx + dx;
-                                        nf_ref.ty = ft.ty + dy;
-                                        dst_nf = &nf_ref;
-
-                                        auto& cm_ref = comp_map[nkey];
-                                        cm_ref.tx = ft.tx + dx;
-                                        cm_ref.ty = ft.ty + dy;
-                                        dst_cm = &cm_ref;
-                                    }
-                                    dst_nf->rows[ty_row] |= hit;
-                                    dst_cm->rows[ty_row] |= hit;
-                                }
-                            }
-                        }
-                    }
-                }
-                front_map.swap(next_front);
-            }
-
-            std::vector<std::pair<int64_t, int64_t>> abs_cells;
+    std::vector<RowHit> front;
+    std::vector<std::pair<int64_t, int64_t>> cells;
+    auto take = [&](int32_t i, int start, int end, uint32_t mask) {
+        if (i < 0 || slot[i] < 0) return;
+        uint32_t* rows = remaining[slot[i]].bits;
+        for (int y = start; y <= end; ++y) {
+            const uint32_t found = rows[y] & mask;
+            if (!found) continue;
+            rows[y] ^= found;
+            front.push_back({i, y, found});
+        }
+    };
+    for (const int32_t seed : seeds) {
+        uint32_t* rows = remaining[slot[seed]].bits;
+        int sy = 0;
+        for (;;) {
+            while (sy < 32 && !rows[sy]) ++sy;
+            if (sy == 32) break;
+            const uint32_t bit = rows[sy] & (0u - rows[sy]);
+            rows[sy] ^= bit;
+            front.clear();
+            cells.clear();
+            front.push_back({seed, sy, bit});
             int64_t cx0 = std::numeric_limits<int64_t>::max();
             int64_t cy0 = std::numeric_limits<int64_t>::max();
             int64_t cx1 = std::numeric_limits<int64_t>::min();
             int64_t cy1 = std::numeric_limits<int64_t>::min();
+            while (!front.empty()) {
+                const auto [i, y, bits] = front.back();
+                front.pop_back();
+                const auto& tile = tiles[i];
+                const int64_t bx = static_cast<int64_t>(tile.tx) * 32;
+                const int64_t gy = static_cast<int64_t>(tile.ty) * 32 + y;
+                cx0 = std::min(cx0, bx + ctz32(bits));
+                cx1 = std::max(cx1, bx + 31 - clz32(bits));
+                cy0 = std::min(cy0, gy);
+                cy1 = std::max(cy1, gy);
+                for (uint32_t r = bits; r; r &= r - 1) cells.emplace_back(bx + ctz32(r), gy);
 
-            for (const auto& kv : comp_map) {
-                const TileBits& tb = kv.second;
-                const int64_t bx = static_cast<int64_t>(tb.tx) * 32;
-                const int64_t by = static_cast<int64_t>(tb.ty) * 32;
-                for (int y = 0; y < 32; ++y) {
-                    uint32_t r = tb.rows[y];
-                    if (r == 0) continue;
-                    const int64_t gy = by + y;
-                    cy0 = std::min(cy0, gy);
-                    cy1 = std::max(cy1, gy);
-                    while (r != 0) {
-                        const int lx = ctz32(r);
-                        const int64_t gx = bx + lx;
-                        cx0 = std::min(cx0, gx);
-                        cx1 = std::max(cx1, gx);
-                        abs_cells.emplace_back(gx, gy);
-                        r &= (r - 1);
-                    }
-                }
+                // Two guard bits on each side hold the radius-two spill.
+                const uint64_t r = static_cast<uint64_t>(bits) << 2;
+                const uint64_t mask = r | (r << 1) | (r >> 1) | (r << 2) | (r >> 2);
+                const uint32_t left = static_cast<uint32_t>(mask) << 30;
+                const uint32_t mid = static_cast<uint32_t>(mask >> 2);
+                const uint32_t right = static_cast<uint32_t>(mask >> 34);
+                auto visit = [&](int32_t west, int32_t center, int32_t east, int y0, int y1) {
+                    take(center, y0, y1, mid);
+                    if (left) take(west, y0, y1, left);
+                    if (right) take(east, y0, y1, right);
+                };
+                const auto& n = tile.nbr;
+                visit(n[3], i, n[4], std::max(0, y - 2), std::min(31, y + 2));
+                if (y < 2) visit(n[0], n[1], n[2], y + 30, 31);
+                if (y >= 30) visit(n[5], n[6], n[7], 0, y - 30);
             }
 
-            std::sort(abs_cells.begin(), abs_cells.end(),
-                      [](const auto& a, const auto& b) {
-                          return (a.second != b.second) ? (a.second < b.second) : (a.first < b.first);
-                      });
-
+            std::sort(cells.begin(), cells.end(), [](const auto& a, const auto& b) {
+                return (a.second != b.second) ? (a.second < b.second) : (a.first < b.first);
+            });
             MooreComponent mc;
             mc.min_x = cx0;
             mc.min_y = cy0;
             mc.max_x = cx1;
             mc.max_y = cy1;
-            mc.pattern = pattern_from_sorted_cells(abs_cells, cx0, cy0, cx1, cy1);
+            mc.pattern = pattern_from_sorted_cells(cells, cx0, cy0, cx1, cy1);
             result.push_back(std::move(mc));
         }
     }
