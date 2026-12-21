@@ -967,6 +967,26 @@ void test_gun_verification_and_search() {
             CHECK(verify_gun_pattern(parse_rle(gr.rle), life, cr_life, rechk, gr.gun_period, 512));
         }
         assert_gun_records_equal(r_cpu.records, r_gpu.records, "gun_reaction_B3S23_exhausted");
+
+        // Cover the delayed checkpoint and both sides of the period-30
+        // cutoff. A time budget keeps the original sequential probe order.
+        cfg.use_gpu = false;
+        cfg.screen_gen = 80;
+        cfg.max_gen = 160;
+        for (int limit : {15, 16, 29, 30}) {
+            cfg.max_period = limit;
+            cfg.max_time_sec = 0;
+            const auto shared = run_gun_search(cfg, life, cr_life);
+            cfg.max_time_sec = 3600;
+            const auto serial = run_gun_search(cfg, life, cr_life);
+            CHECK(shared.exhausted && serial.exhausted);
+            CHECK(shared.candidates_tested == serial.candidates_tested);
+            CHECK(shared.records.empty() == (limit < 30));
+            assert_gun_records_equal(shared.records, serial.records, "gun_delayed_checkpoint");
+            for (const auto& gun : shared.records) {
+                CHECK(gun.gun_period == 30 && gun.settle_gen == 64);
+            }
+        }
     }
 
     // GunMode::Soup on INT (B3/S2-i34q, D2_+1): deterministic exhausted range CPU vs GPU parity

@@ -1164,39 +1164,60 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
         return false;
     };
 
-    // Test necessary conditions before constructing a full two-cell halo.
     // A cell that failed containment often rules out many successive phases.
     SparseTileGrid probe(&compiled);
-    auto probe_core = [&](const Pattern2D& core, int settle_gen) {
+    auto contains = [&](const Pattern2D& pattern, size_t& missing, int64_t dx, int64_t dy) {
+        const auto& anchor = pattern.cells[missing];
+        if (!probe.get_cell(dx + anchor.first, dy + anchor.second)) return false;
+        for (size_t i = 0; i < pattern.cells.size(); ++i) {
+            const auto& [x, y] = pattern.cells[i];
+            if (!probe.get_cell(dx + x, dy + y)) {
+                missing = i;
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Gun search checks two cores 16 generations apart. If the first core
+    // reaches the second exactly, their simulations share a trajectory.
+    // Only skip the second probe when every possible period of the later
+    // core fails a necessary condition. A possible hit always goes through
+    // the original verifier, in the original order.
+    constexpr int delay = 16;
+    struct LaterCore {
+        const Pattern2D& pattern;
+        int64_t dx, dy;
+        bool excluded = false;
+    };
+    auto probe_core = [&](const Pattern2D& core, int settle_gen, LaterCore* later = nullptr) {
         probe.clear();
         probe.load_pattern(core);
         const uint64_t core_pop = probe.population();
         if (!core_pop) return false;
-        size_t missing = 0;
+        size_t missing = 0, later_missing = 0;
         CellSet base;
         std::vector<std::pair<int64_t, int64_t>> halo;
-        for (int t = 1; t <= max_p; ++t) {
+        for (int64_t t = 1; t <= max_p || (later && later->excluded && t - delay <= max_p); ++t) {
             probe.step();
             const uint64_t pop = probe.population();
             if (!pop) break;
-            if (t < min_p || pop <= core_pop) continue;
-            const auto& anchor = core.cells[missing];
-            if (!probe.get_cell(anchor.first, anchor.second)) continue;
-            size_t i = 0;
-            for (; i < core.cells.size(); ++i) {
-                const auto& [x, y] = core.cells[i];
-                if (!probe.get_cell(x, y)) break;
+            if (later) {
+                const auto size = later->pattern.cells.size();
+                if (t == delay && pop == size) {
+                    later->excluded = contains(later->pattern, later_missing, later->dx, later->dy);
+                } else if (later->excluded && t - delay >= min_p && pop > size &&
+                           contains(later->pattern, later_missing, later->dx, later->dy)) {
+                    later->excluded = false;
+                }
             }
-            if (i < core.cells.size()) {
-                missing = i;
-                continue;
-            }
+            if (t > max_p || t < min_p || pop <= core_pop || !contains(core, missing, 0, 0)) continue;
             if (base.empty()) {
                 base = CellSet::from_pattern(core);
                 halo = build_halo2_minus_core(base);
             }
             if (check_grid_core_and_halo(probe, base, halo, true) &&
-                try_phase_adjust_and_verify(core, t, settle_gen)) return true;
+                try_phase_adjust_and_verify(core, static_cast<int>(t), settle_gen)) return true;
         }
         return false;
     };
@@ -1252,22 +1273,27 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
             continue;
         }
 
-        if (probe_core(base_core, cur_g)) return true;
+        const int first_gen = cur_g;
+        const bool has_later = max_gen - cur_g >= delay;
+        // Preserve time-limited searches' original checkpoint order.
+        const bool defer_probe = has_later && cfg.max_time_sec <= 0.0;
+        if (!defer_probe && probe_core(base_core, first_gen)) return true;
 
-        // Stripping at cur_g + 16 handles the case where a ship was just detaching at cur_g
-        if (cur_g + 16 <= max_gen) {
-            for (int step_extra = 0; step_extra < 16; ++step_extra) {
-                sim.step(1);
+        if (has_later) {
+            for (int i = 0; i < delay; ++i) {
+                sim.step();
                 ++cur_g;
                 const uint64_t p = sim.population();
-                if (p == 0) return false;
+                if (!p) return defer_probe && probe_core(base_core, first_gen);
                 pop_hist.push_back(p);
             }
             Pattern2D base2;
             int64_t ox2 = 0, oy2 = 0;
             bool had_ships2 = false;
-            if (strip_outward_ships(sim, base2, ox2, oy2, had_ships2) && had_ships2 &&
-                probe_core(base2, cur_g)) return true;
+            const bool check2 = strip_outward_ships(sim, base2, ox2, oy2, had_ships2) && had_ships2;
+            LaterCore later{base2, ox2 - ox, oy2 - oy};
+            if (defer_probe && probe_core(base_core, first_gen, check2 ? &later : nullptr)) return true;
+            if (check2 && !later.excluded && probe_core(base2, cur_g)) return true;
         }
         if (is_pop_settled()) return false;
     }
