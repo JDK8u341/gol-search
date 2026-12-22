@@ -195,7 +195,7 @@ GOL_DESKTOP_PROGRESS=1 ./build/golx rule-info --rule B3/S23
 ## 5. 测试、基准评测与技术文档
 
 1. **单元与集成测试**：执行 `ctest --test-dir build --output-on-failure`（Windows 原生为 `build_win`）运行全部 `4/4` 测试套件（`test_rules`、`test_core_solver`、`test_engines`、`test_cuda_and_gun`），全面覆盖 102 类 INT / `MAP` / `128-hex` 512 掩码 GPU/CPU 逐位等价性、`hashsoup` 一致性、`soup` / `catalyst` / `gun` 等价性、`almost.rle` / Sir Robin 斜向续搜及非 CUDA CPU 回退。
-2. **独立外部验证**：`python3 tests/verify_results.py --self-test` 与 `--check-repo` 校验零 C++ 依赖验证器与严格中英文成对文档规范。
+2. **独立外部验证**：`python3 tests/verify_results.py --self-test` 与 `--check-repo` 校验零 C++ 依赖验证器与严格中英文成对文档规范。 [新旧版本对照测试](docs/BENCHMARKS.zh-CN.md#revision-comparison)覆盖 CPU 和 CUDA 搜索，并核对输出与筛选计数。
 3. **RTX 4060 GPU 实测基准亮点（`python scripts/run_benchmarks.py --mode gpu-bench`）**：
    实测硬件为 **AMD Ryzen 7 8745H**（`T=8`，AVX-512）+ **NVIDIA GeForce RTX 4060 Laptop GPU**（`8188 MiB`，SM `8.9`，CUDA `12.8`），3 次计时取中位数且 100% 通过 `verify_results.py`：
    - **`golx soup`（`--gpu` vs. 8 线程 CPU 与 `--gpu-baseline`）**：

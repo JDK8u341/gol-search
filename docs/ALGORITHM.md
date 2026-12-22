@@ -58,9 +58,10 @@ All headers in `include/golx/cuda/*.hpp` (`gpu_rule_plan.hpp`, `soup_cuda.hpp`, 
 - **`IntPatch` & `Robdd3Lut`**: Compiles `CompiledRule::exec_ops()` (up to `kMaxGpuOps = 256`, `kMaxGpuRegs = 32` where `0..8` hold `se..nw, c` and `9..31` hold temporaries) into `GpuLut3Op` sequences executed via a compact `__noinline__` stride-specialized evaluator (`eval_ops_word_dyn_t<128|256>`) with an `0xCA` MUX fast path and complete inline hardware `lop3.b32` coverage across all common ROBDD/INT opcodes (plus a branchless 7-`lop3` fallback for arbitrary `imm8`) and word/row-level zero skipping when `lut[0] == 0`.
 - **`Lut512Fallback`**: Activated automatically if `exec_ops.size() > 256` or `exec_num_regs > 32`, evaluating directly from `plan.lut_words[16]` (512-bit truth table) with zero local-memory spill.
 
-### 3.2 Zero-Spill, Bank-Conflict-Free Device Execution (`gpu_kernels_common.cuh`)
+### 3.2 CUDA rule execution and shared memory (`gpu_kernels_common.cuh`)
 - **32-Bit SIMT Word Steppers**: All device grids operate on 32-bit `uint32_t` words (`uint2` per 64-cell row, `uint4` per 128-cell row, `2×uint4` per 256-cell row, streaming 16-word rows for `512×512`) using `__funnelshift_r` / `__funnelshift_l` horizontal boundary carries and warp shuffles (`__shfl_up_sync` / `__shfl_down_sync`).
-- **Dynamic Bank-Conflict-Free Shared-Memory Register File**: Runtime-indexed thread-local arrays (`uint32_t regs[32]`) force `nvcc` to spill to off-chip local memory. Instead, `golx` allocates exact per-rule dynamic shared memory `extern __shared__ uint32_t s_dyn_regs[]` sized to `plan.num_regs × blockDim.x × 4 B` (zero bytes on `B3S23Fast` and `TotalisticBS`!), configures `cudaSharedmemCarveoutMaxShared` (`100 KiB` shared memory / SM on Ada Lovelace `sm_89`) for `IntPatch`/`Robdd3Lut`, and indexes `base[reg * Stride]` (`base = s_dyn_regs + tid`, compile-time `Stride ∈ {128, 256}`) so every warp hits 32 distinct banks (**0 bank conflicts**, **0 local-memory spills**).
+- For isotropic rules, the eight symmetries of the square partition the 256 neighbour configurations into 51 classes. Each stores two outputs, one per centre state. CPU SIMD and CUDA use the same bitwise circuits. A shorter circuit is eligible only if it matches all 512 truth table entries. For example, tLife can correct selected Life outputs, and some semi-explosive rules can use counts, adjacency and parity.
+- The general instruction interpreter indexes shared memory as `reg * Stride + tid`, so each warp accesses different banks for the same register. Actual register spills depend on the kernel, compiler and target GPU.
 - **GPU Multi-Block SHA-256 `hashsoup` & `splitmix64`**: `gpu_kernels_common.cuh` implements full multi-block FIPS 180-4 SHA-256 (`sha256_hashsoup_msg_dev`, handling arbitrary `prefix.size() + digits >= 56` byte boundaries) plus exact symmetry centering (`C1`, `D2_*`, `C2_*`, `D4_*`, `D8_*`, `10x10`, `D2_x`, `C2_2` `l_` prefix handling), falling back to host `hashsoup` upload only for exotic strip/inflated symmetries (`8x32`, `i*`, or prefix `> 1024` bytes).
 
 ---
@@ -82,10 +83,16 @@ All headers in `include/golx/cuda/*.hpp` (`gpu_rule_plan.hpp`, `soup_cuda.hpp`, 
    - **Deterministic Multi-Ship Rim Peeling & Seamless CPU Handoff**: Dynamically peels verified outward spaceships (`<= 6×6`, up to `24` per soup, rule-validated via `build_gpu_ship_peel_table`) with strict speed-of-light quadrant ray clearance every 4 gens. If a `128×128` soup overflows cleanly, it promotes to `256×256` carrying peeled ships; if `128×128` ray clearance aborts, it promotes the exact unpeeled Stage-A snapshot (`n_peeled = 0`) to `256×256` for 2× wider clearance; on `B3/S23` exit to CPU, cleanly peeled gliders export directly into `FastSparseGrid24` without re-simulation (zero approximation).
    - **32-Slot 8-Gen 128-Bit Grid-Hash Periodicity + Min-Pop Phase Seek**: Detects `p > 2` bounded oscillators (`p = 3, 4, 5, 6, 8, 10, 12, 14, 15, 16, 20, 24, 30, 32, ...`) directly on GPU and seeks the minimum-population phase over one cycle before handoff.
 4. **Stage B3 (`512×512`, 128t/Block, `max_gen <= 2048`) & 4-Stage GPU Ash-Period Screener (`64² → 128² → 256² → 512²`)**:
-   - Semi-explosive rules (`Robdd3Lut`, e.g., `B2e3-jnqr8/S234cijrty`) promote `256×256` border overflows to `stage_b3_512_kernel` (finishing 100% of soups on-device with zero CPU simulation) and route deduplicated ash components to `screen_ash_periods_cuda` (`ash_screen_64/128/256/512_kernel` with monotonic active bounding-box skipping in `512²`).
-   - `ash_screen_64_kernel` directly certifies exact period-1 still lifes at `t = 1` (bypassing CPU `SparseTileGrid` simulation straight to `encode_wechsler`), while proving `PATHOLOGICAL` components across `64² → 128² → 256² → 512²` with bit-exact CPU linear-growth parity.
+   - For `max_gen <= 2048`, soups reaching the 256 × 256 boundary can advance to a 512 × 512 grid. The CPU handles unresolved simulations. The GPU screens deduplicated ash components in stages, then the CPU completes period detection and encoding.
+   - For compact ash, the CPU keeps up to 12 generations of bitmaps to identify short cycles. A boundary hit restarts unbounded simulation from the original pattern. A coordinate cache reuses individual contributions to the original hashes.
 
 ---
+
+### 4.3 INT ship, reaction and gun searches
+
+- `ship` tracks changed columns in queued rows. Orthogonal and diagonal motion revisit affected neighbourhoods. Oblique motion keeps whole-row checks. For straight motion up to width 60, the padded row fits in 64 bits and supports consecutive three-bit reads.
+- The `react` drifter packs three ternary cells into a row digit. Three digits index 19,683 neighbourhoods. The original constraint table supplies possible outputs and forced assignments for unknown background cells. Tests cover every valid state and invalid inputs.
+- `gun` screens batches and merges CPU verification results in source order. A second probe 16 generations later can be skipped only after an exact trajectory match and failure of a necessary condition for every candidate period.
 
 ## 5. Engine 2: `ship_engine` (Word-Parallel Lookahead + Incremental `MiniCDCL` + `P`-Phase Oblique Resume)
 

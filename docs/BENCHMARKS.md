@@ -99,6 +99,55 @@ python3 scripts/run_benchmarks.py --mode local --threads-max 8 --b1-soups 100000
 
 ---
 
+<a id="revision-comparison"></a>
+
+### 5.1 Comparing revisions
+
+Build the baseline and candidate with the same compiler, flags and hardware. The examples use `old/golx` and `new/golx` for those two executables. Run the GPU command on the CUDA test host.
+
+With these options, `compare_revisions.py` warms up each executable once and alternates execution order. It checks every result against the first baseline. For soups it excludes only timing and throughput. For guns it checks the tested and screened counts and requires an exhausted search. Single-thread ship (I1–I3) and drifter (I4–I6) runs also compare search statistics. The report includes each timed run.
+
+```sh
+python3 scripts/compare_revisions.py --before old/golx --after new/golx --backend gpu --threads 2 --warmup 1 --trials 5 --report gpu.json
+python3 scripts/compare_revisions.py --before old/golx --after new/golx --backend cpu --threads 1 --warmup 1 --trials 5 --cases I1 I2 I3 I4 I5 I6 --report int.json
+```
+
+#### GPU comparison on a Colab T4
+
+`43ba342` versus `859ba0f` on a T4 with 2 vCPUs and 2 threads, SM 75. Speedups use the median of five timed runs per build. Geometric means across the six workloads were **4.11×** in the engine and **3.67×** end to end. These are same-device revision comparisons. Wall time includes process startup and file output.
+
+| Case | Old engine (s) | New engine (s) | Engine speedup | Wall speedup |
+|---|---:|---:|---:|---:|
+| `G1_soup_B3S23` | 3.8923 | 3.8939 | 1.00× | 1.02× |
+| `G2_soup_INT_tlife` | 0.8043 | 0.2397 | 3.35× | 2.65× |
+| `G3_soup_INT_semiexp` | 8.7233 | 1.3580 | 6.42× | 5.64× |
+| `G4_gun_INT_soup` | 1.0050 | 0.3940 | 2.55× | 2.15× |
+| `G5_gun_B3S23_soup` | 23.6459 | 2.1025 | 11.25× | 10.48× |
+| `G6_gun_B3S23_reaction` | 8.9984 | 1.1535 | 7.80× | 7.04× |
+
+G4–G6 produced 189, 688 and 595 screened candidates and 47, 0 and 6 records in both versions. All 688 G5 source indices and reason flags also matched. Cloud timing varied. An earlier run of `5b86731` on the same instance gave 1.79× on G1 and is excluded from this table. Across both builds, device-wide sampling every 350 ms recorded peaks of 651 MiB and 100% GPU utilization.
+
+#### Windows CPU comparison
+
+The baseline is `43ba342`. G1–G6 used `5b86731` and I1–I6 used `859ba0f`. Only the drifter, tests and benchmark script changed between these candidates. G1 and I1–I6 used one thread, G2–G6 used two. Each comparison used one warm-up pair and five timed pairs.
+
+| Case | Old engine (s) | New engine (s) | Engine speedup | Wall speedup |
+|---|---:|---:|---:|---:|
+| `G1_soup_B3S23` | 10.1695 | 9.2538 | 1.10× | 1.10× |
+| `G2_soup_INT_tlife` | 5.0159 | 1.3483 | 3.72× | 3.62× |
+| `G3_soup_INT_semiexp` | 13.0464 | 1.6628 | 7.85× | 7.49× |
+| `G4_gun_INT_soup` | 10.7251 | 1.0307 | 10.41× | 10.01× |
+| `G5_gun_B3S23_soup` | 33.7775 | 4.5526 | 7.42× | 7.35× |
+| `G6_gun_B3S23_reaction` | 24.6548 | 3.3517 | 7.36× | 7.28× |
+| `I1_ship_tLife` | 0.2854 | 0.2090 | 1.37× | 1.29× |
+| `I2_ship_semiexp` | 0.0593 | 0.0460 | 1.29× | 1.12× |
+| `I3_ship_B2a` | 0.3648 | 0.3208 | 1.14× | 1.13× |
+| `I4_drifter_tLife` | 0.0228 | 0.0178 | 1.28× | 1.06× |
+| `I5_drifter_semiexp` | 0.0186 | 0.0120 | 1.55× | 1.10× |
+| `I6_drifter_B3` | 0.0208 | 0.0187 | 1.11× | 1.02× |
+
+**Scope of validation.** With 2,048 soups seeded by `gpubench_b3s23_`, multithreaded CPU runs produced both 38,890 and 38,891 objects on the baseline and the candidate. G1 therefore uses one thread in the table. Repeated two-thread runs with 100,000 soups gave 1,875,363 or 1,875,364 objects in both builds. After excluding time and throughput, the three distinct complete outputs across six candidate runs were all present among four outputs across 22 baseline runs. Two-thread runs still lack repeatability. G3 retains the baseline GPU convention of counting the even generation. In a separate ten-sample check, the independent Python verifier used the opposite period-two phase at indices 2, 4 and 5. The two executables agreed on those samples. The independent verification discrepancy remains.
+
 ## 6. Verified GPU & Glider Gun Benchmark Results (`--mode gpu-bench`)
 
 All measurements in this section were produced directly by `python scripts/run_benchmarks.py --mode gpu-bench` (`results/gpu_bench/gpu_benchmark_results.json`) using native Windows `build_win\golx.exe` (`-DGOLX_ENABLE_CUDA=ON`, `clang++ 22.1.8` + `nvcc 12.8.93`) on **AMD Ryzen 7 8745H** (`threads_max=8`, AVX-512) + **NVIDIA GeForce RTX 4060 Laptop GPU** (`8188 MiB`, Compute Capability `8.9`, Driver `621.01`). Every CPU and GPU configuration ran `3` timed trials (reporting median throughput and elapsed time), and `--gpu-baseline` ran `1` timed trial.

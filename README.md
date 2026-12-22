@@ -195,7 +195,7 @@ GOL_DESKTOP_PROGRESS=1 ./build/golx rule-info --rule B3/S23
 ## 5. Testing, Benchmarks & Further Documentation
 
 1. **Unit & Integration Tests**: `ctest --test-dir build --output-on-failure` (or `build_win` on Windows) runs `4/4` test suites (`test_rules`, `test_core_solver`, `test_engines`, `test_cuda_and_gun`), covering exhaustive 512-mask GPU-vs-CPU parity across all 102 INT classes / `MAP` / `128-hex`, `hashsoup` parity, `soup` / `catalyst` / `gun` parity, `almost.rle` / Sir Robin oblique resume, and non-CUDA CPU fallback.
-2. **Independent Oracle Verification**: `python3 tests/verify_results.py --self-test` and `--check-repo` validate the zero-C++-dependency Python verifier and strict EN/ZH markdown pairing.
+2. **Independent Oracle Verification**: `python3 tests/verify_results.py --self-test` and `--check-repo` validate the zero-C++-dependency Python verifier and strict EN/ZH markdown pairing. [Revision comparison](docs/BENCHMARKS.md#revision-comparison) covers CPU and CUDA searches and checks outputs and screening counts.
 3. **Measured RTX 4060 GPU Benchmark Highlights (`python scripts/run_benchmarks.py --mode gpu-bench`)**:
    Measured on **AMD Ryzen 7 8745H** (`T=8`, AVX-512) + **NVIDIA GeForce RTX 4060 Laptop GPU** (`8188 MiB`, SM `8.9`, CUDA `12.8`) with 3-trial medians and 100% `verify_results.py` pass:
    - **`golx soup` (`--gpu` vs. 8-thread CPU & `--gpu-baseline`)**:

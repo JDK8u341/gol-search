@@ -99,6 +99,55 @@ python3 scripts/run_benchmarks.py --mode local --threads-max 8 --b1-soups 100000
 
 ---
 
+<a id="revision-comparison"></a>
+
+### 5.1 新旧版本对照测试
+
+用相同编译器、构建选项和硬件分别编译基线与候选版本。下例中的 `old/golx` 和 `new/golx` 分别指这两个程序。GPU 命令仅在 CUDA 测试机执行。
+
+`compare_revisions.py` 先各预热一次，再交替运行新旧版本。每轮都与首次基线输出比较。随机汤只排除计时和吞吐率，枪搜索还要求候选与筛选数量相同并完整搜索。I1–I3 是飞船搜索，I4–I6 是 drifter 反应搜索，均使用单线程并核对搜索统计。报告保存每一轮时间。
+
+```sh
+python3 scripts/compare_revisions.py --before old/golx --after new/golx --backend gpu --threads 2 --warmup 1 --trials 5 --report gpu.json
+python3 scripts/compare_revisions.py --before old/golx --after new/golx --backend cpu --threads 1 --warmup 1 --trials 5 --cases I1 I2 I3 I4 I5 I6 --report int.json
+```
+
+#### Colab T4 上的 GPU 对照
+
+`43ba342` 与 `859ba0f`，T4、2 个 vCPU、2 线程、SM 75。下表按 5 次计时的中位数计算，六项引擎加速比的几何平均为 **4.11×**，端到端为 **3.67×**。这些数值衡量同卡新旧版本差异。进程总耗时包含启动及文件输出。
+
+| 用例 | 旧版引擎秒数 | 新版引擎秒数 | 引擎加速比 | 进程总耗时加速比 |
+|---|---:|---:|---:|---:|
+| `G1_soup_B3S23` | 3.8923 | 3.8939 | 1.00× | 1.02× |
+| `G2_soup_INT_tlife` | 0.8043 | 0.2397 | 3.35× | 2.65× |
+| `G3_soup_INT_semiexp` | 8.7233 | 1.3580 | 6.42× | 5.64× |
+| `G4_gun_INT_soup` | 1.0050 | 0.3940 | 2.55× | 2.15× |
+| `G5_gun_B3S23_soup` | 23.6459 | 2.1025 | 11.25× | 10.48× |
+| `G6_gun_B3S23_reaction` | 8.9984 | 1.1535 | 7.80× | 7.04× |
+
+两版对 G4–G6 分别筛出 189、688、595 个候选，最终结果分别为 47、0、6 条。G5 另比对了全部 688 个来源编号和原因标记。云端时延有波动，同一实例上较早的 `5b86731` 在 G1 得到 1.79×，不能将它与表中其他行合并。整轮对照中按 350 毫秒采样，全设备显存占用最高为 651 MiB，GPU 利用率最高为 100%。
+
+#### Windows CPU 对照
+
+基线为 `43ba342`，G1–G6 使用 `5b86731`，I1–I6 使用 `859ba0f`。两个候选版本之间只改动了 drifter、测试与基准脚本。G1 与 I1–I6 使用 1 线程，G2–G6 使用 2 线程。每项预热 1 轮，再计时 5 轮。
+
+| 用例 | 旧版引擎秒数 | 新版引擎秒数 | 引擎加速比 | 进程总耗时加速比 |
+|---|---:|---:|---:|---:|
+| `G1_soup_B3S23` | 10.1695 | 9.2538 | 1.10× | 1.10× |
+| `G2_soup_INT_tlife` | 5.0159 | 1.3483 | 3.72× | 3.62× |
+| `G3_soup_INT_semiexp` | 13.0464 | 1.6628 | 7.85× | 7.49× |
+| `G4_gun_INT_soup` | 10.7251 | 1.0307 | 10.41× | 10.01× |
+| `G5_gun_B3S23_soup` | 33.7775 | 4.5526 | 7.42× | 7.35× |
+| `G6_gun_B3S23_reaction` | 24.6548 | 3.3517 | 7.36× | 7.28× |
+| `I1_ship_tLife` | 0.2854 | 0.2090 | 1.37× | 1.29× |
+| `I2_ship_semiexp` | 0.0593 | 0.0460 | 1.29× | 1.12× |
+| `I3_ship_B2a` | 0.3648 | 0.3208 | 1.14× | 1.13× |
+| `I4_drifter_tLife` | 0.0228 | 0.0178 | 1.28× | 1.06× |
+| `I5_drifter_semiexp` | 0.0186 | 0.0120 | 1.55× | 1.10× |
+| `I6_drifter_B3` | 0.0208 | 0.0187 | 1.11× | 1.02× |
+
+**核对范围。** 原版和新版在多线程 CPU 跑 `gpubench_b3s23_` 的 2,048 个汤时，均曾出现 38,890 与 38,891 两种对象总数，因此上表对 G1 采用单线程。另以 10 万个汤、双线程重复测得两版对象总数均为 1,875,363 或 1,875,364。去除时间与吞吐率后，新版 6 轮中的 3 种完整输出均出现在旧版 22 轮中的 4 种输出里。双线程逐次一致性仍未满足。G3 的 GPU 输出按原版使用的偶数代相位统计。独立 Python 验证器扩大至 10 个样本时，在索引 2、4、5 上取了二周期的另一相位。新旧版在这三例中一致，独立验证的差异仍存在。
+
 ## 6. 实测 GPU 与滑翔机枪基准结果（`--mode gpu-bench`）
 
 以下全部数据均由 `python scripts/run_benchmarks.py --mode gpu-bench`（完整原始数据保存于 `results/gpu_bench/gpu_benchmark_results.json`）在 Windows 原生 CUDA 构建（`build_win\golx.exe`，`-DGOLX_ENABLE_CUDA=ON`，`clang++ 22.1.8` + `nvcc 12.8.93`）上实测采集，硬件为 **AMD Ryzen 7 8745H**（`threads_max=8`，AVX-512）+ **NVIDIA GeForce RTX 4060 Laptop GPU**（`8188 MiB` 显存，算力 `8.9`，驱动 `621.01`）。每项 CPU 与 GPU 配置均执行 `3` 次计时并取中位数，`--gpu-baseline` 执行 `1` 次计时。
