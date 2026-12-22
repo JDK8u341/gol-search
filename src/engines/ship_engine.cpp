@@ -678,7 +678,7 @@ public:
         const size_t total_slots = static_cast<size_t>(num_rows_) * P_;
         may1_.assign(total_slots, 0ULL);
         may0_.assign(total_slots, 0ULL);
-        in_queue_.assign(total_slots, 0);
+        pending_.assign(total_slots, 0);
         dirty_q_.clear();
         trail_.clear();
         trail_lim_.clear();
@@ -745,7 +745,7 @@ public:
         const size_t total_slots = static_cast<size_t>(num_rows_) * P_;
         may1_.assign(total_slots, 0ULL);
         may0_.assign(total_slots, 0ULL);
-        in_queue_.assign(total_slots, 0);
+        pending_.assign(total_slots, 0);
         dirty_q_.clear();
         trail_.clear();
         trail_lim_.clear();
@@ -824,7 +824,8 @@ public:
         while (!dirty_q_.empty()) {
             const uint32_t item = dirty_q_.back();
             dirty_q_.pop_back();
-            in_queue_[item] = 0;
+            const uint64_t columns = pending_[item];
+            pending_[item] = 0;
 
             const int r = r_min_ + static_cast<int>(item / static_cast<uint32_t>(P_));
             const int t = static_cast<int>(item % static_cast<uint32_t>(P_));
@@ -836,11 +837,12 @@ public:
             } else if (tier == KernelTier::TotalisticBS) {
                 ok = propagate_cell_bs(r, t);
             } else {
-                ok = propagate_cell_tri_ac(r, t);
+                ok = ctx_->lat.mode == MotionMode::Orthogonal && W_ <= 60
+                    ? propagate_cell_tri_ac<true>(r, t, columns)
+                    : propagate_cell_tri_ac<false>(r, t, columns);
             }
             if (!ok) {
-                dirty_q_.clear();
-                std::fill(in_queue_.begin(), in_queue_.end(), 0);
+                clear_pending();
                 ++conflicts_;
                 return false;
             }
@@ -880,8 +882,7 @@ public:
             may0_[e.slot] = e.old_m0;
             trail_.pop_back();
         }
-        dirty_q_.clear();
-        std::fill(in_queue_.begin(), in_queue_.end(), 0);
+        clear_pending();
     }
 
     bool assign_bit(int r, int t, int col_bit, int val) {
@@ -934,7 +935,7 @@ private:
 
     std::vector<uint64_t> may1_;
     std::vector<uint64_t> may0_;
-    std::vector<uint8_t> in_queue_;
+    std::vector<uint64_t> pending_;
     std::vector<uint32_t> dirty_q_;
     std::vector<TrailEntry> trail_;
     std::vector<size_t> trail_lim_;
@@ -958,24 +959,34 @@ private:
         }
     }
 
-    void enqueue(int r, int t) {
-        if (r < r_eval_min_ || r > r_max_) return;
-        const uint32_t idx = static_cast<uint32_t>(slot_of(r, t));
-        if (!in_queue_[idx]) {
-            in_queue_[idx] = 1;
-            dirty_q_.push_back(idx);
-        }
+    void clear_pending() {
+        for (uint32_t slot : dirty_q_) pending_[slot] = 0;
+        dirty_q_.clear();
     }
 
-    void enqueue_dependents_of(int r_changed, int t_changed) {
+    void enqueue(int r, int t, uint64_t columns = ~0ULL) {
+        if (r < r_eval_min_ || r > r_max_) return;
+        const uint32_t idx = static_cast<uint32_t>(slot_of(r, t));
+        if (!pending_[idx]) {
+            dirty_q_.push_back(idx);
+        }
+        pending_[idx] |= columns;
+    }
+
+    void enqueue_dependents_of(int r_changed, int t_changed, uint64_t changed) {
+        // Orthogonal and diagonal lattice offsets are in [-1, 1]. The
+        // changed mask already includes reflected bits. For oblique
+        // motion the horizontal offset depends on the row and phase.
+        const uint64_t affected = ctx_->lat.mode == MotionMode::Oblique
+            ? ~0ULL : (changed | (changed << 1) | (changed >> 1));
         const int nxt_t = (t_changed + 1) % P_;
         // Check rows r around r_changed that have pred pointing to (r_changed, t_changed)
         const int r_lo = std::max(r_eval_min_, r_changed - ctx_->lat.max_fwd_dr);
         const int r_hi = std::min(r_max_, r_changed + ctx_->lat.max_back_dr);
         for (int r = r_lo; r <= r_hi; ++r) {
-            enqueue(r, nxt_t);
+            enqueue(r, nxt_t, affected);
         }
-        enqueue(r_changed, t_changed);
+        enqueue(r_changed, t_changed, changed);
     }
 
     bool update_slot(int r, int t, uint64_t new_m1, uint64_t new_m0) {
@@ -1023,7 +1034,7 @@ private:
         }
         may1_[s] = new_m1;
         may0_[s] = new_m0;
-        enqueue_dependents_of(r, t);
+        enqueue_dependents_of(r, t, (old_m1 ^ new_m1) | (old_m0 ^ new_m0));
         return true;
     }
 
@@ -1333,21 +1344,39 @@ private:
         return true;
     }
 
-    bool propagate_cell_tri_ac(int r, int t) {
+    template<bool Orthogonal>
+    bool propagate_cell_tri_ac(int r, int t, uint64_t columns) {
         uint64_t nb_m1[9], nb_m0[9];
-        const PredOffset* preds[9];
+        const auto* preds = &ctx_->lat.get_pred(t, r, 0);
         uint64_t active = 0;
         const uint64_t out_m1 = slot_m1(r, t);
         const uint64_t out_m0 = slot_m0(r, t);
         active |= out_m1;
 
-        for (int k = 0; k < 9; ++k) {
-            preds[k] = &ctx_->lat.get_pred(t, r, k);
-            fetch_neighbor_masks(r + preds[k]->dr, preds[k]->prev_t, preds[k]->dc,
-                                 nb_m1[k], nb_m0[k]);
-            active |= nb_m1[k];
+        if constexpr (Orthogonal) {
+            // For straight motion each row contributes three consecutive
+            // bits. Pad both ends before extracting a window at bit b.
+            // At width 61 the right padding would need a 65th bit.
+            const uint64_t right = uint64_t{1} << (W_ + 3);
+            uint64_t live = 0;
+            for (int i = 0; i < 3; ++i) {
+                const auto& pred = preds[i * 3];
+                const uint64_t m1 = slot_m1(r + pred.dr, pred.prev_t);
+                const uint64_t m0 = slot_m0(r + pred.dr, pred.prev_t);
+                const bool gutter = sym_ == ShipSymmetry::Gutter;
+                nb_m1[i] = (m1 << 1) | (gutter ? ((m1 >> 1) & 1u) : 0u);
+                nb_m0[i] = (m0 << 1) | (gutter ? ((m0 >> 1) & 1u) : 1u) | right;
+                live |= nb_m1[i];
+            }
+            active |= live | (live >> 1) | (live >> 2);
+        } else {
+            for (int k = 0; k < 9; ++k) {
+                fetch_neighbor_masks(r + preds[k].dr, preds[k].prev_t, preds[k].dc,
+                                     nb_m1[k], nb_m0[k]);
+                active |= nb_m1[k];
+            }
         }
-        active &= eval_mask_;
+        active &= eval_mask_ & columns;
         if (active == 0) return true;
 
         const auto& tri_ac = ctx_->tri_tables->tri_ac;
@@ -1363,50 +1392,37 @@ private:
             const uint64_t bit = 1ULL << b;
             mask &= (mask - 1ULL);
 
-            uint32_t m1_9 = 0;
-            uint32_t m0_9 = 0;
-            for (int k = 0; k < 9; ++k) {
-                m1_9 |= static_cast<uint32_t>(((nb_m1[k] >> b) & 1ULL) << k);
-                m0_9 |= static_cast<uint32_t>(((nb_m0[k] >> b) & 1ULL) << k);
-            }
-            const uint64_t e = tri_ac[(m1_9 << 9) | m0_9];
-            const bool o1 = (out_m1 >> b) & 1ULL;
-            const bool o0 = (out_m0 >> b) & 1ULL;
-            if (!o1 && !o0) return false;
-
-            const bool ac_can1 = (e & 1ULL) != 0;
-            const bool ac_can0 = (e & 2ULL) != 0;
-            const bool can1 = o1 && ac_can1;
-            const bool can0 = o0 && ac_can0;
-            if (!can1 && !can0) return false;
-
-            if (!can1) new_out_m1 &= ~bit;
-            if (!can0) new_out_m0 &= ~bit;
-
-            uint32_t f1 = 0;
-            uint32_t f0 = 0;
-            if (can1 && !can0) {
-                f1 = static_cast<uint32_t>((e >> 8) & 0x1FFu);
-                f0 = static_cast<uint32_t>((e >> 17) & 0x1FFu);
-            } else if (can0 && !can1) {
-                f1 = static_cast<uint32_t>((e >> 26) & 0x1FFu);
-                f0 = static_cast<uint32_t>((e >> 35) & 0x1FFu);
-            } else {
-                // Unknown output: intersection of forced inputs across t1 and t0
-                f1 = static_cast<uint32_t>(((e >> 8) & 0x1FFu) & ((e >> 26) & 0x1FFu));
-                f0 = static_cast<uint32_t>(((e >> 17) & 0x1FFu) & ((e >> 35) & 0x1FFu));
-            }
-
-            // Force_on => drop may0; Force_off => drop may1
-            const uint32_t d0 = f1 & m0_9;
-            const uint32_t d1 = f0 & m1_9;
-            if (d0 | d1) {
-                any_nb_drop = 1;
-                for (int k = 0; k < 9; ++k) {
-                    if ((d1 >> k) & 1u) nb_drop1[k] |= bit;
-                    if ((d0 >> k) & 1u) nb_drop0[k] |= bit;
+            auto gather = [b](const uint64_t* masks) {
+                if constexpr (Orthogonal) {
+                    // LUT bit order is SE S SW E W NE N NW C.
+                    static constexpr unsigned reverse[8] = {0, 4, 2, 6, 1, 5, 3, 7};
+                    static constexpr unsigned middle[8] = {0, 16, 256, 272, 8, 24, 264, 280};
+                    return reverse[(masks[0] >> b) & 7] | middle[(masks[1] >> b) & 7] |
+                           (reverse[(masks[2] >> b) & 7] << 5);
+                } else {
+                    unsigned bits = 0;
+                    for (int k = 0; k < 9; ++k) bits |= unsigned((masks[k] >> b) & 1u) << k;
+                    return bits;
                 }
-            }
+            };
+            const unsigned m1_9 = gather(nb_m1);
+            const unsigned m0_9 = gather(nb_m0);
+            const uint64_t e = tri_ac[(m1_9 << 9) | m0_9];
+            const bool can1 = (out_m1 & bit) && (e & 1u);
+            const bool can0 = (out_m0 & bit) && (e & 2u);
+            if (!can1 && !can0) return false;
+            // If both outputs are feasible, every allowed input has
+            // support in at least one output of the deterministic rule.
+            if (can1 && can0) continue;
+            if (!can1) new_out_m1 &= ~bit;
+            else new_out_m0 &= ~bit;
+
+            const uint32_t forced = static_cast<uint32_t>(e >> (can1 ? 8 : 26));
+            const uint32_t d0 = forced & m0_9;
+            const uint32_t d1 = (forced >> 9) & m1_9;
+            any_nb_drop |= d0 | d1;
+            for (uint32_t bits = d0; bits; bits &= bits - 1) nb_drop0[std::countr_zero(bits)] |= bit;
+            for (uint32_t bits = d1; bits; bits &= bits - 1) nb_drop1[std::countr_zero(bits)] |= bit;
         }
 
         if (r >= 0) {
@@ -1420,8 +1436,8 @@ private:
         if (any_nb_drop) {
             for (int k = 0; k < 9; ++k) {
                 if (nb_drop1[k] | nb_drop0[k]) {
-                    if (!push_neighbor_narrowing(r + preds[k]->dr, preds[k]->prev_t,
-                                                 preds[k]->dc, nb_drop1[k], nb_drop0[k])) {
+                    if (!push_neighbor_narrowing(r + preds[k].dr, preds[k].prev_t,
+                                                 preds[k].dc, nb_drop1[k], nb_drop0[k])) {
                         return false;
                     }
                 }

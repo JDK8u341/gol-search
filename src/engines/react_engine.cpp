@@ -748,10 +748,8 @@ struct SplitGroup {
 struct RuleAccel {
     uint16_t unif_b1 = 0;
     uint16_t unif_b0 = 0;
-    uint16_t split_b = 0;
     uint16_t unif_s1 = 0;
     uint16_t unif_s0 = 0;
-    uint16_t split_s = 0;
     uint16_t tri_fb_b = 0;  // split counts (c=0) not covered by SplitGroup
     uint16_t tri_fb_s = 0;  // split counts (c=1) not covered by SplitGroup
     std::array<RuleInterval, 5> iv_b1{};
@@ -761,7 +759,6 @@ struct RuleAccel {
     uint8_t n_b1 = 0, n_b0 = 0, n_s1 = 0, n_s0 = 0;
     bool has_splits = false;
     bool has_tri_fallback = false;
-    bool unif_both_all = false;
     std::vector<SplitGroup> groups;
 };
 
@@ -813,8 +810,6 @@ RuleAccel build_rule_accel(const RuleSpec& rule) {
                 if (c == 0) a.unif_b0 |= bit;
                 else a.unif_s0 |= bit;
             } else {
-                if (c == 0) a.split_b |= bit;
-                else a.split_s |= bit;
                 bool min_is_1 = (m1_by_k[k].size() <= m0_by_k[k].size());
                 const auto& min_vec = min_is_1 ? m1_by_k[k] : m0_by_k[k];
                 if (min_vec.size() <= 16) {
@@ -863,7 +858,6 @@ RuleAccel build_rule_accel(const RuleSpec& rule) {
     extract_intervals(a.unif_s0, a.iv_s0, a.n_s0);
     a.has_splits = !a.groups.empty();
     a.has_tri_fallback = (a.tri_fb_b != 0 || a.tri_fb_s != 0);
-    a.unif_both_all = ((a.unif_s1 | a.unif_b0) & 0x1FFu) == 0x1FFu;
     return a;
 }
 
@@ -1210,149 +1204,16 @@ public:
         bg_prop_q.clear();
     }
 
-    bool force_unk_neighbors(int r, int c, uint16_t unk_8, uint8_t val, size_t qhead) {
-        uint16_t u = unk_8;
-        while (u) {
-            int k = std::countr_zero(u);
-            u &= static_cast<uint16_t>(u - 1u);
-            if (!assign_bg_with_symm(r + kNbrDr[k], c + kNbrDc[k], val)) {
-                clear_prop_queue(qhead);
-                return false;
-            }
-        }
-        return true;
-    }
-
     bool propagate_bg() {
-        if (shared.rule->kind == RuleKind::B3S23) {
-            return propagate_bg_b3s23();
-        }
-        const auto& accel = shared.accel;
-        const uint64_t* tri_ac = shared.tri->tri_ac.data();
-        const bool unif_both_all = accel.unif_both_all;
-
+        if (shared.rule->kind == RuleKind::B3S23) return propagate_bg_b3s23();
+        const auto& tri_ac = shared.tri->tri_ac;
+        // The background bits encode all supported inputs with output
+        // equal to the centre. This is also exact for split INT counts.
         size_t qhead = 0;
         while (qhead < bg_prop_q.size()) {
-            uint16_t packed = bg_prop_q[qhead++];
-            int r = packed >> 7;
-            int c = packed & 127;
+            const uint16_t packed = bg_prop_q[qhead++];
+            const int r = packed >> 7, c = packed & 127;
             Traits::clear_bit(bg_prop_queued[r], c);
-
-            uint16_t m1_bot = Traits::extract_3bits(bg_may1[r + 1], c);
-            uint16_t m1_top = Traits::extract_3bits(bg_may1[r - 1], c);
-            uint16_t m1_mid = Traits::extract_3bits(bg_may1[r], c);
-            uint16_t m0_bot = Traits::extract_3bits(bg_may0[r + 1], c);
-            uint16_t m0_top = Traits::extract_3bits(bg_may0[r - 1], c);
-            uint16_t m0_mid = Traits::extract_3bits(bg_may0[r], c);
-
-            bool c_m1 = (m1_mid & 2u) != 0;
-            bool c_m0 = (m0_mid & 2u) != 0;
-            if (!c_m1 && !c_m0) {
-                clear_prop_queue(qhead);
-                return false;
-            }
-
-            uint8_t m1_8_fast = static_cast<uint8_t>(m1_bot | (m1_top << 3) | ((m1_mid & 1u) << 6) | ((m1_mid & 4u) << 5));
-            uint8_t m0_8_fast = static_cast<uint8_t>(m0_bot | (m0_top << 3) | ((m0_mid & 1u) << 6) | ((m0_mid & 4u) << 5));
-            uint8_t k1_8_fast = static_cast<uint8_t>(m1_8_fast & ~m0_8_fast);
-            uint8_t unk_8_fast = static_cast<uint8_t>(m1_8_fast & m0_8_fast);
-
-            int min_on = kPop8[k1_8_fast];
-            int max_on = kPop8[m1_8_fast];
-            uint16_t rng_mask = static_cast<uint16_t>(((1u << (max_on + 1)) - 1u) & ~((1u << min_on) - 1u));
-
-            if (c_m1 && c_m0) {
-                uint16_t valid1 = static_cast<uint16_t>(rng_mask & accel.unif_s1);
-                uint16_t valid0 = static_cast<uint16_t>(rng_mask & accel.unif_b0);
-                if (valid1 != 0 && valid0 != 0) {
-                    if (unif_both_all || !unk_8_fast) continue;
-                    uint16_t valid_either = static_cast<uint16_t>(valid1 | valid0);
-                    if ((valid_either != static_cast<uint16_t>(1u << min_on)) &&
-                        (valid_either != static_cast<uint16_t>(1u << max_on))) {
-                        continue;
-                    }
-                }
-                if ((rng_mask & (accel.split_b | accel.split_s)) == 0) {
-                    uint16_t valid_either = static_cast<uint16_t>(valid1 | valid0);
-                    if (valid_either == 0) {
-                        clear_prop_queue(qhead);
-                        return false;
-                    }
-                    uint16_t m1 = extract_9bits<N>(bg_may1.data(), r, c);
-                    uint16_t m0 = extract_9bits<N>(bg_may0.data(), r, c);
-                    uint16_t unk_8 = static_cast<uint16_t>((m1 & m0) & 0xFFu);
-                    if (valid1 == 0) {
-                        if (!assign_bg_with_symm(r, c, 0)) {
-                            clear_prop_queue(qhead);
-                            return false;
-                        }
-                        if (unk_8) {
-                            if (valid0 == static_cast<uint16_t>(1u << min_on)) {
-                                if (!force_unk_neighbors(r, c, unk_8, 0, qhead)) return false;
-                            } else if (valid0 == static_cast<uint16_t>(1u << max_on)) {
-                                if (!force_unk_neighbors(r, c, unk_8, 1, qhead)) return false;
-                            }
-                        }
-                    } else if (valid0 == 0) {
-                        if (!assign_bg_with_symm(r, c, 1)) {
-                            clear_prop_queue(qhead);
-                            return false;
-                        }
-                        if (unk_8) {
-                            if (valid1 == static_cast<uint16_t>(1u << min_on)) {
-                                if (!force_unk_neighbors(r, c, unk_8, 0, qhead)) return false;
-                            } else if (valid1 == static_cast<uint16_t>(1u << max_on)) {
-                                if (!force_unk_neighbors(r, c, unk_8, 1, qhead)) return false;
-                            }
-                        }
-                    } else if (unk_8) {
-                        if (valid_either == static_cast<uint16_t>(1u << min_on)) {
-                            if (!force_unk_neighbors(r, c, unk_8, 0, qhead)) return false;
-                        } else if (valid_either == static_cast<uint16_t>(1u << max_on)) {
-                            if (!force_unk_neighbors(r, c, unk_8, 1, qhead)) return false;
-                        }
-                    }
-                    continue;
-                }
-            } else if (c_m1) {
-                uint16_t valid_unif = static_cast<uint16_t>(rng_mask & accel.unif_s1);
-                if (valid_unif != 0) {
-                    if (!unk_8_fast) continue;
-                    bool singleton_edge = (valid_unif == static_cast<uint16_t>(1u << min_on)) ||
-                                          (valid_unif == static_cast<uint16_t>(1u << max_on));
-                    if (!singleton_edge) continue;
-                    if ((rng_mask & accel.split_s) == 0) {
-                        uint16_t m1 = extract_9bits<N>(bg_may1.data(), r, c);
-                        uint16_t m0 = extract_9bits<N>(bg_may0.data(), r, c);
-                        uint16_t unk_8 = static_cast<uint16_t>((m1 & m0) & 0xFFu);
-                        uint8_t val = (valid_unif == static_cast<uint16_t>(1u << min_on)) ? 0 : 1;
-                        if (!force_unk_neighbors(r, c, unk_8, val, qhead)) return false;
-                        continue;
-                    }
-                } else if ((rng_mask & accel.split_s) == 0) {
-                    clear_prop_queue(qhead);
-                    return false;
-                }
-            } else {
-                uint16_t valid_unif = static_cast<uint16_t>(rng_mask & accel.unif_b0);
-                if (valid_unif != 0) {
-                    if (!unk_8_fast) continue;
-                    bool singleton_edge = (valid_unif == static_cast<uint16_t>(1u << min_on)) ||
-                                          (valid_unif == static_cast<uint16_t>(1u << max_on));
-                    if (!singleton_edge) continue;
-                    if ((rng_mask & accel.split_b) == 0) {
-                        uint16_t m1 = extract_9bits<N>(bg_may1.data(), r, c);
-                        uint16_t m0 = extract_9bits<N>(bg_may0.data(), r, c);
-                        uint16_t unk_8 = static_cast<uint16_t>((m1 & m0) & 0xFFu);
-                        uint8_t val = (valid_unif == static_cast<uint16_t>(1u << min_on)) ? 0 : 1;
-                        if (!force_unk_neighbors(r, c, unk_8, val, qhead)) return false;
-                        continue;
-                    }
-                } else if ((rng_mask & accel.split_b) == 0) {
-                    clear_prop_queue(qhead);
-                    return false;
-                }
-            }
 
             uint16_t m1 = extract_9bits<N>(bg_may1.data(), r, c);
             uint16_t m0 = extract_9bits<N>(bg_may0.data(), r, c);
@@ -2197,89 +2058,105 @@ public:
                     continue;
                 }
 
-                Word mn3, mn2, mn1, mn0;
-                Word mx3, mx2, mx1, mx0;
-                sum8_cached(k_h1, k_h0, sc_cur_k1.data(), r, mn3, mn2, mn1, mn0);
-                sum8_cached(m_h1, m_h0, sc_cur_m1.data(), r, mx3, mx2, mx1, mx0);
-
-                Word n_mn3 = ~mn3, n_mn2 = ~mn2, n_mn1 = ~mn1, n_mn0 = ~mn0;
-                Word ml[9];
-                ml[0] = n_mn3 & n_mn2 & n_mn1 & n_mn0;
-                ml[1] = n_mn3 & n_mn2 & n_mn1;
-                ml[2] = n_mn3 & n_mn2 & (n_mn1 | n_mn0);
-                ml[3] = n_mn3 & n_mn2;
-                ml[4] = n_mn3 & (n_mn2 | (n_mn1 & n_mn0));
-                ml[5] = n_mn3 & (n_mn2 | n_mn1);
-                ml[6] = n_mn3 & (n_mn2 | n_mn1 | n_mn0);
-                ml[7] = n_mn3;
-                ml[8] = all_ones;
-
-                Word mg[9];
-                mg[0] = all_ones;
-                mg[1] = mx3 | mx2 | mx1 | mx0;
-                mg[2] = mx3 | mx2 | mx1;
-                mg[3] = mx3 | mx2 | (mx1 & mx0);
-                mg[4] = mx3 | mx2;
-                mg[5] = mx3 | (mx2 & (mx1 | mx0));
-                mg[6] = mx3 | (mx2 & mx1);
-                mg[7] = mx3 | (mx2 & mx1 & mx0);
-                mg[8] = mx3;
-
-                auto eval_iv = [&](const std::array<RuleInterval, 5>& iv, uint8_t n) -> Word {
-                    Word res = Traits::zero();
-                    for (uint8_t i = 0; i < n; ++i) {
-                        res |= mg[iv[i].lo] & ml[iv[i].hi];
+                Word om1 = Traits::zero(), om0 = Traits::zero();
+                if (has_splits && Traits::popcnt(h) <= 6) {
+                    // A short wavefront only needs one table entry per
+                    // active column, independent of the number of splits.
+                    Word todo = h;
+                    while (Traits::any(todo)) {
+                        const int col = Traits::ctz(todo);
+                        Traits::clear_bit(todo, col);
+                        const unsigned m1 = extract_9bits<N>(sc_cur_m1.data(), r, col);
+                        const unsigned m0 = extract_9bits<N>(sc_cur_m0.data(), r, col);
+                        const uint64_t ac = tri_ac[(m1 << 9) | m0];
+                        if (ac & 1u) Traits::set_bit(om1, col);
+                        if (ac & 2u) Traits::set_bit(om0, col);
                     }
-                    return res;
-                };
+                } else {
+                    Word mn3, mn2, mn1, mn0;
+                    Word mx3, mx2, mx1, mx0;
+                    sum8_cached(k_h1, k_h0, sc_cur_k1.data(), r, mn3, mn2, mn1, mn0);
+                    sum8_cached(m_h1, m_h0, sc_cur_m1.data(), r, mx3, mx2, mx1, mx0);
 
-                Word can_b1 = eval_iv(accel.iv_b1, accel.n_b1);
-                Word can_b0 = eval_iv(accel.iv_b0, accel.n_b0);
-                Word can_s1 = eval_iv(accel.iv_s1, accel.n_s1);
-                Word can_s0 = eval_iv(accel.iv_s0, accel.n_s0);
+                    Word n_mn3 = ~mn3, n_mn2 = ~mn2, n_mn1 = ~mn1, n_mn0 = ~mn0;
+                    Word ml[9];
+                    ml[0] = n_mn3 & n_mn2 & n_mn1 & n_mn0;
+                    ml[1] = n_mn3 & n_mn2 & n_mn1;
+                    ml[2] = n_mn3 & n_mn2 & (n_mn1 | n_mn0);
+                    ml[3] = n_mn3 & n_mn2;
+                    ml[4] = n_mn3 & (n_mn2 | (n_mn1 & n_mn0));
+                    ml[5] = n_mn3 & (n_mn2 | n_mn1);
+                    ml[6] = n_mn3 & (n_mn2 | n_mn1 | n_mn0);
+                    ml[7] = n_mn3;
+                    ml[8] = all_ones;
 
-                if (has_splits) {
-                    const auto* gptr = accel.groups.data();
-                    const size_t ng = accel.groups.size();
-                    if (ng == 1) {
-                        const auto& g = gptr[0];
-                        Word in_k = mg[g.k] & ml[g.k];
-                        Word active_c = (g.center == 0) ? sc_cur_m0[r] : sc_cur_m1[r];
-                        Word grp_h = h & in_k & active_c;
-                        Word cur_can1 = (g.center == 0) ? can_b1 : can_s1;
-                        Word cur_can0 = (g.center == 0) ? can_b0 : can_s0;
-                        Word need_min = grp_h & ~(g.minority_is_1 ? cur_can1 : cur_can0);
-                        Word need_maj = grp_h & ~(g.minority_is_1 ? cur_can0 : cur_can1);
-                        Word need_any = need_min | need_maj;
-                        if (Traits::any(need_any)) {
-                            eval_split_one_group(r, g, ml, mg, in_k, need_any, need_maj, can_b1, can_b0, can_s1, can_s0);
+                    Word mg[9];
+                    mg[0] = all_ones;
+                    mg[1] = mx3 | mx2 | mx1 | mx0;
+                    mg[2] = mx3 | mx2 | mx1;
+                    mg[3] = mx3 | mx2 | (mx1 & mx0);
+                    mg[4] = mx3 | mx2;
+                    mg[5] = mx3 | (mx2 & (mx1 | mx0));
+                    mg[6] = mx3 | (mx2 & mx1);
+                    mg[7] = mx3 | (mx2 & mx1 & mx0);
+                    mg[8] = mx3;
+
+                    auto eval_iv = [&](const std::array<RuleInterval, 5>& iv, uint8_t n) -> Word {
+                        Word res = Traits::zero();
+                        for (uint8_t i = 0; i < n; ++i) {
+                            res |= mg[iv[i].lo] & ml[iv[i].hi];
                         }
-                    } else {
-                        bool any_need = false;
-                        for (size_t gi = 0; gi < ng; ++gi) {
-                            const auto& g = gptr[gi];
+                        return res;
+                    };
+
+                    Word can_b1 = eval_iv(accel.iv_b1, accel.n_b1);
+                    Word can_b0 = eval_iv(accel.iv_b0, accel.n_b0);
+                    Word can_s1 = eval_iv(accel.iv_s1, accel.n_s1);
+                    Word can_s0 = eval_iv(accel.iv_s0, accel.n_s0);
+
+                    if (has_splits) {
+                        const auto* gptr = accel.groups.data();
+                        const size_t ng = accel.groups.size();
+                        if (ng == 1) {
+                            const auto& g = gptr[0];
                             Word in_k = mg[g.k] & ml[g.k];
                             Word active_c = (g.center == 0) ? sc_cur_m0[r] : sc_cur_m1[r];
                             Word grp_h = h & in_k & active_c;
                             Word cur_can1 = (g.center == 0) ? can_b1 : can_s1;
                             Word cur_can0 = (g.center == 0) ? can_b0 : can_s0;
-                            Word need = grp_h & (~cur_can1 | ~cur_can0);
-                            if (Traits::any(need)) {
-                                any_need = true;
-                                break;
+                            Word need_min = grp_h & ~(g.minority_is_1 ? cur_can1 : cur_can0);
+                            Word need_maj = grp_h & ~(g.minority_is_1 ? cur_can0 : cur_can1);
+                            Word need_any = need_min | need_maj;
+                            if (Traits::any(need_any)) {
+                                eval_split_one_group(r, g, ml, mg, in_k, need_any, need_maj, can_b1, can_b0, can_s1, can_s0);
+                            }
+                        } else {
+                            bool any_need = false;
+                            for (size_t gi = 0; gi < ng; ++gi) {
+                                const auto& g = gptr[gi];
+                                Word in_k = mg[g.k] & ml[g.k];
+                                Word active_c = (g.center == 0) ? sc_cur_m0[r] : sc_cur_m1[r];
+                                Word grp_h = h & in_k & active_c;
+                                Word cur_can1 = (g.center == 0) ? can_b1 : can_s1;
+                                Word cur_can0 = (g.center == 0) ? can_b0 : can_s0;
+                                Word need = grp_h & (~cur_can1 | ~cur_can0);
+                                if (Traits::any(need)) {
+                                    any_need = true;
+                                    break;
+                                }
+                            }
+                            if (any_need) {
+                                eval_split_groups_row(r, ml, mg, h, can_b1, can_b0, can_s1, can_s0);
                             }
                         }
-                        if (any_need) {
-                            eval_split_groups_row(r, ml, mg, h, can_b1, can_b0, can_s1, can_s0);
-                        }
                     }
-                }
 
-                Word om1 = ((sc_cur_m0[r] & can_b1) | (sc_cur_m1[r] & can_s1)) & h;
-                Word om0 = ((sc_cur_m0[r] & can_b0) | (sc_cur_m1[r] & can_s0)) & h;
+                    om1 = ((sc_cur_m0[r] & can_b1) | (sc_cur_m1[r] & can_s1)) & h;
+                    om0 = ((sc_cur_m0[r] & can_b0) | (sc_cur_m1[r] & can_s0)) & h;
 
-                if (has_tri_fb) {
-                    eval_tri_fallback_row(r, ml, mg, h, tri_ac, om1, om0);
+                    if (has_tri_fb) {
+                        eval_tri_fallback_row(r, ml, mg, h, tri_ac, om1, om0);
+                    }
                 }
 
                 Word confl = (~(om1 | om0)) & h;
