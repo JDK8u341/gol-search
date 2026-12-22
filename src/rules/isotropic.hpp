@@ -24,6 +24,7 @@ struct OrbitTable {
     Entry two_i, four_q;
     bool life_patch;
     bool parity_orbits;
+    bool sparse_orbits;
 };
 
 // In cyclic order a quartet has six classes: 0, 1, 2 adjacent, 3, 4 and
@@ -104,6 +105,36 @@ GOLX_HD inline Word eval_parity_orbits(const OrbitTable& table, Word se, Word s,
         corners.select(value(44), value(45), value(46), zero, zero, value(50)));
 }
 
+// A smaller family has nonzero output only at counts 2, 3, 4 and
+// 8. Count two distinguishes adjacent edges. At three, a mixed
+// triple is exceptional when the pair is opposite or touches the
+// singleton once. The four-cell cases below share one output.
+// Each class still has independent birth and survival bits.
+template<class Word>
+GOLX_HD inline Word eval_sparse_orbits(const OrbitTable& table, Word se, Word s, Word sw,
+                                      Word e, Word w, Word ne, Word n, Word nw, Word c) {
+    const Quartet<Word> edges(n, e, s, w), corners(ne, se, sw, nw);
+    const Word e0 = ~(n | e | s | w);
+    const Word c0 = ~(ne | se | sw | nw);
+    const Word e1 = edges.odd & ~edges.many;
+    const Word c1 = corners.odd & ~corners.many;
+    const Word e3 = edges.odd & edges.many;
+    const Word c3 = corners.odd & corners.many;
+    const Word ea = edges.adjacent, ca = corners.adjacent;
+    const Word eo = edges.opposite & ~(edges.odd | ea);
+    const Word co = corners.opposite & ~(corners.odd | ca);
+    const Word parity = ((n ^ e) & ne) ^ ((e ^ s) & se) ^ ((s ^ w) & sw) ^ ((w ^ n) & nw);
+    const Word two = (e0 & (ca | co)) | (e1 & c1) | (eo & c0);
+    const Word mixed = (ea & c1) | (ca & e1);
+    const Word three = (e0 & c3) | (c0 & e3) | (mixed & ~parity);
+    const Word special = (eo & c1) | (co & e1) | (mixed & parity);
+    const Word c4 = ne & se & sw & nw;
+    const Word four = (e0 & c4) | (e1 & c3 & parity) | (eo & ca) | (e3 & c1);
+    return (two & table.values[2].apply(c)) | (ea & c0 & table.values[16].apply(c)) |
+           (three & table.values[3].apply(c)) | (special & table.values[15].apply(c)) |
+           (four & table.values[4].apply(c)) | (c4 & n & e & s & w & table.values[42].apply(c));
+}
+
 // An inexpensive correction for rules differing from Life only at 2i
 // (two opposite edges) and/or 4q (two opposite corners plus two adjacent
 // edges meeting at one of the live corners). Supports both centre states.
@@ -139,6 +170,7 @@ inline bool build_orbits(OrbitTable& table, Lookup lut) {
     table.four_q = table.values[27];
     table.life_patch = true;
     table.parity_orbits = true;
+    table.sparse_orbits = true;
     // Only select a circuit after checking the entire rule, including MAP
     // inputs and centre bit, without consulting a name or a heuristic.
     for (unsigned i = 0; i < 16; ++i) {
@@ -150,6 +182,10 @@ inline bool build_orbits(OrbitTable& table, Lookup lut) {
         if (table.parity_orbits &&
             word != eval_parity_orbits(table, se, s, sw, e, w, ne, n, nw, c)) {
             table.parity_orbits = false;
+        }
+        if (table.sparse_orbits &&
+            word != eval_sparse_orbits(table, se, s, sw, e, w, ne, n, nw, c)) {
+            table.sparse_orbits = false;
         }
         const uint32_t corrected = word ^ life_correction(table, se, s, sw, e, w, ne, n, nw, c);
         for (unsigned bit = 0; bit < 32; ++bit) {

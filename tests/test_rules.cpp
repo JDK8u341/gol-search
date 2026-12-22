@@ -286,11 +286,13 @@ void test_compiled_kernels_all_512() {
 
 void test_orbit_circuits() {
     using namespace golx;
-    for (const char* name : {"B2e3-jnqr8/S234cijrty", "B3/S2-i34q", "B01c/S23-a5"}) {
+    for (const char* name : {"B2e3-jnqr8/S234cijrty", "B3/S2-i34q", "B01c/S23-a5", "B2-a3/S12"}) {
         const auto rule = parse_rule(name);
         detail::OrbitTable table{};
         CHECK(detail::build_orbits(table, [&](unsigned i) { return rule.lut[i]; }));
-        CHECK(table.parity_orbits == (std::string(name) == "B2e3-jnqr8/S234cijrty"));
+        CHECK(table.parity_orbits == (std::string(name) == "B2e3-jnqr8/S234cijrty" ||
+                                      std::string(name) == "B2-a3/S12"));
+        CHECK(table.sparse_orbits == (std::string(name) == "B2e3-jnqr8/S234cijrty"));
         CHECK(table.life_patch == (std::string(name) == "B3/S2-i34q"));
         for (unsigned mask = 0; mask < 512; ++mask) {
             auto eval = [&](auto circuit) {
@@ -300,6 +302,7 @@ void test_orbit_circuits() {
             };
             uint64_t expected = uint64_t(0) - rule.lut[mask];
             CHECK(eval(detail::eval_orbits<uint64_t>) == expected);
+            if (table.sparse_orbits) CHECK(eval(detail::eval_sparse_orbits<uint64_t>) == expected);
             if (table.parity_orbits) CHECK(eval(detail::eval_parity_orbits<uint64_t>) == expected);
             if (table.life_patch) {
                 const int n = std::popcount(mask & 255u);
