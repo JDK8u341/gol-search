@@ -102,6 +102,28 @@ void consider_strips(const uint8_t* strips, int width, int count, std::string& b
     }
 }
 
+// Most isolated components fit in one tile. Cache both coordinate
+// contributions, independent of the rule and of the allowed transforms.
+struct CoordinateHashes {
+    struct Pair { uint64_t primary, secondary; };
+    Pair at[64][64];
+
+    CoordinateHashes() {
+        for (uint64_t y = 0; y < 64; ++y) {
+            for (uint64_t x = 0; x < 64; ++x) {
+                const uint64_t coord = (y << 20) | x;
+                at[y][x] = {splitmix64(coord), splitmix64_alt(coord)};
+            }
+        }
+    }
+};
+
+const CoordinateHashes& coordinate_hashes() {
+    static const CoordinateHashes hashes;
+    return hashes;
+}
+
+template<bool Both = true>
 void compute_canon_hashes(const Pattern2D& pat,
                           const RuleSymmetry& sym,
                           uint64_t& out_h1,
@@ -133,25 +155,39 @@ void compute_canon_hashes(const Pattern2D& pat,
     uint64_t sum1[8] = {};
     uint64_t sum2[8] = {};
 
-    for (const auto& cell : pat.cells) {
-        const int x = cell.first - min_x;
-        const int y = cell.second - min_y;
+    const auto& hashes = coordinate_hashes();
+    auto accumulate = [&]<bool Small>(uint8_t mask) {
+        for (const auto& cell : pat.cells) {
+            const int x = cell.first - min_x;
+            const int y = cell.second - min_y;
 
-        auto acc = [&](int t, int xt, int yt) {
-            const uint64_t coord = (static_cast<uint64_t>(static_cast<uint32_t>(yt)) << 20) |
-                                   static_cast<uint64_t>(static_cast<uint32_t>(xt));
-            sum1[t] += splitmix64(coord);
-            sum2[t] += splitmix64_alt(coord);
-        };
+            auto acc = [&](int t, int xt, int yt) {
+                if constexpr (Small) {
+                    const auto& pair = hashes.at[yt][xt];
+                    sum1[t] += pair.primary;
+                    if constexpr (Both) sum2[t] += pair.secondary;
+                } else {
+                    const uint64_t coord = (uint64_t(uint32_t(yt)) << 20) | uint32_t(xt);
+                    sum1[t] += splitmix64(coord);
+                    if constexpr (Both) sum2[t] += splitmix64_alt(coord);
+                }
+            };
 
-        if (d8_mask & (1u << 0)) acc(0, x, y);
-        if (d8_mask & (1u << 1)) acc(1, W - 1 - x, y);
-        if (d8_mask & (1u << 2)) acc(2, x, H - 1 - y);
-        if (d8_mask & (1u << 3)) acc(3, W - 1 - x, H - 1 - y);
-        if (d8_mask & (1u << 4)) acc(4, y, x);
-        if (d8_mask & (1u << 5)) acc(5, y, W - 1 - x);
-        if (d8_mask & (1u << 6)) acc(6, H - 1 - y, x);
-        if (d8_mask & (1u << 7)) acc(7, H - 1 - y, W - 1 - x);
+            if (mask & (1u << 0)) acc(0, x, y);
+            if (mask & (1u << 1)) acc(1, W - 1 - x, y);
+            if (mask & (1u << 2)) acc(2, x, H - 1 - y);
+            if (mask & (1u << 3)) acc(3, W - 1 - x, H - 1 - y);
+            if (mask & (1u << 4)) acc(4, y, x);
+            if (mask & (1u << 5)) acc(5, y, W - 1 - x);
+            if (mask & (1u << 6)) acc(6, H - 1 - y, x);
+            if (mask & (1u << 7)) acc(7, H - 1 - y, W - 1 - x);
+        }
+    };
+    if (int64_t(max_x) - min_x < 64 && int64_t(max_y) - min_y < 64) {
+        if (d8_mask == 0xff) accumulate.template operator()<true>(0xff);
+        else accumulate.template operator()<true>(d8_mask);
+    } else {
+        accumulate.template operator()<false>(d8_mask);
     }
 
     uint64_t best_h1 = std::numeric_limits<uint64_t>::max();
@@ -165,7 +201,7 @@ void compute_canon_hashes(const Pattern2D& pat,
                               (static_cast<uint64_t>(nh) << 16) ^
                               static_cast<uint64_t>(pop);
         const uint64_t h1 = splitmix64(sum1[t] ^ splitmix64(meta));
-        const uint64_t h2 = splitmix64_alt(sum2[t] ^ splitmix64_alt(meta));
+        const uint64_t h2 = Both ? splitmix64_alt(sum2[t] ^ splitmix64_alt(meta)) : 0;
         if (h1 < best_h1 || (h1 == best_h1 && h2 < best_h2)) {
             best_h1 = h1;
             best_h2 = h2;
@@ -230,6 +266,12 @@ std::optional<std::string> short_cycle(const Pattern2D& obj, const CompiledRule&
                 best = comprep(best, encode_wechsler(p, rule.spec().sym));
             }
             return periodic_code(t, false, best);
+        }
+        // An exact stationary cycle entered after phase zero excludes
+        // any later return to the input, even up to translation. At this
+        // point there are too few generations for a growth classification.
+        if (t > 2 && std::memcmp(boards[t], boards[t - 2], sizeof(boards[0])) == 0) {
+            return "PATHOLOGICAL";
         }
         // Restart on the unbounded grid before any cell could escape.
         uint64_t cols = 0;
@@ -448,7 +490,7 @@ FastAshCache::FastAshCache(size_t num_buckets_pow2) {
 uint64_t FastAshCache::canonical_hash(const Pattern2D& pat, const RuleSymmetry& sym) {
     uint64_t h1 = 0, h2 = 0;
     uint32_t pop = 0;
-    compute_canon_hashes(pat, sym, h1, h2, pop);
+    compute_canon_hashes<false>(pat, sym, h1, h2, pop);
     return h1;
 }
 
