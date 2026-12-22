@@ -11,6 +11,7 @@
 #include "golx/rules/rule_compiler.hpp"
 #include "golx/rules/rule_ir.hpp"
 #include "../src/rules/isotropic.hpp"
+#include "../src/engines/drifter_windows.hpp"
 
 namespace {
 
@@ -381,6 +382,10 @@ void test_tri_state_dp_and_prime_implicants() {
         const CompiledRule cr(spec);
         const TriRuleTables& tt = cr.tri_tables();
         CHECK(tt.tri_ac.size() == 262144);
+        detail::DrifterWindows windows;
+        windows.build(tt);
+        CHECK(windows.read(0, 7, 7) == detail::DrifterWindows::conflict);
+        CHECK(windows.read(7, 7, 0) == detail::DrifterWindows::conflict);
 
         // Brute-force verify all 3^9 = 19,683 valid ternary states
         for (int t = 0; t < 19683; ++t) {
@@ -401,6 +406,20 @@ void test_tri_state_dp_and_prime_implicants() {
             }
 
             uint64_t entry = tt.tri_ac[(static_cast<size_t>(may1) << 9) | may0];
+
+            // Pack the row windows directly in spatial order.
+            const int bit_order[9] = {7, 6, 5, 4, 8, 3, 2, 1, 0};
+            unsigned rows[3] = {};
+            for (int i = 0; i < 9; ++i) {
+                const unsigned bit = 1u << bit_order[i];
+                if (may1 & bit) rows[i / 3] |= 8u << (i % 3);
+                if (may0 & bit) rows[i / 3] |= 1u << (i % 3);
+            }
+            const unsigned packed = windows.read(rows[0], rows[1], rows[2]);
+            CHECK((packed & 511u) == ((entry >> 44) & may1 & may0));
+            CHECK(((packed >> 9) & 511u) == ((entry >> 53) & may1 & may0));
+            CHECK(((packed >> 18) & 1u) == ((entry >> 62) & 1u));
+            CHECK((packed >> 19) == (entry & 3u));
 
             bool can0 = false, can1 = false;
             uint16_t and1_t1 = 0x1FFu, and0_t1 = 0x1FFu;

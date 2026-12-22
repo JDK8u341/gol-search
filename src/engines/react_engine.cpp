@@ -1,6 +1,7 @@
 // Modified for Gol Desktop: opt-in progress counters.
 #include "golx/progress.hpp"
 #include "golx/engines/react_engine.hpp"
+#include "drifter_windows.hpp"
 
 #include <algorithm>
 #include <array>
@@ -885,6 +886,7 @@ struct DrifterShared {
     const CompiledRule* compiled = nullptr;
     const TriRuleTables* tri = nullptr;
     RuleAccel accel;
+    detail::DrifterWindows windows;
     DrSetup setup;
 
     std::atomic<bool> stop{false};
@@ -1204,9 +1206,15 @@ public:
         bg_prop_q.clear();
     }
 
+    unsigned read_window(const Word* may1, const Word* may0, int r, int c) const {
+        auto row = [&](int y) {
+            return (Traits::extract_3bits(may1[y], c) << 3) | Traits::extract_3bits(may0[y], c);
+        };
+        return shared.windows.read(row(r - 1), row(r), row(r + 1));
+    }
+
     bool propagate_bg() {
         if (shared.rule->kind == RuleKind::B3S23) return propagate_bg_b3s23();
-        const auto& tri_ac = shared.tri->tri_ac;
         // The background bits encode all supported inputs with output
         // equal to the centre. This is also exact for split INT counts.
         size_t qhead = 0;
@@ -1215,22 +1223,13 @@ public:
             const int r = packed >> 7, c = packed & 127;
             Traits::clear_bit(bg_prop_queued[r], c);
 
-            uint16_t m1 = extract_9bits<N>(bg_may1.data(), r, c);
-            uint16_t m0 = extract_9bits<N>(bg_may0.data(), r, c);
-            uint64_t ac = tri_ac[(static_cast<size_t>(m1) << 9) | static_cast<size_t>(m0)];
-            if ((ac >> 62) & 1ULL) {
+            const uint32_t ac = read_window(bg_may1.data(), bg_may0.data(), r, c);
+            if (ac & detail::DrifterWindows::conflict) {
                 clear_prop_queue(qhead);
                 return false;
             }
-            uint16_t fon = static_cast<uint16_t>((ac >> 44) & 0x1FFu);
-            uint16_t foff = static_cast<uint16_t>((ac >> 53) & 0x1FFu);
-            uint16_t unk = static_cast<uint16_t>(m1 & m0);
-            uint16_t force1 = static_cast<uint16_t>(fon & unk);
-            uint16_t force0 = static_cast<uint16_t>(foff & unk);
-            if (force1 & force0) {
-                clear_prop_queue(qhead);
-                return false;
-            }
+            const uint16_t force1 = ac & 511u;
+            const uint16_t force0 = (ac >> 9) & 511u;
             uint16_t forced = static_cast<uint16_t>(force1 | force0);
             while (forced) {
                 int k = std::countr_zero(forced);
@@ -2066,9 +2065,8 @@ public:
                     while (Traits::any(todo)) {
                         const int col = Traits::ctz(todo);
                         Traits::clear_bit(todo, col);
-                        const unsigned m1 = extract_9bits<N>(sc_cur_m1.data(), r, col);
-                        const unsigned m0 = extract_9bits<N>(sc_cur_m0.data(), r, col);
-                        const uint64_t ac = tri_ac[(m1 << 9) | m0];
+                        const unsigned ac = read_window(
+                            sc_cur_m1.data(), sc_cur_m0.data(), r, col) >> detail::DrifterWindows::output_shift;
                         if (ac & 1u) Traits::set_bit(om1, col);
                         if (ac & 2u) Traits::set_bit(om0, col);
                     }
@@ -3322,6 +3320,7 @@ ReactResult run_drifter_engine(const ReactConfig& cfg,
     shared.accel = build_rule_accel(*eff_rule);
     shared.setup = std::move(setup);
     shared.start_time = std::chrono::steady_clock::now();
+    if (eff_rule->kind != RuleKind::B3S23) shared.windows.build(tri);
     desktop::report("search", true);
 
     if (use_128) {
