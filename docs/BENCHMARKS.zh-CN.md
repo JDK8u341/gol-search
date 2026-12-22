@@ -112,6 +112,8 @@ python3 scripts/compare_revisions.py --before old/golx --after new/golx --backen
 python3 scripts/compare_revisions.py --before old/golx --after new/golx --backend cpu --threads 1 --warmup 1 --trials 5 --cases I1 I2 I3 I4 I5 I6 --report int.json
 ```
 
+在完整 G1–G6 命令中加入 `--require-speedups` 可检查引擎耗时目标。GPU 六项门槛依次为 5×、6×、10×、6×、15×、10×，几何平均至少 8×。CPU 要求 G1 至少 1.5×、几何平均至少 2×，其余各项耗时增加不得超过 5%。脚本要求至少 1 轮预热与 5 轮计时。性能未达标会在写完报告后返回非零退出码。结果核对失败会立即中止。独立验证、同版本 GPU 与 8 线程 CPU 的对比及长时间稳定性需要另测。
+
 #### Colab T4 上的 GPU 对照
 
 `43ba342` 与 `859ba0f`，T4、2 个 vCPU、2 线程、SM 75。下表按 5 次计时的中位数计算，六项引擎加速比的几何平均为 **4.11×**，端到端为 **3.67×**。这些数值衡量同卡新旧版本差异。进程总耗时包含启动及文件输出。

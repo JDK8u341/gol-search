@@ -111,6 +111,29 @@ def compare(name, command, args, work):
     return summary
 
 
+def check_speedups(report):
+    """Check the revision speed targets. Independent correctness tests are still required."""
+    entries = {name.split("_")[0]: case for name, case in report["cases"].items()}
+    names = [f"G{i}" for i in range(1, 7)]
+    if not all(name in entries for name in names) or report["quick"] or not report.get("warmup"):
+        raise ValueError("Speed targets require the full G1-G6 suite and a warm-up")
+    if any(len(entries[name]["trials"][side]) < 5 for name in names for side in ("before", "after")):
+        raise ValueError("Speed targets require at least five timed pairs")
+    gpu = report["backend"] == "gpu"
+    # A 5% time regression corresponds to a speedup of 1 / 1.05.
+    limits = [5, 6, 10, 6, 15, 10] if gpu else [1.5] + [1 / 1.05] * 5
+    values = [entries[name]["engine_s"]["speedup"] for name in names]
+    mean = statistics.geometric_mean(values)
+    minimum = 8 if gpu else 2
+    missed = [name for name, speed, limit in zip(names, values, limits) if speed < limit]
+    if mean < minimum:
+        missed.append("geometric mean")
+    print(f"Engine geometric mean {mean:.3f}x (target {minimum}x)")
+    if missed:
+        print("Below target for " + ", ".join(missed))
+    return not missed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--before", type=Path, required=True)
@@ -122,6 +145,8 @@ def main():
     parser.add_argument("--cases", nargs="+", choices=[f"{k}{i}" for k in "GI" for i in range(1, 7)],
                         help="Default G1 to G6. I1 to I6 exercise single-thread CPU ship and react.")
     parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--require-speedups", action="store_true",
+                        help="Check full G1-G6 revision speed targets after saving all results")
     parser.add_argument("--report", type=Path, help="Save raw timings and medians as JSON")
     args = parser.parse_args()
     if args.threads < 1 or args.trials < 1:
@@ -131,6 +156,11 @@ def main():
     include_int = any(k.startswith("I") for k in args.cases or [])
     if include_int and (args.backend != "cpu" or args.threads != 1):
         parser.error("I1 to I6 require --backend cpu --threads 1 for consistent search order")
+    if args.require_speedups:
+        if args.quick or args.warmup < 1 or args.trials < 5:
+            parser.error("--require-speedups needs full runs, --warmup >= 1 and --trials >= 5")
+        if args.cases and not all(f"G{i}" in args.cases for i in range(1, 7)):
+            parser.error("--require-speedups needs all six G cases")
     args.before = args.before.resolve(strict=True)
     args.after = args.after.resolve(strict=True)
     report = {"before": str(args.before), "after": str(args.after), "backend": args.backend,
@@ -146,6 +176,9 @@ def main():
                 report["cases"][name] = compare(name, command, args, work)
                 if args.report:
                     args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    if args.require_speedups and not check_speedups(report):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

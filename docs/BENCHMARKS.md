@@ -112,6 +112,8 @@ python3 scripts/compare_revisions.py --before old/golx --after new/golx --backen
 python3 scripts/compare_revisions.py --before old/golx --after new/golx --backend cpu --threads 1 --warmup 1 --trials 5 --cases I1 I2 I3 I4 I5 I6 --report int.json
 ```
 
+Add `--require-speedups` to a full G1–G6 command to check the engine time targets. The six GPU thresholds are 5×, 6×, 10×, 6×, 15× and 10× with an 8× geometric mean. The CPU targets are 1.5× on G1, a 2× geometric mean and at most a 5% increase in time on any other case. This option requires at least one warm-up and five timed pairs. A missed performance target returns a nonzero exit code after the report is saved. A result mismatch stops the comparison immediately. Independent validation, GPU versus eight CPU threads on the same revision, and endurance testing are separate checks.
+
 #### GPU comparison on a Colab T4
 
 `43ba342` versus `859ba0f` on a T4 with 2 vCPUs and 2 threads, SM 75. Speedups use the median of five timed runs per build. Geometric means across the six workloads were **4.11×** in the engine and **3.67×** end to end. These are same-device revision comparisons. Wall time includes process startup and file output.
