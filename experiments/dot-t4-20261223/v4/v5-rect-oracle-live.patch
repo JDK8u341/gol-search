@@ -1,0 +1,61 @@
+diff --git a/tests/resident24_batch/check_onchip.py b/tests/resident24_batch/check_onchip.py
+index 4735b83..0293a31 100644
+--- a/tests/resident24_batch/check_onchip.py
++++ b/tests/resident24_batch/check_onchip.py
+@@ -25,3 +25,14 @@ kit=Path(shutil.which(nvcc) or nvcc).resolve().parent.parent; ld=['-L'+str(x) fo
+ exe=out/'synthetic';subprocess.run([nvcc,*ld,'-O3','-std=c++17','-arch=sm_75',src/'test_resident.cu','-o',exe],check=True)
+ if not compile_only:subprocess.run([exe],check=True)
+ subprocess.run([sys.executable,src/'check_actual_gpu.py',tree,out/'real',sys.argv[5],nvcc]+(['--compile-only'] if compile_only else []),check=True)
++
++if '--rect' in sys.argv and not compile_only:
++    import re
++    result=(out/'real'/'result.txt').read_text()
++    matches=re.findall(r'^GOLX_RECT_ORACLE dense_waves=(\d+) epochs=(\d+) capacity=(\d+) guard=(\d+) endpoints=(\d+) cross=(\d+) submitted=(\d+) first_positive=(\d+)$',result,re.M)
++    if not matches:raise RuntimeError('missing live CUDA counter observations')
++    dense,epochs,capacity,guard,checked,cross,submitted,_=map(int,matches[-1])
++    native=sum(map(int,re.findall(r'GOLX_R24_DEVICE waves_checked=(\d+)',result)))
++    print(f'GOLX_RECT_ORACLE dense_waves={dense} epochs={epochs} capacity={capacity} guard={guard} endpoints={checked} cross={cross} submitted={submitted}',flush=True)
++    if not (dense>0 and epochs>0 and checked>0 and checked==native and cross>0 and submitted>checked):
++        raise RuntimeError('actual native endpoints did not demonstrate a positive dense CUDA path; no score')
+diff --git a/tests/resident24_batch/device_rect_compare.cu b/tests/resident24_batch/device_rect_compare.cu
+index 31f0a46..62bc935 100644
+--- a/tests/resident24_batch/device_rect_compare.cu
++++ b/tests/resident24_batch/device_rect_compare.cu
+@@ -21,9 +21,13 @@ static bool compatible(const r24::State<384>&a,const r24::State<384>&b){
+ extern "C" int compare_wave_batch(const r24::State<r24::cap>* inputs,const r24::State<r24::cap>* expected,int n,int *capacity) {
+     using R = r24::State<r24::cap>;
+     struct Bench {R*dev=nullptr;r24::Work*work=nullptr;int* done=nullptr,*lim=nullptr;unsigned long long*rc=nullptr;std::vector<R> host=std::vector<R>(16),input=std::vector<R>(16);
+-        ~Bench(){unsigned long long x[4]{};if(rc&&cudaMemcpy(x,rc,sizeof(x),cudaMemcpyDeviceToHost)==cudaSuccess){
+-            std::fprintf(stderr,"GOLX_RECT_ORACLE dense_waves=%llu epochs=%llu capacity=%llu guard=%llu\n",x[0],x[1],x[2],x[3]);
+-            if(!x[0])std::abort();}cudaFree(rc);cudaFree(lim);cudaFree(dev);cudaFree(work);cudaFree(done);}
++        unsigned long long observed[4]{},endpoints=0,cross=0,submitted=0,batches=0;
++        ~Bench(){
++            // No CUDA calls here: function-local static teardown can run after
++            // cudart has already dismantled this process' selected context.
++            if(batches)std::fprintf(stderr,"GOLX_RECT_ORACLE_FINAL dense_waves=%llu epochs=%llu capacity=%llu guard=%llu endpoints=%llu cross=%llu submitted=%llu\n",
++                 observed[0],observed[1],observed[2],observed[3],endpoints,cross,submitted);
++        }
+     };
+     static Bench b;
+     if(n<1||n>16)return -1;
+@@ -47,5 +51,19 @@ extern "C" int compare_wave_batch(const r24::State<r24::cap>* inputs,const r24::
+             if(std::memcmp(u.row,v.row,sizeof(u.row)))fail(j,"32 current+halo rows");
+             if(std::memcmp(u.prev,v.prev,sizeof(u.prev)))fail(j,"24 previous core rows");
+         }++accepted;
+-    }return accepted;
++    }
++    // Synchronous after this batch's verified D2H data; fail on any CUDA error.
++    // This executable is correctness-only, never used for a benchmark timing.
++    unsigned long long live[4];
++    check(cudaMemcpy(live,b.rc,sizeof(live),cudaMemcpyDeviceToHost),"live dense counters");
++    const bool first_positive=!b.observed[0]&&live[0];
++    for(int k=0;k<4;++k){if(live[k]<b.observed[k])std::abort();b.observed[k]=live[k];}
++    b.endpoints+=accepted;++b.batches;for(int i=0;i<n;++i){b.cross+=limits[i]>1;b.submitted+=limits[i];}
++    if(live[0]>b.submitted || live[1]>b.submitted)std::abort();
++    // Print every successful batch, making the final endpoint count independent
++    // of both static destructors and the last batch's length. The wrapper
++    // summarizes only the final record and retains the complete diagnostic log.
++    std::fprintf(stderr,"GOLX_RECT_ORACLE dense_waves=%llu epochs=%llu capacity=%llu guard=%llu endpoints=%llu cross=%llu submitted=%llu first_positive=%d\n",
++        live[0],live[1],live[2],live[3],b.endpoints,b.cross,b.submitted,int(first_positive));
++    return accepted;
+ }
