@@ -1,0 +1,564 @@
+diff --git a/tests/resident24/check_actual_gpu.py b/tests/resident24/check_actual_gpu.py
+new file mode 100644
+index 0000000..97c2cee
+--- /dev/null
++++ b/tests/resident24/check_actual_gpu.py
+@@ -0,0 +1,54 @@
++"""Differential test for actual T4: build against the existing selected source+CUDA build, replay the captured CPU handoffs and compare all GPU tile/control fields with original AVX at *every* full native wave.
++Usage python tests/resident24/check_actual_gpu.py TREE OUT handoff.gz [nvcc]
++Bench time is deliberately not measured. Original checkout is untouched.
++"""
++from pathlib import Path
++import gzip,os,re,shlex,subprocess,sys
++base=Path(__file__).resolve().parent;tree=Path(sys.argv[1]).resolve();out=Path(sys.argv[2]).resolve();out.mkdir(exist_ok=True,parents=True)
++inp=Path(sys.argv[3]);raw=inp.read_bytes();f=out/'record.bin';f.write_bytes(gzip.decompress(raw) if raw[:2]==b'\x1f\x8b' else raw)
++nvcc=sys.argv[4] if len(sys.argv)>4 else 'nvcc'
++b=tree/'build' if (tree/'build'/'CMakeFiles/golx.dir/link.txt').exists() else tree/'build-cpu'
++s='#include "state24.hpp"\n#include <cstdio>\nextern "C" int compare_wave_batch(const r24::State<384>*,const r24::State<384>*,int,int*);\n'+(tree/'src/engines/soup_engine.cpp').read_text()
++pos=s.index('struct WorkerContext {')+len('struct WorkerContext {')
++s=s[:pos]+r"""
++    using OracleState=r24::State<384>;
++    std::unique_ptr<OracleState[]> before, expected;
++    int batch=0;bool fits=false;unsigned long long gpu_matches=0,in_capacity=0,wave_tiles=0;int device_capacity=0;
++    void snapshot(OracleState&r,const FastSparseGrid24&g,bool after){
++        const auto&active=after ? g.next_active_tiles:g.active_tiles;
++        r.overflow=false;r.nt=int(g.tiles.size());r.na=int(active.size());r.nn=0;r.ne=after?int(eval24_tids.size()):0;
++        r.live=g.live_pop;r.last_b4=g.last_b4;r.last_odd=g.last_stab_odd;
++        for(int i=0;i<r.nt;++i){const auto&a=g.tiles[i];auto&v=r.t[i];v.x=a.tx;v.y=a.ty;v.pop=a.pop;v.nz=a.nbr_nz_mask;v.rim=a.rim_wm;v.dirty=a.dirty_mask;v.active=a.active;v.queued=a.queued;v.prev_nz=a.r1_nz;
++            std::copy_n(a.nbr,8,v.nbr);std::copy_n(a.row,32,v.row);std::copy_n(a.r1+4,24,v.prev);}
++        std::copy(active.begin(),active.end(),r.active);if(after)std::copy(eval24_tids.begin(),eval24_tids.end(),r.eval);
++    }
++    void begin_wave_oracle(const FastSparseGrid24&g){
++        if(!before){before=std::make_unique<OracleState[]>(16);expected=std::make_unique<OracleState[]>(16);}
++        fits=g.tiles.size()<=384&&g.active_tiles.size()<=192;if(fits)snapshot(before[batch],g,false);else ++in_capacity;
++    }
++    void flush_wave_oracle(){if(batch){gpu_matches+=compare_wave_batch(before.get(),expected.get(),batch,&device_capacity);batch=0;}}
++    void end_wave_oracle(const FastSparseGrid24&g){
++        if(!fits)return;if(g.tiles.size()>384||g.next_active_tiles.size()>384||eval24_tids.size()>384){++in_capacity;return;}
++        snapshot(expected[batch],g,true);wave_tiles+=eval24_tids.size();if(++batch==16)flush_wave_oracle();
++    }
++    ~WorkerContext(){flush_wave_oracle();std::fprintf(stderr,"GOLX_R24_DEVICE waves_checked=%llu native_tile_evals=%llu capacity_pre=%llu capacity_device=%d\n",gpu_matches,wave_tiles,in_capacity,device_capacity);}
++"""+s[pos:]
++k=s.index('inline void step4_grid24_avx512_impl(FastSparseGrid24& g) {')+len('inline void step4_grid24_avx512_impl(FastSparseGrid24& g) {')
++s=s[:k]+'\n        begin_wave_oracle(g);'+s[k:];k=s.index('\n    }\n\n    __attribute__((target("avx2,popcnt")))',k);s=s[:k]+'\n        end_wave_oracle(g);'+s[k:]
++cpp=out/'host.cpp';cpp.write_text(s);obj=out/'host.o';app=out/'replay.o';dev=out/'device.o';exe=out/'r24-diff-device'
++flags=(b/'CMakeFiles/golx_lib.dir/flags.make').read_text()
++cfg=sum((shlex.split(m[1]) if(m:=re.search('^'+key+r' = ?(.*)$',flags,re.M)) else [] for key in ('CXX_DEFINES','CXX_INCLUDES','CXX_FLAGS')),[])
++link=shlex.split((b/'CMakeFiles/golx.dir/link.txt').read_text());link=[v for v in link if not v.startswith('-Wl,--dependency-file=')]
++for cc,o in [(cpp,obj),(base/'replay.cpp',app)]:
++    subprocess.run([link[0],*cfg,'-DGOLX_HAS_CUDA=1','-I'+str(base),'-I'+str(tree/'src/engines'),'-c',cc,'-o',o],cwd=b,check=True)
++subprocess.run([nvcc,'-O3','-std=c++17','-arch=sm_75','-c',base/'device_wave_compare.cu','-o',dev],check=True)
++cli=next(a for a in link if 'src/cli/main.cpp.o' in a);link[link.index(cli):link.index(cli)+1]=[str(app),str(obj),str(dev)]
++link[link.index('-o')+1]=str(exe)
++if not any('cudart' in arg for arg in link):
++    from shutil import which
++    kit=Path(which(nvcc) or nvcc).resolve().parent.parent; link.extend(['-L'+str(kit/'lib64'),'-L'+str(kit/'lib'),'-L'+str(kit/'targets/x86_64-linux/lib'),'-lcudart','-pthread','-ldl'])
++subprocess.run(link,cwd=b,check=True)
++if '--compile-only' in sys.argv[5:]:print('Linked full NVIDIA-vs-AVX oracle.');sys.exit(0)
++log=subprocess.run([exe,str(f),'1'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,check=True);(out/'result.txt').write_text(log.stdout)
++print('\n'.join(l for l in log.stdout.splitlines() if l.startswith(('GOLX_R24_DEVICE','CPU replay'))))
++m=re.search(r'GOLX_R24_DEVICE waves_checked=(\d+)',log.stdout);assert m and int(m[1])>0, 'no CUDA-vs-native AVX512 comparisons'
+diff --git a/tests/resident24/check_native.py b/tests/resident24/check_native.py
+new file mode 100644
+index 0000000..8a77c3b
+--- /dev/null
++++ b/tests/resident24/check_native.py
+@@ -0,0 +1,57 @@
++"""Offline Dot CPU differential of resident 24x24 *internal controller state* at each wave."""
++from pathlib import Path
++import re,subprocess,shlex,sys
++here=Path(__file__).resolve().parent; tree=Path(sys.argv[1]).resolve();out=Path(sys.argv[2]).resolve();out.mkdir(exist_ok=True,parents=True)
++s='#include "state24.hpp"\n#include <cstdio>\n'+(tree/'src/engines/soup_engine.cpp').read_text()
++pos=s.index('struct WorkerContext {')+len('struct WorkerContext {')
++s=s[:pos]+r"""
++    using RefR = r24::State<768>;
++    std::unique_ptr<RefR> ref_resident;
++    std::unique_ptr<r24::Update[]> ref_scratch;
++    unsigned long long waves{},caps{},tcnt{};
++    bool bad=false;
++    void r24_begin(FastSparseGrid24& g){
++        bad=false;if(g.tiles.size()>768){bad=true;++caps;return;}
++        if(!ref_resident) {ref_resident=std::make_unique<RefR>();ref_scratch=std::make_unique<r24::Update[]>(768);}
++        auto& r=*ref_resident;r.overflow=false;r.nt=g.tiles.size();r.na=g.active_tiles.size();r.live=g.live_pop;r.last_b4=g.last_b4;r.last_odd=g.last_stab_odd;
++        for(int i=0;i<r.nt;++i){const auto&a=g.tiles[i];auto& v=r.t[i];v.x=a.tx;v.y=a.ty;v.pop=a.pop;v.nz=a.nbr_nz_mask;v.rim=a.rim_wm;v.dirty=a.dirty_mask;v.active=a.active;v.queued=a.queued;v.prev_nz=a.r1_nz;
++            std::copy_n(a.nbr,8,v.nbr);std::copy_n(a.row,32,v.row);std::copy_n(a.r1+4,24,v.prev);}
++        std::copy(g.active_tiles.begin(),g.active_tiles.end(),r.active);
++        if(!r24::cpu_wave(r,ref_scratch.get())){bad=true;++caps;return;}++waves;tcnt+=r.ne;
++    }
++    void r24_end(FastSparseGrid24& g){
++        if(bad)return;
++        auto& r=*ref_resident;
++        auto fail=[&](int i,const char *why){std::fprintf(stderr,"R24DIVERGE seed=%llu gen=%d tile=%d field=%s\n",(unsigned long long)g.soup_idx,g.total_gen(),i,why);std::abort();};
++        if(r.nt!=int(g.tiles.size())) fail(-1,"allocated");
++        if(r.ne!=int(eval24_tids.size()))fail(-1,"eval count");
++        for(int i=0;i<r.ne;++i)if(r.eval[i]!=eval24_tids[i])fail(-1,"eval order");
++        if(r.na!=int(g.next_active_tiles.size()))fail(-1,"active-size");
++        if(r.live!=g.live_pop||r.last_b4!=g.last_b4||r.last_odd!=g.last_stab_odd)fail(-1,"population/phase");
++        for(int i=0;i<r.na;++i)if(r.active[i]!=g.next_active_tiles[i])fail(i,"active-order");
++        for(int i=0;i<r.nt;++i){const auto&a=g.tiles[i];auto&v=r.t[i];
++            if(v.x!=a.tx||v.y!=a.ty||v.pop!=a.pop||v.nz!=a.nbr_nz_mask||v.rim!=a.rim_wm||v.dirty!=a.dirty_mask||v.active!=a.active||v.queued!=a.queued||v.prev_nz!=a.r1_nz){std::fprintf(stderr,"native %d,%d p%u nz%u rim%u dirty%u active%d q%d pz%d vs ref %d,%d p%u nz%u rim%u dirty%u active%d q%d pz%d\n",a.tx,a.ty,a.pop,a.nbr_nz_mask,a.rim_wm,a.dirty_mask,a.active,a.queued,a.r1_nz,v.x,v.y,v.pop,v.nz,v.rim,v.dirty,v.active,v.queued,v.prev_nz);fail(i,"meta");}
++            if(std::memcmp(a.nbr,v.nbr,sizeof(v.nbr)))fail(i,"neighbor-ids");
++            if(std::memcmp(a.row,v.row,sizeof(v.row)))fail(i,"current+halo");
++            if(std::memcmp(a.r1+4,v.prev,sizeof(v.prev)))fail(i,"preceding");
++        }
++    }
++    ~WorkerContext(){std::fprintf(stderr,"R24STATE waves=%llu exact_tiles=%llu capacity_fallbacks=%llu\n",waves,tcnt,caps);}
++"""+s[pos:]
++k=s.index('inline void step4_grid24_avx512_impl(FastSparseGrid24& g) {')+len('inline void step4_grid24_avx512_impl(FastSparseGrid24& g) {')
++s=s[:k]+'\n        r24_begin(g);'+s[k:]
++k=s.index('\n    }\n\n    __attribute__((target("avx2,popcnt")))',k)
++s=s[:k]+'\n        r24_end(g);'+s[k:]
++cpp=out/'r24diff.cpp';cpp.write_text(s);o=out/'diff.o';exe=out/'golx-diff'
++b=tree/'build-cpu' if (tree/'build-cpu').exists() else tree/'build'
++flags=(b/'CMakeFiles/golx_lib.dir/flags.make').read_text()
++cfg=sum((shlex.split(m[1]) if(m:=re.search('^'+key+r' = ?(.*)$',flags,re.M)) else [] for key in ('CXX_DEFINES','CXX_INCLUDES','CXX_FLAGS')),[])
++link=shlex.split((b/'CMakeFiles/golx.dir/link.txt').read_text());link=[v for v in link if not v.startswith('-Wl,--dependency-file=')]
++if len(sys.argv)>3:
++    cfg += ['-DGOLX_HAS_CUDA=1'];mainobj=out/'replay_main.o'
++    subprocess.run([link[0],*cfg,'-c',here/'replay.cpp','-o',mainobj],cwd=b,check=True)
++    cli=next(a for a in link if 'src/cli/main.cpp.o' in a);link[link.index(cli)]=str(mainobj)
++subprocess.run([link[0],*cfg,'-I'+str(here),'-I'+str(tree/'src/engines'),'-c',cpp,'-o',o],cwd=b,check=True);link.insert(link.index('-o'),str(o));link[link.index('-o')+1]=str(exe);subprocess.run(link,cwd=b,check=True)
++
++if len(sys.argv)>3:
++    subprocess.run([exe,sys.argv[3],'1'],check=True)
+diff --git a/tests/resident24/control24.hpp b/tests/resident24/control24.hpp
+new file mode 100644
+index 0000000..96aad7d
+--- /dev/null
++++ b/tests/resident24/control24.hpp
+@@ -0,0 +1,77 @@
++#pragma once
++#include "state24.hpp"
++#include <climits>
++#if defined(__CUDACC__)
++#define RCTL __host__ __device__ __forceinline__
++#else
++#define RCTL inline
++#endif
++namespace r24 {
++struct Track {int64_t x=0,y=0;int dx=0,dy=0,at=0;};
++struct Control {
++    int at{},limit{},count{},ray{},peel{},check{},force{};
++    int64_t hist[32]{};
++    bool peel_enabled=false,allow=false;
++};
++enum class Gate : unsigned char {run,terminal,possible_ray,possible_peel,component,capacity,tail};
++RCTL bool periodic(const Control&c){
++    if(c.count>=6){const int64_t p=c.hist[(c.count-1)&31];bool same=true;for(int k=2;k<=6;++k)same&=c.hist[(c.count-k)&31]==p;if(same)return true;}
++    if(c.count&3)return false;
++    for(int pb=2;pb<=15&&c.count>=pb+5;++pb){bool eq=true;for(int k=1;k<=4;++k)eq&=c.hist[(c.count-k)&31]==c.hist[(c.count-k-pb)&31];if(eq)return true;}return false;
++}
++RCTL bool glider_mask(unsigned m){
++    switch(m){case 0x06b:case 0x08f:case 0x11e:case 0x15a:case 0x073:case 0x0a7:case 0x12e:case 0x172:
++    case 0x09d:case 0x0e9:case 0x19c:case 0x1ca:case 0x0b5:case 0x0f1:case 0x1ac:case 0x1e2:return true;default:return false;}
++}
++RCTL bool possible_peel(const Tile&t){
++    if(t.pop!=5)return false;int lo=24,hi=-1;u32 occ=0;
++    for(int y=0;y<24;++y){u32 x=(t.row[y+4]>>4)&0xffffffu;if(x){if(hi<0)lo=y;hi=y;occ|=x;}}
++    if(hi-lo!=2||lo<1||hi>22||!occ)return false;
++#ifdef __CUDA_ARCH__
++    const int x=__ffs(occ)-1,mx=31-__clz(occ);
++#else
++    const int x=__builtin_ctz(occ),mx=31-__builtin_clz(occ);
++#endif
++    if(mx-x!=2||x<1||mx>22)return false;
++    u32 m=0;for(int i=0;i<3;++i)m|=((t.row[lo+4+i]>>(4+x))&7u)<<(3*i);
++    return glider_mask(m);
++}
++template<int C> RCTL Gate pre(const State<C>&g,const Control&c){
++    if(g.overflow)return Gate::capacity;
++    if(g.na==0||g.live==0||c.at>=c.limit)return Gate::terminal;
++    if(c.limit-c.at<4)return Gate::tail;return Gate::run;
++}
++// Called after a confirmed exact wave, including native pop_hist append. Use
++// temporaries for skipped timers: on a pause the CPU resumes *at the beginning*
++// of its original post-wave control block, with all uncompromised original timers.
++template<int C> RCTL Gate post(const State<C>&g,Control&c,const Track*tracks,int numtracks){
++    if(g.overflow)return Gate::capacity;
++    if(c.at>=c.limit)return Gate::terminal;
++    int ray=c.ray, peel=c.peel;
++    if(numtracks&&!c.allow&&c.at>=c.ray){
++        int64_t x0=INT64_MAX,y0=INT64_MAX,x1=INT64_MIN,y1=INT64_MIN;
++        for(int j=0;j<g.na;++j){const auto&t=g.t[g.active[j]];if(!t.pop)continue;
++            int64_t x=24ll*t.x,y=24ll*t.y;if(x<x0)x0=x;if(y<y0)y0=y;if(x+23>x1)x1=x+23;if(y+23>y1)y1=y+23;}
++        int budget=1000000;
++        if(x1>=x0)for(int j=0;j<numtracks;++j){
++            const auto&p=tracks[j];int64_t k=(int64_t(c.at)-p.at)>>2;
++            const int64_t px=p.x+k*p.dx,py=p.y+k*p.dy;
++            const int64_t gx=p.dx>0?px-x1:x0-(px+2),gy=p.dy>0?py-y1:y0-(py+2);
++            if(gx<8&&gy<8)return Gate::possible_ray;
++            const int64_t gap=gx>gy?gx:gy;
++            const int64_t sg=gap>8?((gap-6)/5)*4:0;if(sg<budget)budget=int(sg);
++        }
++        ray=c.at+budget;
++    }
++    if(!g.na||!g.live)return Gate::terminal;
++    if(c.peel_enabled&&c.at>=c.peel){
++        bool nonempty=false;
++        for(int j=0;j<g.na;++j){const auto&t=g.t[g.active[j]];nonempty|=t.pop!=0;if(possible_peel(t))return Gate::possible_peel;}
++        if(!nonempty)return Gate::terminal;
++        peel=c.at+32;
++    }
++    if(c.at>=c.force||(c.at>=c.check&&periodic(c))) return Gate::component;
++    c.ray=ray;c.peel=peel;return Gate::run;
++}
++} // namespace r24
++#undef RCTL
+diff --git a/tests/resident24/device_wave_compare.cu b/tests/resident24/device_wave_compare.cu
+new file mode 100644
+index 0000000..219284e
+--- /dev/null
++++ b/tests/resident24/device_wave_compare.cu
+@@ -0,0 +1,31 @@
++#include "resident_wave.cu"
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++#include <cstring>
++// Called by one CPU worker only in this differential harness.
++extern "C" int compare_wave_batch(const r24::State<r24::cap>* inputs,const r24::State<r24::cap>* expected,int n,int *capacity) {
++    using R = r24::State<r24::cap>;
++    struct Bench {R*dev=nullptr;r24::Work*work=nullptr;int* done=nullptr;std::vector<R> host=std::vector<R>(16);
++        ~Bench(){cudaFree(dev);cudaFree(work);cudaFree(done);}
++    };
++    static Bench b;
++    if(n<1||n>16)return -1;
++    auto check=[&](cudaError_t err,const char* what){if(err!=cudaSuccess){std::fprintf(stderr,"%s: %s\n",what,cudaGetErrorString(err));std::abort();}};
++    if(!b.dev){check(cudaMalloc(&b.dev,16*sizeof(R)),"states");check(cudaMalloc(&b.work,16*sizeof(r24::Work)),"scratch");check(cudaMalloc(&b.done,16*sizeof(int)),"rounds");}
++    check(cudaMemcpy(b.dev,inputs,n*sizeof(R),cudaMemcpyHostToDevice),"H2D");
++    r24::r24_test_advance<<<n,128>>>(b.dev,b.work,n,1,b.done);check(cudaGetLastError(),"advance");
++    check(cudaMemcpy(b.host.data(),b.dev,n*sizeof(R),cudaMemcpyDeviceToHost),"D2H");int counts[16];check(cudaMemcpy(counts,b.done,n*sizeof(int),cudaMemcpyDeviceToHost),"rounds read");
++    int accepted=0;
++    for(int i=0;i<n;++i){auto&a=expected[i];auto&g=b.host[i];auto fail=[&](int t,const char* name){std::fprintf(stderr,"GPU wave i=%d tid=%d mismatched %s\n",i,t,name);std::abort();};
++        if(g.overflow){++*capacity;continue;}
++        if(g.nt!=a.nt||g.na!=a.na||g.ne!=a.ne||a.live!=g.live||g.last_odd!=a.last_odd||a.last_b4!=g.last_b4||counts[i]!=1)fail(-1,"wave/phase");
++        if(std::memcmp(g.active,a.active,g.na*sizeof(*g.active)))fail(-1,"active-queue");
++        if(std::memcmp(g.eval,a.eval,g.ne*sizeof(*g.eval)))fail(-1,"eval-queue");
++        for(int j=0;j<g.nt;++j){auto&u=a.t[j];auto&v=g.t[j];if(u.x!=v.x||u.y!=v.y||u.pop!=v.pop||u.nz!=v.nz||u.dirty!=v.dirty||u.rim!=v.rim||u.active!=v.active||u.queued!=v.queued||u.prev_nz!=v.prev_nz)fail(j,"ordered tile metadata");
++            if(std::memcmp(u.nbr,v.nbr,sizeof(u.nbr)))fail(j,"8 neighbor ids");
++            if(std::memcmp(u.row,v.row,sizeof(u.row)))fail(j,"32 current+halo rows");
++            if(std::memcmp(u.prev,v.prev,sizeof(u.prev)))fail(j,"24 previous core rows");
++        }++accepted;
++    }return accepted;
++}
+diff --git a/tests/resident24/replay.cpp b/tests/resident24/replay.cpp
+new file mode 100644
+index 0000000..2a4dadc
+--- /dev/null
++++ b/tests/resident24/replay.cpp
+@@ -0,0 +1,47 @@
++// Offline CPU-only *replay* of independently exported B2 state; never GPU timing evidence.
++#include "golx/cuda/soup_cuda.hpp"
++#include "golx/engines/soup_engine.hpp"
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++namespace golx::cuda {
++static std::vector<GpuSoupCompactHeader> hs;
++static std::vector<uint64_t> data;
++static std::vector<GpuExportedShip> ships;
++bool is_cuda_available(){return true;}
++bool eval_soups_stage_a_cuda_baseline(const std::array<uint8_t,512>&,const std::vector<SoupSeed>&,int,std::vector<CudaSoupOutcome>&){return false;}
++bool screen_ash_periods_cuda(const GpuRulePlan&,int,const std::vector<const Pattern2D*>&,std::vector<uint8_t>&){return false;}
++bool eval_soups_pipeline_view_cuda(const GpuRulePlan&,const GpuSoupBatchConfig&,const GpuSoupViewCallback& cb,const GpuSoupHostSeedFn&){
++    GpuSoupChunkView v{};v.n_b2_items=hs.size();v.b2_headers=hs.data();v.b2_payload=data.data();
++    v.n_peeled_ships=ships.size();v.peeled_ships=ships.data();cb(v);return true;
++}
++void load(const char *file) {
++    std::ifstream in(file,std::ios::binary);char magic[8];
++    if(!in.read(magic,8)||std::memcmp(magic,"GLB2CA01",8))throw std::runtime_error("invalid magic");
++    while(in.peek()!=std::char_traits<char>::eof()) {
++        int32_t z[6];if(!in.read((char*)z,sizeof z))throw std::runtime_error("truncated header");
++        if(z[0]<0||z[0]>=1000000||z[4]<0||z[4]>2048||z[5]<0||z[5]>256||z[5]!=std::max(0,z[3]-z[2]+1))throw std::runtime_error("invalid header");
++        GpuSoupCompactHeader h{};h.local_idx=z[0];h.flags=GPU_SOUP_PROMOTE_CPU_256;h.gen=z[1];h.min_y=z[2];h.max_y=z[3];h.peeled_off=ships.size();h.peeled_cnt=z[4];h.payload_off=data.size()/4;
++        const size_t off=data.size();data.resize(off+8*z[5]);if(!in.read((char*)(data.data()+off),64*z[5]))throw std::runtime_error("truncated board");
++        for(int k=0;k<z[4];++k){int32_t t[7];if(!in.read((char*)t,sizeof t))throw std::runtime_error("truncated track");ships.push_back({(int16_t)t[0],(int16_t)t[1],(int8_t)t[2],(int8_t)t[3],(uint8_t)t[4],(uint8_t)t[5],t[6]});}hs.push_back(h);
++    }
++    if(hs.empty())throw std::runtime_error("empty");
++    std::sort(hs.begin(),hs.end(),[](auto a,auto b){return a.local_idx<b.local_idx;});
++}
++}
++int main(int argc,char** argv) {
++    using namespace golx;
++    if(argc<2)return 2;cuda::load(argv[1]);
++    auto spec=parse_rule("B3/S23");CompiledRule comp(spec);
++    SoupConfig cfg;cfg.threads=argc>2?atoi(argv[2]):1;cfg.soups=100000;cfg.max_gen=25000;
++    cfg.seed="gpubench_b3s23_";cfg.use_gpu=true;cfg.sample_count=100;
++    auto res=run_soup_search(cfg,spec,comp);
++    std::fprintf(stderr,"CPU replay %zu handoffs / %.6fs / %llu objects only (not benchmark)\n",cuda::hs.size(),res.elapsed_sec,(unsigned long long)res.total_objects);
++    for(auto &[k,v]:res.census)std::cout<<k<<" "<<v<<"\n";
++}
+diff --git a/tests/resident24/resident_wave.cu b/tests/resident24/resident_wave.cu
+new file mode 100644
+index 0000000..6f7ae12
+--- /dev/null
++++ b/tests/resident24/resident_wave.cu
+@@ -0,0 +1,73 @@
++#include "state24.hpp"
++#include <cuda_runtime.h>
++namespace r24 {
++constexpr int cap=384,workcap=192;
++constexpr unsigned full=0xffffffff;
++struct Work {u32 halo[workcap][32];u8 eligible[workcap];Update out[workcap];};
++__device__ __forceinline__ u32 warp_step(u32 c,int lane){u32 n=__shfl_up_sync(full,c,1),s=__shfl_down_sync(full,c,1);return life(lane?n:0,c,lane<31?s:0);}
++__device__ __forceinline__ void warp_eval(const Tile&t,Update&o,int l) {
++    u32 a=t.row[l],b=warp_step(a,l),c=warp_step(b,l),d=warp_step(c,l),e=warp_step(d,l);
++    const bool core=l>=4&&l<28;u32 mask=core?Core:0,p=core?t.prev[l-4]:0;
++    u32 d1=(b^p)&mask,d2=(c^a)&mask,d3=(d^b)&mask,d4=(e^c)&mask;
++    u32 z=d1|d2|d3|d4;d&=mask;e&=mask;if(core){o.cur[l-4]=e;o.prev[l-4]=d;}
++    u32 m=rim(z,l)|(rim(e,l)<<8)|(rim(d|e,l)<<16), pop=__popc(e);
++    #pragma unroll
++    for(int n=16;n;n>>=1){m|=__shfl_down_sync(full,m,n);pop+=__shfl_down_sync(full,pop,n);}
++    u32 f=unsigned(__any_sync(full,d1))|(unsigned(__any_sync(full,d2))<<1)|(unsigned(__any_sync(full,d3))<<2)|(unsigned(__any_sync(full,d4))<<3)|(unsigned(__any_sync(full,d))<<4);
++    if(!l){o.pop=pop;o.flags=f;o.diff_rim=m;o.cur_rim=m>>8;o.pair_rim=m>>16;}
++}
++// CPU and GPU wave operators are deliberately separate implementations. The
++// warp path never races a halo refresh write with a neighbor's core read:
++// every halo is prepared to staging before ANY cached row is updated.
++template<int C=cap>
++__device__ __forceinline__ bool block_wave(State<C>&g,Work&w) {
++    const int tid=threadIdx.x,warp=tid>>5,lane=tid&31,stride=blockDim.x>>5;
++    if(!tid){g.ne=g.nn=0;for(int j=0;j<g.na&&!g.overflow;++j){int i=g.active[j];if(g.t[i].dirty)g.wake(i);}
++        if(g.na>workcap)g.overflow=true;}
++    __syncthreads();
++    if(g.overflow)return false;
++    for(int j=warp;j<g.na;j+=stride){Tile&a=g.t[g.active[j]];u32 v=a.dirty?g.refreshed(a,lane):a.row[lane];
++        w.halo[j][lane]=v;bool any=__any_sync(full,v!=0);unsigned cnt=__popc(v);for(int k=16;k;k>>=1)cnt+=__shfl_down_sync(full,cnt,k);if(!lane)w.eligible[j]=a.pop||a.prev_nz||(a.dirty&&((a.dirty&0x18)?cnt>=3:(a.nz&&any)));}
++    __syncthreads();
++    for(int j=warp;j<g.na;j+=stride){Tile&a=g.t[g.active[j]];a.row[lane]=w.halo[j][lane];
++        if(!lane){a.dirty=0;a.queued=false;if(!w.eligible[j])a.active=false;}}
++    if(!tid)for(int j=0;j<g.na;++j)if(w.eligible[j])g.eval[g.ne++]=g.active[j];
++    __syncthreads();
++    for(int j=warp;j<g.ne;j+=stride){Tile&a=g.t[g.eval[j]];Update&o=w.out[j];warp_eval(a,o,lane);}
++    __syncthreads();
++    for(int j=warp;j<g.ne;j+=stride){const Update&o=w.out[j];if(o.flags&15u){Tile&a=g.t[g.eval[j]];
++        if(lane<24){a.row[lane+4]=(a.row[lane+4]&~Core)|o.cur[lane];a.prev[lane]=o.prev[lane];}
++        if(!lane){a.prev_nz=bool(o.flags&16u)||(j<(g.ne&~1)&&o.pop!=0u);a.rim=o.pair_rim;}}}
++    __syncthreads();
++    if(!tid){u8 f=0;for(int j=0;j<g.ne&&!g.overflow;j+=2){int i=g.eval[j],k=j+1<g.ne?int(g.eval[j+1]):-1;
++        const Update&a=w.out[j];u8 m=g.vwm(i,a),n=k<0?0:g.vwm(k,w.out[j+1]);f|=a.flags;g.commit(i,a,m);
++        if(k>=0&&!g.overflow){f|=w.out[j+1].flags;g.commit(k,w.out[j+1],n);}}
++        g.flags(f);g.na=g.nn;}
++    __syncthreads();if(g.overflow)return false;
++    for(int j=tid;j<g.na;j+=blockDim.x)g.active[j]=g.next[j];
++    __syncthreads();return true;
++}
++extern "C" __global__ void r24_test_advance(State<cap>*states,Work*works,int n,int waves,int* done) {
++    int i=blockIdx.x;if(i>=n)return;auto&g=states[i];auto&w=works[i];int j=0;
++    for(;j<waves&&g.na&&g.live;++j){if(!block_wave(g,w))break;}
++    if(!threadIdx.x)done[i]=j;
++}
++} // namespace r24
++
++#include "control24.hpp"
++namespace r24 {
++constexpr int track_cap=96;
++struct Execution { Control c{}; Track tracks[track_cap]{}; int ntracks{}; };
++struct Pause { int rounds{};Gate why=Gate::run; };
++extern "C" __global__ void r24_until_native_gate(State<cap>*states,Work*works,Execution*exec,
++                                                    int n,int cap_rounds,Pause*paused) {
++    const int i=blockIdx.x;if(i>=n)return;auto&g=states[i];auto&w=works[i];auto&e=exec[i];
++    __shared__ Gate why;int rounds=0;
++    for(;rounds<cap_rounds;){if(!threadIdx.x)why=e.ntracks>track_cap?Gate::capacity:pre(g,e.c);__syncthreads();
++        if(why!=Gate::run)break;
++        if(!block_wave(g,w)){if(!threadIdx.x)why=Gate::capacity;__syncthreads();break;}
++        if(!threadIdx.x){e.c.at+=4;e.c.hist[e.c.count++&31]=g.live;why=post(g,e.c,e.tracks,e.ntracks);}
++        ++rounds;__syncthreads();if(why!=Gate::run)break;
++    }if(!threadIdx.x)paused[i]={rounds,cap_rounds>0?why:Gate::run};
++}
++}
+diff --git a/tests/resident24/state24.hpp b/tests/resident24/state24.hpp
+new file mode 100644
+index 0000000..be8fffb
+--- /dev/null
++++ b/tests/resident24/state24.hpp
+@@ -0,0 +1,112 @@
++#pragma once
++#include <cstdint>
++#if defined(__CUDACC__)
++#define R24HD __host__ __device__ __forceinline__
++#else
++#define R24HD inline
++#endif
++namespace r24 {
++constexpr unsigned Core=0x0ffffff0u;
++using u8=uint8_t;using u16=uint16_t;using u32=uint32_t;
++struct Tile {u32 row[32]{},prev[24]{}; int x=0,y=0,nbr[8]{-1,-1,-1,-1,-1,-1,-1,-1};u16 pop{};u8 nz{},dirty=255,rim{};bool active{},queued{},prev_nz{};};
++struct Update {u32 cur[24]{},prev[24]{};u16 pop{};u8 flags{},diff_rim{},cur_rim{},pair_rim{};};
++R24HD int dx(int d){return d==0||d==3||d==5?-1:d==2||d==4||d==7?1:0;}
++R24HD int dy(int d){return d<3?-1:d>=5?1:0;}
++R24HD u8 expand_dirty(unsigned dm){
++    return ((dm&1)?0x0b:0)|((dm&2)?0x07:0)|((dm&4)?0x16:0)|((dm&8)?0x29:0)
++          |((dm&16)?0x94:0)|((dm&32)?0x68:0)|((dm&64)?0xe0:0)|((dm&128)?0xd0:0);
++}
++template<int C> struct State {
++    Tile t[C];u16 active[C]{},next[C]{},eval[C]{};
++    int nt{},na{},nn{},ne{};bool overflow{},last_odd{},last_b4{true};int64_t live{};
++    // Linear vacancy lookup only occurs on frontier growth. No hashed
++    // coordinates mean capacity failures cannot alias negative world positions.
++    R24HD int find(int x,int y)const{for(int i=0;i<nt;++i)if(t[i].x==x&&t[i].y==y)return i;return -1;}
++    R24HD int get(int x,int y){
++        int k=find(x,y);if(k>=0)return k;
++        if(nt==C){overflow=true;return -1;}
++        k=nt++;Tile &a=t[k];a=Tile{};a.x=x;a.y=y;
++        for(int d=0;d<8;++d){int j=find(x+dx(d),y+dy(d));if(j>=0){a.nbr[d]=j;t[j].nbr[7-d]=k;if(t[j].pop)a.nz|=u8(1u<<d);}}
++        return k;
++    }
++    R24HD void mark(int i,bool to_next){
++        if(i<0){overflow=true;return;}
++        auto& a=t[i];a.active=true;if(a.queued)return;a.queued=true;
++        if(to_next){if(nn>=C){overflow=true;return;}next[nn++]=u16(i);}
++        else{if(na>=C){overflow=true;return;}active[na++]=u16(i);}
++    }
++    R24HD void set_pop(int i,u16 p){
++        auto& a=t[i];int old=a.pop;a.pop=p;live+=int(p)-old;
++        if((old==0)==(p==0))return;
++        for(int d=0;d<8;++d){int n=a.nbr[d];if(n>=0){const u8 bit=u8(1u<<(7-d));if(p)t[n].nz|=bit;else t[n].nz&=u8(~bit);}}
++    }
++    // Writes only the cached halo of tile i. Uses the original
++    // exact halo cache semantics even when dm does not touch some directions.
++    R24HD u32 nbrrow(const Tile& a,int d,int y)const{int j=a.nbr[d];return j>=0&&t[j].pop?t[j].row[y]:0u;}
++    R24HD u32 refreshed(const Tile&a,int y)const{
++        const u8 d=a.dirty;u32 v=a.row[y];
++        if(y<4||y>=28){const int off=y<4?0:5,sy=y<4?y+24:y-24;
++            if(d&(1u<<off))v=(v&~15u)|((nbrrow(a,off,sy)>>24)&15u);
++            if(d&(2u<<off))v=(v&~Core)|(nbrrow(a,off+1,sy)&Core);
++            if(d&(4u<<off))v=(v&~0xf0000000u)|((nbrrow(a,off+2,sy)<<24)&0xf0000000u);
++        }else{
++            if(d&8u)v=(v&~15u)|((nbrrow(a,3,y)>>24)&15u);
++            if(d&16u)v=(v&~0xf0000000u)|((nbrrow(a,4,y)<<24)&0xf0000000u);
++        }return v;
++    }
++    R24HD void wake(int i){
++        auto& a=t[i];unsigned rw=a.rim&expand_dirty(a.dirty);
++        for(int d=0;d<8;++d)if(rw&(1u<<d)){int j=a.nbr[d];if(j<0)j=get(a.x+dx(d),a.y+dy(d));if(overflow)return;if(!t[j].queued)mark(j,false);}
++    }
++    R24HD void commit(int i,const Update&o,u8 vwm){
++        auto& a=t[i];
++        if(!(o.flags&15u)){if(!a.queued)a.active=false;return;}
++        // Native evaluates both lanes BEFORE committing the first one; vwm
++        // was prefetched for that pair by its caller, not reread here.
++        set_pop(i,o.pop);
++        if(o.pop||a.prev_nz)mark(i,true);else if(!a.queued)a.active=false;
++        for(int d=0;d<8;++d)if(o.diff_rim&(1u<<d)){int j=a.nbr[d];
++            if(j>=0){t[j].dirty|=u8(1u<<(7-d));if(!t[j].queued&&(t[j].pop||(vwm&(1u<<d))))mark(j,true);}
++            else if(vwm&(1u<<d)){j=get(a.x+dx(d),a.y+dy(d));if(overflow)return;mark(j,true);}
++        }
++    }
++    R24HD u8 vwm(int i,const Update& o)const{return !o.pop?0u:(o.diff_rim&~t[i].nz)?o.cur_rim:255u;}
++    R24HD void apply_rows(int i,const Update&o,bool in_native_pair){
++        if(!(o.flags&15u))return;auto& a=t[i];
++        for(int y=0;y<24;++y){a.row[y+4]=(a.row[y+4]&~Core)|o.cur[y];a.prev[y]=o.prev[y];}
++        a.prev_nz=bool(o.flags&16u)||(in_native_pair&&o.pop!=0u);a.rim=o.pair_rim;
++    }
++    R24HD void flags(u8 f){
++        if(!ne)return;bool b1=f&1,b2=f&2,b3=f&4,b4=f&8;
++        if(last_b4&&!b1)last_odd=true;else if(b1&&!b2)last_odd=false;else if(b2&&!b3)last_odd=true;else if(b3&&!b4)last_odd=false;last_b4=b4;
++    }
++};
++R24HD unsigned rim(unsigned v,int y){if(!v)return 0;bool n=y<8,s=y>=24,w=v&0xf0u,e=v&0x0f000000u;
++    return (n&&w)|(unsigned(n)<<1)|(unsigned(n&&e)<<2)|(unsigned(w)<<3)|(unsigned(e)<<4)|(unsigned(s&&w)<<5)|(unsigned(s)<<6)|(unsigned(s&&e)<<7);}
++R24HD u32 life(u32 n,u32 c,u32 s){
++    u32 p=n^c^s,q=(n&c)|(n&s)|(c&s),l=p<<1,r=p>>1,x=l^p^r,y=(l&p)|(l&r)|(p&r);
++    l=q<<1;r=q>>1;u32 z=l^q^r,w=(l&q)|(l&r)|(q&r);
++    return(x&~w&(z^y))|(~x&c&((~w&z&y)|(w&~(z|y))));
++}
++inline Update cpu_eval(const Tile&a){
++    Update o{};u32 g[5][32]{};for(int y=0;y<32;++y)g[0][y]=a.row[y];
++    for(int ph=1;ph<=4;++ph)for(int y=0;y<32;++y)g[ph][y]=life(y?g[ph-1][y-1]:0,g[ph-1][y],y<31?g[ph-1][y+1]:0);
++    for(int y=4;y<28;++y){u32 d[4]{(g[1][y]^a.prev[y-4])&Core,(g[2][y]^g[0][y])&Core,(g[3][y]^g[1][y])&Core,(g[4][y]^g[2][y])&Core};u32 diff=d[0]|d[1]|d[2]|d[3];
++        auto u=o.cur[y-4]=g[4][y]&Core,v=o.prev[y-4]=g[3][y]&Core;
++        o.flags|=unsigned(d[0]!=0)|(unsigned(d[1]!=0)<<1)|(unsigned(d[2]!=0)<<2)|(unsigned(d[3]!=0)<<3)|(unsigned(v!=0)<<4);
++        o.diff_rim|=rim(diff,y);o.cur_rim|=rim(u,y);o.pair_rim|=rim(u|v,y);o.pop+=__builtin_popcount(u);
++    }return o;
++}
++template<int C> inline bool cpu_wave(State<C>&g,Update*scratch){
++    g.nn=0;g.ne=0;
++    for(int ai=0;ai<g.na;++ai){int i=g.active[ai];auto&a=g.t[i];bool use=a.pop||a.prev_nz;
++        if(a.dirty){g.wake(i);if(g.overflow)return false;u32 any=0,total=0;const auto dm=a.dirty;for(int y=0;y<32;++y){a.row[y]=g.refreshed(a,y);any|=a.row[y];total+=__builtin_popcount(a.row[y]);}a.dirty=0;use=use||((dm&0x18)?total>=3:(a.nz&&any));}
++        if(use)g.eval[g.ne++]=u16(i);else a.active=false;
++    }
++    for(int ai=0;ai<g.na;++ai)g.t[g.active[ai]].queued=false;
++    u8 f=0;for(int j=0;j<g.ne;++j){int i=g.eval[j];scratch[j]=cpu_eval(g.t[i]);f|=scratch[j].flags;g.apply_rows(i,scratch[j],j<(g.ne&~1));}
++    for(int j=0;j<g.ne;j+=2){int i=g.eval[j],k=j+1<g.ne?int(g.eval[j+1]):-1;u8 m=g.vwm(i,scratch[j]),n=k<0?0:g.vwm(k,scratch[j+1]);g.commit(i,scratch[j],m);if(g.overflow)return false;if(k>=0)g.commit(k,scratch[j+1],n);if(g.overflow)return false;}
++    g.flags(f);g.na=g.nn;for(int i=0;i<g.na;++i)g.active[i]=g.next[i];return true;
++}
++} // namespace r24
++#undef R24HD
+diff --git a/tests/resident24/test_resident.cu b/tests/resident24/test_resident.cu
+new file mode 100644
+index 0000000..5b423d0
+--- /dev/null
++++ b/tests/resident24/test_resident.cu
+@@ -0,0 +1,65 @@
++// Device-vs-portable state-machine oracle; no throughput numbers and no special
++// benchmark selection. Compile with nvcc -std=c++17 -arch=sm_75 -O3.
++#include "resident_wave.cu"
++#include <array>
++#include <cstdio>
++#include <cstring>
++#include <memory>
++#include <random>
++#include <vector>
++using R=r24::State<r24::cap>;
++int main(){
++    constexpr int n=81;
++    auto init=std::make_unique<R[]>(n);auto gpu=std::make_unique<R[]>(n);
++    auto ref=std::make_unique<R[]>(n);auto scratch=std::make_unique<r24::Update[]>(r24::cap);
++    std::mt19937 rng(513452);
++    for(int k=0;k<n;++k){R&g=init[k];int ox=(k%7)-3,oy=(k%9)-4;
++        for(int j=0;j<2+k%9;++j){int tx=ox+int(rng()%5)-2,ty=oy+int(rng()%5)-2;
++            int id=g.get(tx,ty);auto&a=g.t[id];if(a.pop)continue;
++            uint16_t p=0;
++            for(int y=0;y<24;++y){unsigned bits=0;
++               for(int x=0;x<24;++x){if((rng()%101)<unsigned(k%4==0?3:k%4==1?10:k%4==2?26:47))bits|=1u<<(x+4);}
++               a.row[y+4]=bits;a.prev[y]=k%4==1?bits:0;
++               a.rim|=r24::rim(bits,y+4);p+=__builtin_popcount(bits);a.prev_nz|=bool(a.prev[y]);}
++            g.set_pop(id,p);g.mark(id,false);
++        }
++        const int first=g.na;for(int j=0;j<first;++j){int id=g.active[j];int x=g.t[id].x,y=g.t[id].y;
++            for(int d=0;d<8;++d)if(g.t[id].rim&(1u<<d))g.mark(g.get(x+r24::dx(d),y+r24::dy(d)),false);}
++    }
++    R*d=nullptr;r24::Work*w=nullptr;int*nd=nullptr;
++    auto ck=[&](cudaError_t e,const char*s){if(e!=cudaSuccess){std::fprintf(stderr,"%s: %s\n",s,cudaGetErrorString(e));std::exit(2);}};
++    ck(cudaMalloc(&d,n*sizeof(R)),"states");ck(cudaMalloc(&w,n*sizeof(*w)),"scratch");ck(cudaMalloc(&nd,n*sizeof(*nd)),"results");
++    int cases=0;
++    for(int steps:{1,2,7,17,42}) {std::memcpy(ref.get(),init.get(),n*sizeof(R));ck(cudaMemcpy(d,init.get(),n*sizeof(R),cudaMemcpyHostToDevice),"upload");
++        r24::r24_test_advance<<<n,128>>>(d,w,n,steps,nd);ck(cudaGetLastError(),"launch");ck(cudaMemcpy(gpu.get(),d,n*sizeof(R),cudaMemcpyDeviceToHost),"readback");int done[n];ck(cudaMemcpy(done,nd,sizeof(done),cudaMemcpyDeviceToHost),"rounds");
++        for(int k=0;k<n;++k){auto& a=ref[k];auto& b=gpu[k];int j=0;for(;j<steps&&a.na&&a.live;++j){if(!r24::cpu_wave(a,scratch.get()))break;}
++            auto fail=[&](int t,const char*s){std::fprintf(stderr,"resident divergence case=%d steps=%d tid=%d %s\n",k,steps,t,s);std::exit(3);};
++            if(a.overflow!=b.overflow) fail(-1,"capacity");if(a.overflow)continue;
++            if(j!=done[k]||a.nt!=b.nt||a.na!=b.na||a.live!=b.live||a.last_odd!=b.last_odd||a.last_b4!=b.last_b4)fail(-1,"counters/phase");
++            if(std::memcmp(a.active,b.active,a.na*sizeof(a.active[0])))fail(-1,"queue");
++            for(int t=0;t<a.nt;++t){auto&u=a.t[t];auto&v=b.t[t];
++                if(u.x!=v.x||u.y!=v.y||u.pop!=v.pop||u.nz!=v.nz||u.dirty!=v.dirty||u.rim!=v.rim||u.active!=v.active||u.queued!=v.queued||u.prev_nz!=v.prev_nz) fail(t,"metadata");
++                if(std::memcmp(u.nbr,v.nbr,sizeof(u.nbr)))fail(t,"neighbors");if(std::memcmp(u.row,v.row,sizeof(u.row)))fail(t,"cur/halo");if(std::memcmp(u.prev,v.prev,sizeof(u.prev)))fail(t,"prev");}
++            ++cases;
++        }
++    }
++    // Explicitly exercise both capacity guards. A real caller must keep its
++    // last committed host checkpoint and replay natively; GPU partial work is
++    // never a new authoritative state after a rejected wave.
++    for(int kind=0;kind<2;++kind) {
++        auto over=std::make_unique<R>();
++        int m=kind?r24::cap:r24::workcap+1;
++        for(int i=0;i<m;++i) {
++            const int id=over->get(8*i,0);auto& t=over->t[id];t.row[10]=1u<<8;t.dirty=0;
++            over->set_pop(id,1);if(!kind)over->mark(id,false);
++        }
++        if(kind){auto&t=over->t[m-1];t.rim=1;t.dirty=1;over->mark(m-1,false);}
++        ck(cudaMemcpy(d,over.get(),sizeof(R),cudaMemcpyHostToDevice),"guard upload");
++        r24::r24_test_advance<<<1,128>>>(d,w,1,2,nd);ck(cudaGetLastError(),"guard launch");
++        R* out=gpu.get();int steps=-1;ck(cudaMemcpy(out,d,sizeof(R),cudaMemcpyDeviceToHost),"guard result");
++        ck(cudaMemcpy(&steps,nd,sizeof(int),cudaMemcpyDeviceToHost),"guard step");
++        if(!out->overflow||steps!=0){std::fprintf(stderr,"missed capacity kind %d\n",kind);return 5;}
++    }
++    ck(cudaFree(d),"free states");ck(cudaFree(w),"free scratch");ck(cudaFree(nd),"free results");std::printf("%d exact sparse-resident traces (1/2/7/17/42 four-step waves, ordered metadata and both planes)\n",cases);
++    return cases==405?0:4;
++}
