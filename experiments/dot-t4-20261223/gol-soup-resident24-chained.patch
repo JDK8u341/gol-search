@@ -1,0 +1,427 @@
+diff --git a/tests/resident24/check_control_native.py b/tests/resident24/check_control_native.py
+new file mode 100644
+index 0000000..5517762
+--- /dev/null
++++ b/tests/resident24/check_control_native.py
+@@ -0,0 +1,88 @@
++"""Offline Dot CPU differential of resident 24x24 *internal controller state* at each wave."""
++from pathlib import Path
++import re,subprocess,shlex,sys
++here=Path(__file__).resolve().parent; tree=Path(sys.argv[1]).resolve();out=Path(sys.argv[2]).resolve();out.mkdir(exist_ok=True,parents=True)
++s='#include "control24.hpp"\n#include <cstdio>\n'+(tree/'src/engines/soup_engine.cpp').read_text()
++pos=s.index('struct WorkerContext {')+len('struct WorkerContext {')
++s=s[:pos]+r"""
++    using RefR = r24::State<768>;
++    std::unique_ptr<RefR> ref_resident;
++    std::unique_ptr<r24::Update[]> ref_scratch;
++    unsigned long long waves{},caps{},tcnt{};
++    bool bad=false;
++    void r24_begin(FastSparseGrid24& g){
++        bad=false;if(g.tiles.size()>768){bad=true;++caps;return;}
++        if(!ref_resident) {ref_resident=std::make_unique<RefR>();ref_scratch=std::make_unique<r24::Update[]>(768);}
++        auto& r=*ref_resident;r.overflow=false;r.nt=g.tiles.size();r.na=g.active_tiles.size();r.live=g.live_pop;r.last_b4=g.last_b4;r.last_odd=g.last_stab_odd;
++        for(int i=0;i<r.nt;++i){const auto&a=g.tiles[i];auto& v=r.t[i];v.x=a.tx;v.y=a.ty;v.pop=a.pop;v.nz=a.nbr_nz_mask;v.rim=a.rim_wm;v.dirty=a.dirty_mask;v.active=a.active;v.queued=a.queued;v.prev_nz=a.r1_nz;
++            std::copy_n(a.nbr,8,v.nbr);std::copy_n(a.row,32,v.row);std::copy_n(a.r1+4,24,v.prev);}
++        std::copy(g.active_tiles.begin(),g.active_tiles.end(),r.active);
++        if(!r24::cpu_wave(r,ref_scratch.get())){bad=true;++caps;return;}++waves;tcnt+=r.ne;
++    }
++    void r24_end(FastSparseGrid24& g){
++        if(bad)return;
++        auto& r=*ref_resident;
++        auto fail=[&](int i,const char *why){std::fprintf(stderr,"R24DIVERGE seed=%llu gen=%d tile=%d field=%s\n",(unsigned long long)g.soup_idx,g.total_gen(),i,why);std::abort();};
++        if(r.nt!=int(g.tiles.size())) fail(-1,"allocated");
++        if(r.ne!=int(eval24_tids.size()))fail(-1,"eval count");
++        for(int i=0;i<r.ne;++i)if(r.eval[i]!=eval24_tids[i])fail(-1,"eval order");
++        if(r.na!=int(g.next_active_tiles.size()))fail(-1,"active-size");
++        if(r.live!=g.live_pop||r.last_b4!=g.last_b4||r.last_odd!=g.last_stab_odd)fail(-1,"population/phase");
++        for(int i=0;i<r.na;++i)if(r.active[i]!=g.next_active_tiles[i])fail(i,"active-order");
++        for(int i=0;i<r.nt;++i){const auto&a=g.tiles[i];auto&v=r.t[i];
++            if(v.x!=a.tx||v.y!=a.ty||v.pop!=a.pop||v.nz!=a.nbr_nz_mask||v.rim!=a.rim_wm||v.dirty!=a.dirty_mask||v.active!=a.active||v.queued!=a.queued||v.prev_nz!=a.r1_nz){std::fprintf(stderr,"native %d,%d p%u nz%u rim%u dirty%u active%d q%d pz%d vs ref %d,%d p%u nz%u rim%u dirty%u active%d q%d pz%d\n",a.tx,a.ty,a.pop,a.nbr_nz_mask,a.rim_wm,a.dirty_mask,a.active,a.queued,a.r1_nz,v.x,v.y,v.pop,v.nz,v.rim,v.dirty,v.active,v.queued,v.prev_nz);fail(i,"meta");}
++            if(std::memcmp(a.nbr,v.nbr,sizeof(v.nbr)))fail(i,"neighbor-ids");
++            if(std::memcmp(a.row,v.row,sizeof(v.row)))fail(i,"current+halo");
++            if(std::memcmp(a.r1+4,v.prev,sizeof(v.prev)))fail(i,"preceding");
++        }
++    }
++
++    bool expect_run=false;
++    unsigned long long through[8]{};
++    r24::Control prediction;
++    std::vector<r24::Track> input_tracks;
++    void begin_gate_probe(FastSparseGrid24& g) {
++        expect_run=false;if(bad)return;
++        r24::Control c{};c.at=g.total_gen();c.limit=cfg.max_gen;c.count=g.pop_count;
++        c.ray=g.next_ray_gen;c.peel=g.next_peel_gen;c.check=g.next_check_gen;c.force=g.unconditional_next;
++        std::copy(g.pop_hist.begin(),g.pop_hist.end(),c.hist);c.peel_enabled=g.peel_enabled;c.allow=cfg.allow_glider_peeling;
++        input_tracks.clear();for(const auto&p:g.peeled_gliders)input_tracks.push_back({p.x0,p.y0,p.dx,p.dy,p.gen_peeled});
++        auto why=r24::post(*ref_resident,c,input_tracks.data(),int(input_tracks.size()));++through[int(why)];
++        expect_run=why==r24::Gate::run;prediction=c;
++    }
++    void complex_gate(int at,const char* tag){if(expect_run){std::fprintf(stderr,"R24GATE missed %s at %d\n",tag,at);std::abort();}}
++    void end_gate_probe(const FastSparseGrid24& g){
++        if(expect_run&&(prediction.ray!=g.next_ray_gen||prediction.peel!=g.next_peel_gen||prediction.check!=g.next_check_gen||prediction.force!=g.unconditional_next)){
++            std::fprintf(stderr,"R24GATE timer mismatch at %d\n",g.total_gen());std::abort();}
++        expect_run=false;
++    }
++    ~WorkerContext(){std::fprintf(stderr,"R24GATES run=%llu terminal=%llu ambiguous_ray=%llu possible_peel=%llu component=%llu capacity=%llu tail=%llu\n",through[0],through[1],through[2],through[3],through[4],through[5],through[6]);std::fprintf(stderr,"R24STATE waves=%llu exact_tiles=%llu capacity_fallbacks=%llu\n",waves,tcnt,caps);}
++"""+s[pos:]
++k=s.index('inline void step4_grid24_avx512_impl(FastSparseGrid24& g) {')+len('inline void step4_grid24_avx512_impl(FastSparseGrid24& g) {')
++s=s[:k]+'\n        r24_begin(g);'+s[k:]
++k=s.index('\n    }\n\n    __attribute__((target("avx2,popcnt")))',k)
++s=s[:k]+'\n        r24_end(g);'+s[k:]
++
++def after(a,needle,t):
++    global s
++    z=s.index(needle,s.index(a))+len(needle);s=s[:z]+t+s[z:]
++after('void run_stage_b_grid24()','            const int tg = g.total_gen();','\n            begin_gate_probe(g);')
++after('void finish_stage_b_grid24','bool already_extracted = false) {','\n        complex_gate(g.total_gen(),"finish");')
++after('void reload_seed_grid24','uint64_t soup_idx) {','\n        complex_gate(g.total_gen(),"reload");')
++after('void reinject_glider_24','int tg) {','\n        complex_gate(g.total_gen(),"reinject");')
++after('void try_peel_gliders_24','g.peeled_gliders.push_back(PeeledGlider{gx0, gy0, dx, dy, tg, static_cast<uint16_t>(m9), m25});','\n            complex_gate(tg,"peel");')
++after('void run_stage_b_grid24()','if (force_check || (tg >= g.next_check_gen && g.is_pop_periodic())) {','\n                complex_gate(tg,"component");')
++after('void run_stage_b_grid24()','                g.next_check_gen = tg + cd;\n            }','\n            end_gate_probe(g);')
++cpp=out/'r24diff.cpp';cpp.write_text(s);o=out/'diff.o';exe=out/'golx-diff'
++b=tree/'build-cpu' if (tree/'build-cpu').exists() else tree/'build'
++flags=(b/'CMakeFiles/golx_lib.dir/flags.make').read_text()
++cfg=sum((shlex.split(m[1]) if(m:=re.search('^'+key+r' = ?(.*)$',flags,re.M)) else [] for key in ('CXX_DEFINES','CXX_INCLUDES','CXX_FLAGS')),[])
++link=shlex.split((b/'CMakeFiles/golx.dir/link.txt').read_text());link=[v for v in link if not v.startswith('-Wl,--dependency-file=')]
++if len(sys.argv)>3:
++    cfg += ['-DGOLX_HAS_CUDA=1'];mainobj=out/'replay_main.o'
++    subprocess.run([link[0],*cfg,'-c',here/'replay.cpp','-o',mainobj],cwd=b,check=True)
++    cli=next(a for a in link if 'src/cli/main.cpp.o' in a);link[link.index(cli)]=str(mainobj)
++subprocess.run([link[0],*cfg,'-I'+str(here),'-I'+str(tree/'src/engines'),'-c',cpp,'-o',o],cwd=b,check=True);link.insert(link.index('-o'),str(o));link[link.index('-o')+1]=str(exe);subprocess.run(link,cwd=b,check=True)
++
++if len(sys.argv)>3:
++    subprocess.run([exe,sys.argv[3],'1'],check=True)
+diff --git a/tests/resident24/check_native_chain.py b/tests/resident24/check_native_chain.py
+new file mode 100644
+index 0000000..0c87b54
+--- /dev/null
++++ b/tests/resident24/check_native_chain.py
+@@ -0,0 +1,112 @@
++"""Offline CPU proof of the full resident/native control handoff on captured B2 state.
++Drive portable resident waves until a possible native event; import all exact state and run
++original post-wave logic only. Repeats through successful/failed checks, including reentry
++after an edit. Includes native fallbacks and deliberate failure before accepting progress.
++Usage: python SCRIPT TREE OUT GZ [--device NVCC] [--compile-only].
++"""
++from pathlib import Path
++import gzip,os,re,shlex,subprocess,sys
++base=Path(__file__).resolve().parent;tree=Path(sys.argv[1]).resolve();out=Path(sys.argv[2]).resolve();out.mkdir(exist_ok=True,parents=True)
++inp=Path(sys.argv[3]);raw=inp.read_bytes();f=out/'record.bin';f.write_bytes(gzip.decompress(raw) if raw[:2]==b'\x1f\x8b' else raw)
++b=tree/'build' if (tree/'build'/'CMakeFiles/golx.dir/link.txt').exists() else tree/'build-cpu'
++s='#include "control24.hpp"\n#include <cstdio>\n'+(tree/'src/engines/soup_engine.cpp').read_text()
++if '--device' in sys.argv:
++    s='''#include "control24.hpp"
++extern "C" bool r24_test_span(r24::State<384>*,r24::Control*,const r24::Track*,int,int,int*,r24::Gate*,bool*);
++'''+s
++needle='''    void run_stage_b_grid24() {
++        FastSparseGrid24& g = stage_b_grid24;
++        while (g.in_use) {
++            const int rem_gens = cfg.max_gen - g.total_gen();'''
++rep='''    template<bool Single> void run_stage_b_grid24_body(FastSparseGrid24& g, bool from_resident_post) {
++        bool done_single=false;
++        while (g.in_use && (!Single || !done_single)) {
++            done_single=true;
++            if(!from_resident_post) {
++            const int rem_gens = cfg.max_gen - g.total_gen();'''
++assert s.count(needle)==1;s=s.replace(needle,rep)
++i=s.index(rep);k=s.index('            const int tg = g.total_gen();',s.index('g.pop_hist[g.pop_count++ & 31] = g.live_pop;',i));s=s[:k]+'            } // original update or native pre-wave\n            from_resident_post=false;\n'+s[k:]
++k=s.index('\n    }\n',s.index('                g.next_check_gen = tg + cd;',k))+len('\n    }\n')
++s=s[:k]+r"""
++    void run_stage_b_grid24(){run_stage_b_grid24_body<false>(stage_b_grid24,false);}
++    using RState=r24::State<384>;
++    std::unique_ptr<RState> resident_state;
++    std::unique_ptr<r24::Update[]> resident_scratch;
++    unsigned long long rw=0,revents=0,rfall=0,rtrans=0,redits=0;
++    ~WorkerContext(){std::fprintf(stderr,"R24CHAIN waves=%llu events=%llu edits=%llu transfers=%llu fallbacks=%llu\n",rw,revents,redits,rtrans,rfall);}
++    void run_stage_b_with_resident_ref(FastSparseGrid24&g){
++        const char*env=std::getenv("GOLX_OFFLINE_RESIDENT24");
++        if(!env||!use_avx512){run_stage_b_grid24_body<false>(g,false);return;}
++        const int fail_on=std::atoi(env), cap=fail_on<0 ? -fail_on:384;
++        if(!resident_state){resident_state=std::make_unique<RState>();resident_scratch=std::make_unique<r24::Update[]>(384);}
++        auto&r=*resident_state;std::vector<r24::Track> tracks;
++        while(g.in_use){
++            if(g.active_tiles.empty()||!g.live_pop||cfg.max_gen-g.total_gen()<4||g.tiles.size()>size_t(cap)||g.active_tiles.size()>192){
++                if(g.tiles.size()>size_t(cap)||g.active_tiles.size()>192)++rfall;
++                run_stage_b_grid24_body<false>(g,false);return;
++            }
++            r.overflow=false;r.nt=g.tiles.size();r.na=g.active_tiles.size();r.ne=r.nn=0;r.live=g.live_pop;r.last_b4=g.last_b4;r.last_odd=g.last_stab_odd;
++            for(int i=0;i<r.nt;++i){const auto&a=g.tiles[i];auto&v=r.t[i];v.x=a.tx;v.y=a.ty;v.pop=a.pop;v.nz=a.nbr_nz_mask;v.rim=a.rim_wm;v.dirty=a.dirty_mask;v.active=a.active;v.queued=a.queued;v.prev_nz=a.r1_nz;
++                std::copy_n(a.nbr,8,v.nbr);std::copy_n(a.row,32,v.row);std::copy_n(a.r1+4,24,v.prev);}
++            std::copy(g.active_tiles.begin(),g.active_tiles.end(),r.active);tracks.clear();
++            for(const auto&t:g.peeled_gliders)tracks.push_back({t.x0,t.y0,t.dx,t.dy,t.gen_peeled});
++            r24::Control c{};c.at=g.total_gen();c.limit=cfg.max_gen;c.count=g.pop_count;
++            c.ray=g.next_ray_gen;c.peel=g.next_peel_gen;c.check=g.next_check_gen;c.force=g.unconditional_next;c.peel_enabled=g.peel_enabled;c.allow=cfg.allow_glider_peeling;
++            std::copy(g.pop_hist.begin(),g.pop_hist.end(),c.hist);r24::Gate gate=r24::Gate::run;bool post=false;
++            ++rtrans;int rounds=0;
++            for(;rounds<256;){gate=r24::pre(r,c);if(gate!=r24::Gate::run)break;
++                if(!r24::cpu_wave(r,resident_scratch.get())||r.na>192||r.nt>cap){gate=r24::Gate::capacity;break;}
++                ++rounds;c.at+=4;c.hist[c.count++&31]=r.live;gate=r24::post(r,c,tracks.data(),int(tracks.size()));
++                if(gate!=r24::Gate::run){post=true;break;}
++            }
++            if(gate==r24::Gate::capacity || (fail_on>0 && (rtrans%fail_on)==0)){
++                ++rfall;run_stage_b_grid24_body<false>(g,false);return; // original authoritative checkpoint remains valid
++            }
++            rw+=rounds;g.tiles.resize(r.nt);
++            for(int i=0;i<r.nt;++i){auto&a=g.tiles[i];const auto&v=r.t[i];a.tx=v.x;a.ty=v.y;a.pop=v.pop;a.nbr_nz_mask=v.nz;a.rim_wm=v.rim;a.dirty_mask=v.dirty;
++                a.active=v.active;a.queued=v.queued;a.r1_nz=v.prev_nz;
++                std::copy_n(v.nbr,8,a.nbr);std::copy_n(v.row,32,a.row);std::fill_n(a.r1,4,0u);std::fill_n(a.r1+28,4,0u);std::copy_n(v.prev,24,a.r1+4);}
++            size_t buckets=64;while(buckets<size_t(2*r.nt+2))buckets*=2;g.rehash(buckets);
++            g.active_tiles.assign(r.active,r.active+r.na);g.next_active_tiles.clear();g.live_pop=r.live;g.last_b4=r.last_b4;g.last_stab_odd=r.last_odd;
++            g.gen=c.at-g.start_gen;if(rounds)g.has_prev_odd=true;g.pop_count=c.count;std::copy_n(c.hist,32,g.pop_hist.begin());
++            g.next_ray_gen=c.ray;g.next_peel_gen=c.peel;g.next_check_gen=c.check;g.unconditional_next=c.force;
++            if(gate!=r24::Gate::run){++revents;const auto ntracked=g.peeled_gliders.size();run_stage_b_grid24_body<true>(g,post);redits+=(g.peeled_gliders.size()!=ntracked);}
++        }
++    }
++"""+s[k:]
++k=s.index('} else if (f & cuda::GPU_SOUP_PROMOTE_CPU_256) {')
++p=s.index('                            run_stage_b_grid24();',k);s=s[:p]+s[p:].replace('run_stage_b_grid24();','run_stage_b_with_resident_ref(stage_b_grid24);',1)
++if '--device' in sys.argv:
++    begin=s.index('            for(;rounds<256;){gate=r24::pre')
++    end=s.index('            if(gate==r24::Gate::capacity ||',begin)
++    s=s[:begin]+'''            if(!r24_test_span(&r,&c,tracks.data(),int(tracks.size()),256,&rounds,&gate,&post)||r.nt>cap)gate=r24::Gate::capacity;
++'''+s[end:]
++cpp=out/'chain.cpp';cpp.write_text(s);obj=out/'chain.o';app=out/'replay.o';exe=out/'r24-native-chain'
++flags=(b/'CMakeFiles/golx_lib.dir/flags.make').read_text()
++cfg=sum((shlex.split(m[1]) if(m:=re.search('^'+key+r' = ?(.*)$',flags,re.M)) else [] for key in ('CXX_DEFINES','CXX_INCLUDES','CXX_FLAGS')),[])
++link=shlex.split((b/'CMakeFiles/golx.dir/link.txt').read_text());link=[v for v in link if not v.startswith('-Wl,--dependency-file=')]
++for cc,o in [(cpp,obj),(base/'replay.cpp',app)]:subprocess.run([link[0],*cfg,'-DGOLX_HAS_CUDA=1','-I'+str(base),'-I'+str(tree/'src/engines'),'-c',cc,'-o',o],cwd=b,check=True)
++cli=next(a for a in link if 'src/cli/main.cpp.o' in a);link[link.index(cli):link.index(cli)+1]=[str(app),str(obj)];link[link.index('-o')+1]=str(exe)
++if '--device' in sys.argv:
++    nvcc=sys.argv[sys.argv.index('--device')+1];dev=out/'span.o'
++    subprocess.run([nvcc,'-O3','-std=c++17','-arch=sm_75','-c',base/'device_chain.cu','-o',dev],check=True)
++    link.insert(link.index('-o'),str(dev))
++    if not any('cudart' in arg for arg in link):
++        from shutil import which
++        kit=Path(which(nvcc) or nvcc).resolve().parent.parent; link.extend(['-L'+str(kit/'lib64'),'-L'+str(kit/'lib'),'-L'+str(kit/'targets/x86_64-linux/lib'),'-lcudart','-pthread','-ldl'])
++subprocess.run(link,cwd=b,check=True)
++if '--compile-only' in sys.argv:print('Linked resident/native repeated control handoff');sys.exit(0)
++for sample in ['0','1']:
++    ref=None
++    for mode in [None,'0','3','-50']:
++        env=dict(os.environ,GOLX_ORACLE_ALL_SAMPLES=sample);env.pop('GOLX_OFFLINE_RESIDENT24',None)
++        if mode is not None:env['GOLX_OFFLINE_RESIDENT24']=mode
++        p=subprocess.run([exe,str(f),'1'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env,check=True)
++        if ref is None:ref=p.stdout
++        else:
++            assert p.stdout==ref,(sample,mode)
++            if '--device' in sys.argv and mode=='0':
++                m=re.search(r'R24CHAIN_GPU launches=(\d+) successful=(\d+) capacity=(\d+)',p.stderr)
++                assert m and int(m[2])>0 and int(m[1])==int(m[2])+int(m[3]) and 'CUDA error:' not in p.stderr,'all lanes fell back or a CUDA error was hidden'
++                w=re.search(r'R24CHAIN waves=(\d+)',p.stderr);assert w and int(w[1])>0
++        print('samples',sample,'mode',mode,p.stderr.strip())
+diff --git a/tests/resident24/control24.hpp b/tests/resident24/control24.hpp
+index 96aad7d..871e681 100644
+--- a/tests/resident24/control24.hpp
++++ b/tests/resident24/control24.hpp
+@@ -19,22 +19,87 @@ RCTL bool periodic(const Control&c){
+     if(c.count&3)return false;
+     for(int pb=2;pb<=15&&c.count>=pb+5;++pb){bool eq=true;for(int k=1;k<=4;++k)eq&=c.hist[(c.count-k)&31]==c.hist[(c.count-k-pb)&31];if(eq)return true;}return false;
+ }
+-RCTL bool glider_mask(unsigned m){
+-    switch(m){case 0x06b:case 0x08f:case 0x11e:case 0x15a:case 0x073:case 0x0a7:case 0x12e:case 0x172:
+-    case 0x09d:case 0x0e9:case 0x19c:case 0x1ca:case 0x0b5:case 0x0f1:case 0x1ac:case 0x1e2:return true;default:return false;}
++struct Box {int64_t x0,y0,x1,y1;};
++RCTL int lsb(u32 x){
++#ifdef __CUDA_ARCH__
++    return __ffs(x)-1;
++#else
++    return __builtin_ctz(x);
++#endif
+ }
+-RCTL bool possible_peel(const Tile&t){
+-    if(t.pop!=5)return false;int lo=24,hi=-1;u32 occ=0;
+-    for(int y=0;y<24;++y){u32 x=(t.row[y+4]>>4)&0xffffffu;if(x){if(hi<0)lo=y;hi=y;occ|=x;}}
+-    if(hi-lo!=2||lo<1||hi>22||!occ)return false;
++RCTL int msb(u32 x){
+ #ifdef __CUDA_ARCH__
+-    const int x=__ffs(occ)-1,mx=31-__clz(occ);
++    return 31-__clz(x);
+ #else
+-    const int x=__builtin_ctz(occ),mx=31-__builtin_clz(occ);
++    return 31-__builtin_clz(x);
+ #endif
+-    if(mx-x!=2||x<1||mx>22)return false;
+-    u32 m=0;for(int i=0;i<3;++i)m|=((t.row[lo+4+i]>>(4+x))&7u)<<(3*i);
+-    return glider_mask(m);
++}
++RCTL int glider_dir(unsigned m){
++    switch(m){
++        case 0x06b:case 0x08f:case 0x11e:case 0x15a:return 4;
++        case 0x073:case 0x0a7:case 0x12e:case 0x172:return 3;
++        case 0x09d:case 0x0e9:case 0x19c:case 0x1ca:return 2;
++        case 0x0b5:case 0x0f1:case 0x1ac:case 0x1e2:return 1;
++        default:return 0;
++    }
++}
++RCTL Box whole(const Tile&t){const int64_t x=24ll*t.x,y=24ll*t.y;return {x,y,x+23,y+23};}
++RCTL Box tight(const Tile&t){
++    Box b=whole(t);int lo=24,hi=-1;u32 occ=0;
++    for(int y=0;y<24;++y){u32 row=(t.row[y+4]>>4)&0xffffffu;if(row){if(hi<0)lo=y;hi=y;occ|=row;}}
++    if(!occ)return {0,0,-1,-1};
++    return {b.x0+lsb(occ),b.y0+lo,b.x0+msb(occ),b.y0+hi};
++}
++RCTL int64_t gap(int64_t px,int64_t py,int dx,int dy,const Box&b){
++    int64_t a=dx>0?px-b.x1:b.x0-px-2, z=dy>0?py-b.y1:b.y0-py-2;
++    return a>z?a:z;
++}
++RCTL int possible_peel(const Tile&t,int& x,int&y,u32&m){
++    if(t.pop!=5)return 0;
++    Box b=tight(t);const int64_t bx=24ll*t.x,by=24ll*t.y;
++    x=int(b.x0-bx);y=int(b.y0-by);
++    if(b.x1-b.x0!=2||b.y1-b.y0!=2||x<1||x>20||y<1||y>20)return 0;
++    m=0;for(int i=0;i<3;++i)m|=((t.row[y+4+i]>>(4+x))&7u)<<(3*i);
++    return glider_dir(m);
++}
++// Classify only when no native edit has yet been committed at this time.
++// Original peel boxes are based on the first M9 candidate (including one
++// rejected by a later test). All subsequent tests share that first boundary.
++template<int C> RCTL bool actual_peel(const State<C>&g,const Track*tracks,int n,int at,bool&nonempty){
++    int first=-1;Box edge{};
++    for(int ai=0;ai<g.na;++ai){
++        int id=g.active[ai];const auto&t=g.t[id];nonempty|=t.pop!=0;
++        int x=0,y=0;u32 m=0;int d=possible_peel(t,x,y,m);if(!d)continue;
++        if(first<0){first=id;edge={INT64_MAX,INT64_MAX,INT64_MIN,INT64_MIN};
++            for(int j=0;j<g.nt;++j){const auto&o=g.t[j];if(j==id||!o.pop)continue;
++                if(o.x<edge.x0)edge.x0=o.x;if(o.y<edge.y0)edge.y0=o.y;
++                if(o.x>edge.x1)edge.x1=o.x;if(o.y>edge.y1)edge.y1=o.y;}}
++        const int dx=(d==1||d==3)?1:-1,dy=(d==1||d==2)?1:-1;
++        const int64_t gx=24ll*t.x+x,gy=24ll*t.y+y;
++        bool pass=true;
++        if(t.nz){u32 mask=31u<<(x+3);
++            for(int yy=0;yy<24;++yy){u32 row=t.prev[yy]&Core;
++                if(row&&(yy<y-1||yy>y+3||(row&~mask))){pass=false;break;}}}
++        if(!pass)continue;
++        for(int j=0;j<g.nt&&pass;++j){const auto&o=g.t[j];if(j==id||!o.pop)continue;
++            Box b=whole(o);
++            if(gap(gx,gy,dx,dy,b)>=8)continue;
++            // Edge coordinates are in tile units, not cell units. Avoid
++            // adding ±1 to an empty sentinel in the single-tile case.
++            if(!(j!=first&&edge.x0<=edge.x1&&o.x>edge.x0+1&&o.x<edge.x1-1&&o.y>edge.y0+1&&o.y<edge.y1-1)){
++                b=tight(o);if(b.x1<b.x0)continue;
++            }
++            if(gap(gx,gy,dx,dy,b)<8)pass=false;
++        }
++        if(!pass)continue;
++        for(int j=0;j<n&&pass;++j){const auto&p=tracks[j];int64_t k=(int64_t(at)-p.at)>>2;
++            int64_t xx=gx-p.x-k*p.dx,yy=gy-p.y-k*p.dy;
++            if(xx>-8&&xx<8&&yy>-8&&yy<8){pass=false;break;}
++            int rx=dx-p.dx,ry=dy-p.dy;
++            if((rx||ry)&&!((rx>0&&xx>5)||(rx<0&&xx<-5)||(ry>0&&yy>5)||(ry<0&&yy<-5)))pass=false;
++        }
++        if(pass)return true;
++    }return false;
+ }
+ template<int C> RCTL Gate pre(const State<C>&g,const Control&c){
+     if(g.overflow)return Gate::capacity;
+@@ -57,16 +122,24 @@ template<int C> RCTL Gate post(const State<C>&g,Control&c,const Track*tracks,int
+             const auto&p=tracks[j];int64_t k=(int64_t(c.at)-p.at)>>2;
+             const int64_t px=p.x+k*p.dx,py=p.y+k*p.dy;
+             const int64_t gx=p.dx>0?px-x1:x0-(px+2),gy=p.dy>0?py-y1:y0-(py+2);
+-            if(gx<8&&gy<8)return Gate::possible_ray;
+-            const int64_t gap=gx>gy?gx:gy;
+-            const int64_t sg=gap>8?((gap-6)/5)*4:0;if(sg<budget)budget=int(sg);
++            if(gx<8&&gy<8){
++                // Coarse result ambiguous: replay the original *per-active-tile*
++                // full box then tight bounding box, not individual occupied cells.
++                for(int ai=0;ai<g.na;++ai){const auto&t=g.t[g.active[ai]];if(!t.pop)continue;
++                    if(gap(px,py,p.dx,p.dy,whole(t))>=8)continue;
++                    const Box b=tight(t);if(b.x1>=b.x0&&gap(px,py,p.dx,p.dy,b)<8)return Gate::possible_ray;
++                }
++                budget=0;continue;
++            }
++            const int64_t dist=gx>gy?gx:gy;
++            const int64_t sg=dist>8?((dist-6)/5)*4:0;if(sg<budget)budget=int(sg);
+         }
+         ray=c.at+budget;
+     }
+     if(!g.na||!g.live)return Gate::terminal;
+     if(c.peel_enabled&&c.at>=c.peel){
+         bool nonempty=false;
+-        for(int j=0;j<g.na;++j){const auto&t=g.t[g.active[j]];nonempty|=t.pop!=0;if(possible_peel(t))return Gate::possible_peel;}
++        if(actual_peel(g,tracks,numtracks,c.at,nonempty))return Gate::possible_peel;
+         if(!nonempty)return Gate::terminal;
+         peel=c.at+32;
+     }
+diff --git a/tests/resident24/device_chain.cu b/tests/resident24/device_chain.cu
+new file mode 100644
+index 0000000..0362a41
+--- /dev/null
++++ b/tests/resident24/device_chain.cu
+@@ -0,0 +1,35 @@
++// Test-only single-soup chained backend. Includes synchronous transfers. Never use
++// the replay timer as the end-to-end G1 benchmark. The real native caller keeps its
++// accepted checkpoint unchanged until this function has returned successfully.
++#include "resident_wave.cu"
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++using S24=r24::State<r24::cap>;
++struct D24 {
++    S24* state=nullptr;r24::Work* work=nullptr;r24::Execution* ex=nullptr;r24::Pause* pause=nullptr;
++    bool failed=false;unsigned long long h2d=0,d2h=0,launches=0,runs=0,flows=0;
++    ~D24(){if(launches)std::fprintf(stderr,"R24CHAIN_GPU launches=%llu successful=%llu capacity=%llu H2D=%llu D2H=%llu\n",launches,runs,flows,h2d,d2h);
++      cudaFree(state);cudaFree(work);cudaFree(ex);cudaFree(pause);}
++    bool err(cudaError_t c){if(c!=cudaSuccess){std::fprintf(stderr,"R24CHAIN_GPU CUDA error: %s\n",cudaGetErrorString(c));failed=true;}return failed;}
++    bool h(void*dst,const void*src,size_t n){h2d+=n;return n&&err(cudaMemcpy(dst,src,n,cudaMemcpyHostToDevice));}
++    bool d(void*dst,const void*src,size_t n){d2h+=n;return n&&err(cudaMemcpy(dst,src,n,cudaMemcpyDeviceToHost));}
++};
++extern "C" bool r24_test_span(S24*s,r24::Control*c,const r24::Track*t,int n,int budget,int*rounds,r24::Gate*why,bool*after) {
++    static thread_local D24 b;
++    if(b.failed||n>r24::track_cap||n<0)return false;
++    if(!b.state&&(b.err(cudaMalloc(&b.state,sizeof(S24)))||b.err(cudaMalloc(&b.work,sizeof(*b.work)))||
++                  b.err(cudaMalloc(&b.ex,sizeof(*b.ex)))||b.err(cudaMalloc(&b.pause,sizeof(*b.pause)))))return false;
++    constexpr size_t header=sizeof(S24)-offsetof(S24,nt);
++    if(b.h(b.state->t,s->t,s->nt*sizeof(r24::Tile))||b.h(b.state->active,s->active,s->na*sizeof(r24::u16))||
++       b.h(&b.state->nt,&s->nt,header)||b.h(&b.ex->c,c,sizeof(*c))||b.h(b.ex->tracks,t,n*sizeof(*t))||b.h(&b.ex->ntracks,&n,sizeof(n)))return false;
++    r24::r24_until_native_gate<<<1,128>>>(b.state,b.work,b.ex,1,budget,b.pause);++b.launches;
++    r24::Pause p{};if(b.err(cudaGetLastError())||b.d(&p,b.pause,sizeof(p)))return false;
++    if(p.why==r24::Gate::capacity){++b.flows;return false;}
++    // Only accepted tiles/queues are read. A loss while reading does not mutate the
++    // caller's original native checkpoint; the disposable portable scratch is ignored.
++    if(b.d(&s->nt,&b.state->nt,header)||s->nt<0||s->nt>r24::cap||s->na<0||s->na>r24::cap||
++       b.d(s->t,b.state->t,s->nt*sizeof(r24::Tile))||b.d(s->active,b.state->active,s->na*sizeof(r24::u16))||
++       b.d(c,&b.ex->c,sizeof(*c)))return false;
++    *rounds=p.rounds;*why=p.why;*after=p.post;++b.runs;return true;
++}
+diff --git a/tests/resident24/replay.cpp b/tests/resident24/replay.cpp
+index 2a4dadc..e3d9210 100644
+--- a/tests/resident24/replay.cpp
++++ b/tests/resident24/replay.cpp
+@@ -40,8 +40,10 @@ int main(int argc,char** argv) {
+     if(argc<2)return 2;cuda::load(argv[1]);
+     auto spec=parse_rule("B3/S23");CompiledRule comp(spec);
+     SoupConfig cfg;cfg.threads=argc>2?atoi(argv[2]):1;cfg.soups=100000;cfg.max_gen=25000;
+-    cfg.seed="gpubench_b3s23_";cfg.use_gpu=true;cfg.sample_count=100;
++    cfg.seed="gpubench_b3s23_";cfg.use_gpu=true;cfg.sample_count=(std::getenv("GOLX_ORACLE_ALL_SAMPLES")&&std::getenv("GOLX_ORACLE_ALL_SAMPLES")[0]=='1')?100000:100;
+     auto res=run_soup_search(cfg,spec,comp);
+     std::fprintf(stderr,"CPU replay %zu handoffs / %.6fs / %llu objects only (not benchmark)\n",cuda::hs.size(),res.elapsed_sec,(unsigned long long)res.total_objects);
+     for(auto &[k,v]:res.census)std::cout<<k<<" "<<v<<"\n";
++    for(auto &[id,counts]:res.sample_censuses) for(auto &[code,n]:counts)
++        std::cout<<"sample "<<id<<" "<<code<<" "<<n<<"\n";
+ }
+diff --git a/tests/resident24/resident_wave.cu b/tests/resident24/resident_wave.cu
+index 6f7ae12..ef75bd5 100644
+--- a/tests/resident24/resident_wave.cu
++++ b/tests/resident24/resident_wave.cu
+@@ -58,16 +58,16 @@ extern "C" __global__ void r24_test_advance(State<cap>*states,Work*works,int n,i
+ namespace r24 {
+ constexpr int track_cap=96;
+ struct Execution { Control c{}; Track tracks[track_cap]{}; int ntracks{}; };
+-struct Pause { int rounds{};Gate why=Gate::run; };
++struct Pause { int rounds{}; Gate why=Gate::run; bool post=false; };
+ extern "C" __global__ void r24_until_native_gate(State<cap>*states,Work*works,Execution*exec,
+                                                     int n,int cap_rounds,Pause*paused) {
+     const int i=blockIdx.x;if(i>=n)return;auto&g=states[i];auto&w=works[i];auto&e=exec[i];
+-    __shared__ Gate why;int rounds=0;
++    __shared__ Gate why;int rounds=0;bool after=false;
+     for(;rounds<cap_rounds;){if(!threadIdx.x)why=e.ntracks>track_cap?Gate::capacity:pre(g,e.c);__syncthreads();
+         if(why!=Gate::run)break;
+         if(!block_wave(g,w)){if(!threadIdx.x)why=Gate::capacity;__syncthreads();break;}
+         if(!threadIdx.x){e.c.at+=4;e.c.hist[e.c.count++&31]=g.live;why=post(g,e.c,e.tracks,e.ntracks);}
+-        ++rounds;__syncthreads();if(why!=Gate::run)break;
+-    }if(!threadIdx.x)paused[i]={rounds,cap_rounds>0?why:Gate::run};
++        ++rounds;__syncthreads();if(why!=Gate::run){after=true;break;}
++    }if(!threadIdx.x)paused[i]={rounds,cap_rounds>0?why:Gate::run,after};
+ }
+ }

@@ -1,0 +1,220 @@
+diff --git a/src/engines/gun_component_runs.hpp b/src/engines/gun_component_runs.hpp
+new file mode 100644
+index 0000000..4eb7b77
+--- /dev/null
++++ b/src/engines/gun_component_runs.hpp
+@@ -0,0 +1,98 @@
++// Exact radius-two components in a compact, guarded row window.
++// Beyond the window, the existing linked sparse flood remains the fallback.
++#pragma once
++#include "golx/core/bit_sim.hpp"
++#include <algorithm>
++#include <bit>
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++namespace golx::detail {
++class ComponentRuns {
++    struct Run { int x0,x1,y,parent,size; };
++    struct Acc { int minx,miny,maxx,maxy,count=0;uint64_t tile;int rank; };
++    std::vector<uint32_t> rows_;
++    std::vector<Run> runs_;
++    std::vector<int> ends_,root_slot_,ord_,slot_;
++    std::vector<Acc> acc_;
++    int root(int i) {
++        while(runs_[i].parent!=i){auto& p=runs_[i].parent;p=runs_[p].parent;i=p;}return i;
++    }
++    void unite(int i,int j) {
++        i=root(i);j=root(j);if(i==j)return; if(runs_[i].size<runs_[j].size)std::swap(i,j);
++        runs_[j].parent=i;runs_[i].size+=runs_[j].size;
++    }
++    static int64_t floor_tile(int64_t n){return n/32-(n%32<0);}
++public:
++    bool extract(const SparseTileGrid& grid,int64_t minx,int64_t miny,int64_t maxx,int64_t maxy,
++                 std::vector<MooreComponent>& out) {
++        const int64_t sx=maxx-minx+1,sy=maxy-miny+1;
++        if(sx<=0||sy<=0||sx>512||sy>512)return false;
++        const bool small=sx<=64&&sy<=64;
++        const auto tx0=floor_tile(minx),tx1=floor_tile(maxx);
++        const int words=int(tx1-tx0+1),height=int(sy);
++        if(static_cast<uint64_t>(words*height)>grid.population()*4+128)return false;
++        rows_.assign(size_t(words)*height,0);
++        const int phase=int(grid.generation()&1);
++        for(const auto& t:grid.tiles())if(t.phase_pop[phase]) {
++            const int w=int(int64_t(t.tx)-tx0);
++            const int y0=int(int64_t(t.ty)*32-miny);
++            for(int y=std::max(0,-y0);y<std::min(32,height-y0);++y)rows_[size_t(y+y0)*words+w]=t.phase_rows[phase][y];
++        }
++        runs_.clear();ends_.assign(height+1,0);
++        for(int y=0;y<height;++y) {
++            const int first=int(runs_.size());ends_[y]=first;
++            int starts[2]={y>=1?ends_[y-1]:0,y>=2?ends_[y-2]:0};
++            const int stops[2]={first,y>=1?ends_[y-1]:0};
++            for(int w=0;w<words;++w) {
++                auto v=rows_[size_t(y)*words+w];while(v) {
++                    const int x=std::countr_zero(v),len=std::countr_one(v>>x);
++                    const uint32_t bits=(~uint32_t(0)>>(32-len))<<x;v&=~bits;
++                    const int a=32*w+x,b=a+len-1,i=int(runs_.size());
++                    runs_.push_back({a,b,y,i,1});
++                    if(i!=first && a<=runs_[i-1].x1+2)unite(i,i-1);
++                    for(int k=0;k<2;++k) {
++                        while(starts[k]<stops[k] && runs_[starts[k]].x1+2<a)++starts[k];
++                        for(int j=starts[k];j<stops[k]&&runs_[j].x0<=b+2;++j)unite(i,j);
++                    }
++                }
++            }
++            ends_[y+1]=int(runs_.size());
++        }
++        root_slot_.assign(runs_.size(),-1);acc_.clear();
++        const int64_t world_x=32*tx0;
++        for(int i=0;i<int(runs_.size());++i) {
++            const int r=root(i);auto& run=runs_[i];run.parent=r;
++            // Original <=64 bitboard visits top-to-bottom then left-to-right.
++            // Larger boards visit unsigned (tile_x,tile_y), then row then bit.
++            uint64_t tile=0;int rank=run.y*544+run.x0;
++            if(!small) {
++                const auto xx=world_x+run.x0,yy=miny+run.y;
++                tile=(uint64_t(uint32_t(floor_tile(xx)))<<32)|uint32_t(floor_tile(yy));
++                rank=int((uint32_t(yy)&31)*32+(uint32_t(xx)&31));
++            }
++            auto& k=root_slot_[r];
++            if(k<0){k=int(acc_.size());acc_.push_back({run.x0,run.y,run.x1,run.y,0,tile,rank});}
++            auto& a=acc_[k];a.minx=std::min(a.minx,run.x0);a.maxx=std::max(a.maxx,run.x1);a.maxy=run.y;
++            a.count+=run.x1-run.x0+1;
++            if(tile<a.tile||(tile==a.tile&&rank<a.rank)){a.tile=tile;a.rank=rank;}
++        }
++        ord_.resize(acc_.size());slot_.resize(acc_.size());
++        for(size_t i=0;i<acc_.size();++i)ord_[i]=int(i);
++        if(!small)std::sort(ord_.begin(),ord_.end(),[&](int i,int j){
++            return std::pair{acc_[i].tile,acc_[i].rank}<std::pair{acc_[j].tile,acc_[j].rank};});
++        out.clear();out.reserve(acc_.size());
++        for(auto i:ord_) {
++            const auto& a=acc_[i];slot_[i]=int(out.size());auto& c=out.emplace_back();
++            c.min_x=world_x+a.minx;c.max_x=world_x+a.maxx;c.min_y=miny+a.miny;c.max_y=miny+a.maxy;
++            c.pattern.width=a.maxx-a.minx+1;c.pattern.height=a.maxy-a.miny+1;c.pattern.cells.reserve(a.count);
++        }
++        for(const auto& r:runs_) {
++            const int i=root_slot_[r.parent];auto& v=out[slot_[i]].pattern.cells;const auto& a=acc_[i];
++            for(int x=r.x0;x<=r.x1;++x)v.emplace_back(x-a.minx,r.y-a.miny);
++        }
++        return true;
++    }
++};
++}
+diff --git a/src/engines/gun_engine.cpp b/src/engines/gun_engine.cpp
+index e6f3484..0291967 100644
+--- a/src/engines/gun_engine.cpp
++++ b/src/engines/gun_engine.cpp
+@@ -1,5 +1,6 @@
+ #include "golx/progress.hpp"
+ #include "gun_compact_motion.hpp"
++#include "gun_component_runs.hpp"
+ #include "golx/engines/gun_engine.hpp"
+ 
+ #include <algorithm>
+@@ -38,6 +39,32 @@
+ namespace golx {
+ namespace {
+ 
++// Gun verification requires the original deterministic component order, not merely
++// the set of occupied cells. This bounded, exact alternate path also preserves the
++// row-major ordering inside every returned pattern. No shape or rule is assumed.
++static bool gun_run_enabled() {
++    static const bool enabled=[] { const char* value=std::getenv("GOLX_GUN_COMPONENT_RUNS");
++        return value && std::string_view(value)=="1"; }();
++    return enabled;
++}
++static std::vector<MooreComponent> gun_moore_components(const SparseTileGrid& grid) {
++    if (gun_run_enabled()) {
++        int64_t x0=0,y0=0,x1=0,y1=0;
++        if(!grid.bounding_box(x0,y0,x1,y1)) return {};
++        std::vector<MooreComponent> out;
++        thread_local detail::ComponentRuns window;
++        if(window.extract(grid,x0,y0,x1,y1,out)) return out;
++    }
++    return extract_moore_components(grid);
++}
++static std::vector<MooreComponent> gun_moore_components(const Pattern2D& pat) {
++    if(!gun_run_enabled()) return extract_moore_components(pat);
++    if(pat.cells.empty()) return {};
++    SparseTileGrid grid(nullptr);
++    grid.load_pattern(pat,0,0);
++    return gun_moore_components(grid);
++}
++
+ // =============================================================================
+ // Bit / Hash / Geometry Utilities
+ // =============================================================================
+@@ -617,7 +644,7 @@ bool verify_gun_with_options(const Pattern2D& pat,
+         Pattern2D s1_pat_abs = s1.to_norm_pattern();
+         SparseTileGrid s1_grid(&compiled);
+         s1_grid.load_pattern(s1_pat_abs, s1.min_x, s1.min_y);
+-        std::vector<MooreComponent> comps = extract_moore_components(s1_grid);
++        std::vector<MooreComponent> comps = gun_moore_components(s1_grid);
+         if (comps.empty()) continue;
+ 
+         std::sort(comps.begin(), comps.end(), [](const MooreComponent& a, const MooreComponent& b) {
+@@ -1129,7 +1156,7 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
+                                    int64_t& out_ox, int64_t& out_oy,
+                                    bool& had_ships) -> bool {
+         had_ships = false;
+-        std::vector<MooreComponent> comps = extract_moore_components(grid);
++        std::vector<MooreComponent> comps = gun_moore_components(grid);
+         if (comps.size() < 2) return false;
+ 
+         struct CompTag {
+@@ -1232,7 +1259,7 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
+ 
+     // Strip causally disconnected inert bystander components from a verified gun core
+     auto peel_inert_bystanders = [&](Pattern2D& core_pat, int pg) {
+-        std::vector<MooreComponent> comps = extract_moore_components(core_pat);
++        std::vector<MooreComponent> comps = gun_moore_components(core_pat);
+         if (comps.size() <= 1) return;
+ 
+         const Radius2Activity activity(core_pat,compiled,pg);
+diff --git a/tests/test_gun_component_runs.cpp b/tests/test_gun_component_runs.cpp
+new file mode 100644
+index 0000000..83fc82b
+--- /dev/null
++++ b/tests/test_gun_component_runs.cpp
+@@ -0,0 +1,39 @@
++#include "../src/engines/gun_component_runs.hpp"
++#include <chrono>
++#include <iostream>
++#include <random>
++#include <stdexcept>
++using namespace golx;
++static void check(bool ok){if(!ok)throw std::runtime_error("component bounds, order or cells differ");}
++static void equal(const std::vector<MooreComponent>& a,const std::vector<MooreComponent>& b){
++    check(a.size()==b.size());
++    for(size_t i=0;i<a.size();++i){auto& x=a[i];auto& y=b[i];check(x.min_x==y.min_x&&x.max_x==y.max_x&&x.min_y==y.min_y&&x.max_y==y.max_y&&x.pattern.width==y.pattern.width&&x.pattern.height==y.pattern.height&&x.pattern.cells==y.pattern.cells);}
++}
++int main(){
++    detail::ComponentRuns r;std::mt19937_64 rnd(971311);size_t n=0,objects=0,refused=0;
++    // Density, edge-crossing, and negative/zero tile coordinate order.
++    for(unsigned j=0;j<2400;++j){SparseTileGrid g;int w=2+rnd()%247,h=2+rnd()%220;int ox=int(rnd()%700)-350,oy=int(rnd()%700)-350;
++        if(j%4==0){w=1+rnd()%64;h=1+rnd()%64;}else if(j%4==1){w=60+rnd()%12;h=57+rnd()%12;}
++        int pop=1+rnd()%((w*h+6)/7+5);
++        for(int i=0;i<pop;++i)g.set_cell(ox+rnd()%w,oy+rnd()%h,true);
++        int64_t x0,y0,x1,y1;check(g.bounding_box(x0,y0,x1,y1));std::vector<MooreComponent> got;
++        if(!r.extract(g,x0,y0,x1,y1,got)){++refused;continue;}auto ref=extract_moore_components(g);
++        equal(ref,got);++n;objects+=ref.size();
++    }
++    // Nonzero phases, components crossing signed tile boundaries, single-cell gaps
++    // (Chebyshev distance two), and long thin runs split at packed word seams.
++    for(int case_id=0;case_id<180;++case_id){
++        auto spec=parse_rule(case_id%2 ? "B3/S23" : "B3/S2-i34q");CompiledRule rule(spec);
++        SparseTileGrid g(&rule);
++        for(int y=-12;y<=14;++y)for(int x=-92;x<=85;++x){
++            if((rnd()&15)==0 || (y==case_id%7 && (x+96)%17!=0))g.set_cell(x,y,true);
++        }
++        g.step(1+case_id%9);
++        int64_t x0,y0,x1,y1;if(!g.bounding_box(x0,y0,x1,y1))continue;
++        std::vector<MooreComponent> got;check(r.extract(g,x0,y0,x1,y1,got));
++        equal(extract_moore_components(g),got);++n;objects+=got.size();
++    }
++    {SparseTileGrid g;g.set_cell(-1024,0,true);g.set_cell(1024,0,true);int64_t x0,y0,x1,y1;
++      std::vector<MooreComponent> out;check(g.bounding_box(x0,y0,x1,y1));check(!r.extract(g,x0,y0,x1,y1,out));++refused;}
++    std::cout<<"ordered exact extractions="<<n<<" total components="<<objects<<" sparse fallback="<<refused<<'\n';return n<1000;
++}
