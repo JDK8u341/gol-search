@@ -1,0 +1,22 @@
+diff --git a/src/cuda/soup_cuda.cu b/src/cuda/soup_cuda.cu
+index 7a2ccb0..bec95cf 100644
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -2980,11 +2980,12 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+             empty_512 = (!__syncthreads_or(cur_or != 0u)) && !border_512;
+         }
+ 
+-        const bool stabilized_clean = (p2_eq || empty_512 || hash_periodic) && !border_512;
+-        const bool maxgen_clean = (gen >= max_gen) && !border_512;
+-        if (tracked && (stabilized_clean || maxgen_clean) && tid < meta.peeled_cnt) {
+-            atomicAdd(&d_counts->ship_counts[s_track[tid].ship_class], 1u);
+-        }
++        // A pair that is physically periodic can still have a different
++        // radius-two decomposition in its odd and even phases. Preserve
++        // the reference CPU census path: pass both untouched final phases
++        // and all glider tracks, even after a successful settle/empty test.
++        const bool stabilized_clean = !tracked && (p2_eq || empty_512 || hash_periodic) && !border_512;
++        const bool maxgen_clean = !tracked && (gen >= max_gen) && !border_512;
+ 
+         if (empty_512 && (stabilized_clean || maxgen_clean)) {
+             if (!is_sample) {
