@@ -1,0 +1,72 @@
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index b02e46c..5b6ebca 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -7360,12 +7360,23 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+ 
+         const bool trace_phases = workers[0]->trace_host;
+         double trace_callback = 0.0, trace_deferred = 0.0;
++        double trace_dedup = 0.0, trace_gpu_screen = 0.0, trace_encode = 0.0, trace_merge = 0.0;
++        uint64_t trace_n_deferred = 0, trace_n_unique = 0, trace_types[3]{};
+         auto flush_deferred_ash = [&]() {
+             SoupHostTraceTimer deferred_timer(trace_phases ? &trace_deferred : nullptr);
+             size_t total_def = 0;
+             for (const auto& w : workers) total_def += w->deferred_ash.size();
+             if (total_def == 0) return;
+ 
++            using TraceClock = std::chrono::steady_clock;
++            auto trace_start = trace_phases ? TraceClock::now() : TraceClock::time_point{};
++            auto mark_trace = [&](double& dst) {
++                if (trace_phases) {
++                    auto now = TraceClock::now();
++                    dst += std::chrono::duration<double>(now - trace_start).count();
++                    trace_start = now;
++                }
++            };
+             std::vector<const Pattern2D*> unique_ptrs;
+             unique_ptrs.reserve(total_def);
+             std::unordered_map<uint64_t, std::vector<uint32_t>> dedup_map;
+@@ -7393,12 +7404,16 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+                 }
+             }
+ 
++            mark_trace(trace_dedup);
++            if (trace_phases) { trace_n_deferred += total_def; trace_n_unique += unique_ptrs.size(); }
+             const int max_p = (cfg.max_gen >= 1024) ? 4096 : 1024;
+             std::vector<uint8_t> is_patho(unique_ptrs.size(), 0u);
+             if (unique_ptrs.size() >= 8) {
+                 cuda::screen_ash_periods_cuda(plan, max_p, unique_ptrs, is_patho);
+             }
+ 
++            mark_trace(trace_gpu_screen);
++            if (trace_phases) for (uint8_t cls : is_patho) if (cls < 3) ++trace_types[cls];
+             std::vector<std::string> unique_codes(unique_ptrs.size());
+             std::vector<uint32_t> todo_cpu;
+             todo_cpu.reserve(unique_ptrs.size());
+@@ -7447,6 +7462,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+                 }
+             }
+ 
++            mark_trace(trace_encode);
+             for (auto& w : workers) {
+                 WorkerContext& ctx = *w;
+                 for (const auto& da : ctx.deferred_ash) {
+@@ -7463,6 +7479,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+                 }
+                 ctx.deferred_ash.clear();
+             }
++            mark_trace(trace_merge);
+         };
+         try {
+             auto on_view = [&](const cuda::GpuSoupChunkView& view) {
+@@ -7551,6 +7568,10 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+         if (trace_phases) {
+             std::fprintf(stderr, "GOLX_SOUP_TRACE callback_wall=%.6f deferred_within_callback=%.6f\n",
+                          trace_callback, trace_deferred);
++            std::fprintf(stderr, "GOLX_SOUP_TRACE deferred_parts dedup=%.6f screen=%.6f encode=%.6f merge=%.6f "
++                "n=%llu unique=%llu unknown=%llu pathological=%llu still=%llu\n", trace_dedup, trace_gpu_screen,
++                trace_encode, trace_merge, (unsigned long long)trace_n_deferred, (unsigned long long)trace_n_unique,
++                (unsigned long long)trace_types[0], (unsigned long long)trace_types[1], (unsigned long long)trace_types[2]);
+             const char* kinds[] = {"settled", "periodic_gt2", "cpu_continue"};
+             for (unsigned i = 0; i < 12; ++i) {
+                 uint64_t n = 0; double sec = 0.0;
