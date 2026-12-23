@@ -1,0 +1,164 @@
+diff --git a/src/cuda/soup_cuda.cu b/src/cuda/soup_cuda.cu
+index e811e50..45b6f7b 100644
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -15,6 +15,7 @@
+ #include "soup_vertical_life.cuh"
+ #include "soup_tile_wake.hpp"
+ #include "soup_glider_ray.hpp"
++#include "soup_phase_guard.hpp"
+ #include "period_history.hpp"
+ 
+ namespace golx::cuda {
+@@ -2952,7 +2953,33 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+         // these checks, even if its Life cells are physically exact.
+         // Accept only a certified period <= 2 or empty terminal; for
+         // every other outcome, replay the SAME original CPU handoff.
+-        const bool proved_terminal = !border_512 && (p2_eq || empty_512);
++        bool phase_invariant = true;
++        if (tracked && !ray_failed && !border_512 && p2_eq && !empty_512) {
++            // In a genuine P2 orbit, identical support is phase invariant.
++            // Allow changes only in provably isolated blinkers, which each
++            // contribute precisely xp2_7 in either phase. The unchanging
++            // remainder is then identical, including its component grouping.
++            auto read7 = [&](int phase, int x, int y) -> uint32_t {
++                const auto row = planes[cur_plane ^ phase][y + 1];
++                const int w = x >> 5, shift = x & 31;
++                uint32_t vals = row[w] >> shift;
++                if (shift > 25) vals |= row[w + 1] << (32 - shift);
++                return vals & 0x7fu;
++            };
++            bool bad = false;
++            for (int dr = 0; dr < 4 && !bad; ++dr) {
++                const int y = y_lane + 32 * dr;
++                const auto a = planes[cur_plane][y + 1], b = planes[cur_plane ^ 1][y + 1];
++                for (int w = 0; w < 16 && !bad; ++w) {
++                    for (uint32_t diff = a[w] ^ b[w]; diff; diff &= diff - 1) {
++                        const int x = 32 * w + __ffs(static_cast<int>(diff)) - 1;
++                        if (!detail::change_is_blinker_arm_512(read7, x, y)) { bad = true; break; }
++                    }
++                }
++            }
++            phase_invariant = !__syncthreads_or(bad);
++        }
++        const bool proved_terminal = !border_512 && phase_invariant && (p2_eq || empty_512);
+         if (ray_failed || (tracked && !proved_terminal)) {
+             // Recovery uses the two immutable 256-square handoff phases
+             // and the ORIGINAL 256-coordinate tracks, not the unchecked
+diff --git a/src/cuda/soup_phase_guard.hpp b/src/cuda/soup_phase_guard.hpp
+new file mode 100644
+index 0000000..6b88a5b
+--- /dev/null
++++ b/src/cuda/soup_phase_guard.hpp
+@@ -0,0 +1,34 @@
++#pragma once
++#if defined(__CUDACC__)
++#define GOLX_PHASE_HD __host__ __device__ __forceinline__
++#else
++#define GOLX_PHASE_HD inline
++#endif
++
++namespace golx::cuda::detail {
++// Both phases must be exact swapped three-cell blinkers inside a 7x7
++// box. Its two empty outer cells separate the union of their supports
++// from other matter for the radius-two component graph in BOTH phases.
++// Extra nearby matter or the outer edge is a safe rejection, not a match.
++template<class Read7>
++GOLX_PHASE_HD bool isolated_blinker_512(const Read7& read7, int cx, int cy) {
++    if (cx < 3 || cy < 3 || cx > 508 || cy > 508) return false;
++    const unsigned first_mid = read7(0, cx - 3, cy);
++    const bool first_horizontal = first_mid == 0x1cu;
++    if (!first_horizontal && first_mid != 8u) return false;
++    for (int y = -3; y <= 3; ++y) {
++        const unsigned h = y == 0 ? 0x1cu : 0u;
++        const unsigned v = (y >= -1 && y <= 1) ? 8u : 0u;
++        if (read7(0, cx - 3, cy + y) != (first_horizontal ? h : v) ||
++            read7(1, cx - 3, cy + y) != (first_horizontal ? v : h)) return false;
++    }
++    return true;
++}
++
++template<class Read7>
++GOLX_PHASE_HD bool change_is_blinker_arm_512(const Read7& read7, int x, int y) {
++    return isolated_blinker_512(read7, x - 1, y) || isolated_blinker_512(read7, x + 1, y) ||
++           isolated_blinker_512(read7, x, y - 1) || isolated_blinker_512(read7, x, y + 1);
++}
++}  // namespace golx::cuda::detail
++#undef GOLX_PHASE_HD
+diff --git a/tests/test_soup_phase_guard.cpp b/tests/test_soup_phase_guard.cpp
+new file mode 100644
+index 0000000..7cdf55d
+--- /dev/null
++++ b/tests/test_soup_phase_guard.cpp
+@@ -0,0 +1,71 @@
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <iterator>
++#include <random>
++#include <set>
++#include <utility>
++#include <vector>
++#include "../src/cuda/soup_phase_guard.hpp"
++
++using XY = std::pair<int,int>;
++using Cells = std::set<XY>;
++using Pair = std::array<Cells,2>;
++
++Cells step(const Cells& s) {
++    Cells out;
++    for (auto [x,y] : s) for (int j=-1;j<=1;++j) for (int i=-1;i<=1;++i) {
++        int n=0;
++        for(int dy=-1;dy<=1;++dy) for(int dx=-1;dx<=1;++dx)
++            if(dx||dy) n+=int(s.count({x+i+dx,y+j+dy}));
++        if (n==3 || (n==2 && s.count({x+i,y+j}))) out.emplace(x+i,y+j);
++    }
++    return out;
++}
++
++// A slow D4-normalized geometry signature per literal radius-2 component.
++std::multiset<std::vector<XY>> components(Cells s) {
++    std::multiset<std::vector<XY>> out;
++    while(!s.empty()) {
++        std::vector<XY> q{*s.begin()};s.erase(s.begin());
++        for(size_t k=0;k<q.size();++k) for(int dy=-2;dy<=2;++dy) for(int dx=-2;dx<=2;++dx) {
++            XY p{q[k].first+dx,q[k].second+dy}; if(s.erase(p)) q.push_back(p);
++        }
++        std::vector<XY> best;
++        for(int t=0;t<8;++t){auto v=q;int x0=1000,y0=1000;for(auto& [x,y]:v){
++            if(t&1)std::swap(x,y);if(t&2)x=-x;if(t&4)y=-y;x0=std::min(x0,x);y0=std::min(y0,y);
++        }for(auto& [x,y]:v){x-=x0;y-=y0;}std::sort(v.begin(),v.end());if(best.empty()||v<best)best=v;}
++        out.insert(best);
++    }
++    return out;
++}
++
++bool certify(const Pair& p) {
++    auto read7=[&](int t,int x,int y){unsigned u=0;for(int i=0;i<7;++i)u|=unsigned(p[t].count({x+i,y}))<<i;return u;};
++    Cells d;std::set_symmetric_difference(p[0].begin(),p[0].end(),p[1].begin(),p[1].end(),std::inserter(d,d.end()));
++    for(auto [x,y]:d) if(!golx::cuda::detail::change_is_blinker_arm_512(read7,x,y))return false;
++    return true;
++}
++
++int main() {
++    std::mt19937 rng(248);
++    for(int trial=0;trial<100;++trial) {
++        Cells s;
++        for(int i=0;i<10;++i){int x=9+i*49+rng()%8,y=9+int(rng()%480);
++            if(rng()&1){s.emplace(x,y);s.emplace(x+1,y);s.emplace(x,y+1);s.emplace(x+1,y+1);}
++            else {bool h=rng()&1;for(int j=-1;j<=1;++j)s.emplace(x+(h?j:0),y+(h?0:j));}
++        }
++        Pair p{s,step(s)}; if(step(p[1])!=s || !certify(p) || components(p[0])!=components(p[1])) return 1;
++    }
++    for(int cx: {3,31,32,63,64,508}) for(int cy: {3,31,32,508}) {
++        Pair p;for(int i=-1;i<=1;++i){p[0].emplace(cx+i,cy);p[1].emplace(cx,cy+i);}
++        if(!certify(p)) return 2;
++        // Every extraneous bit in the certificate rectangle must reject.
++        for(int dy=-3;dy<=3;++dy) for(int dx=-3;dx<=3;++dx){auto q=p;XY z{cx+dx,cy+dy};
++            if(q[0].count(z)||q[1].count(z))continue; q[0].insert(z);q[1].insert(z);
++            if(certify(q))return 3;
++        }
++    }
++    Pair bad{{{{10,10},{11,10},{12,10}},{{10,10},{11,10},{12,11}}}};
++    if(certify(bad))return 4;
++}
