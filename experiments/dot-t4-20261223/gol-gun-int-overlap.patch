@@ -1,0 +1,20 @@
+diff --git a/src/engines/gun_engine.cpp b/src/engines/gun_engine.cpp
+index e6f3484..94f37e7 100644
+--- a/src/engines/gun_engine.cpp
++++ b/src/engines/gun_engine.cpp
+@@ -2096,9 +2096,14 @@ GunResult run_gun_search(const GunConfig& cfg,
+         bool gpu = try_gpu;
+         size_t screened = 0;
+         if (gpu) {
++            // Emit the original full logical batch, same IDs and stop/ordering. Only
++            // overlap an already-independent GPU INT screen with previous host
++            // verification. Require a large batch, ≥2 workers and no wall limit.
++            const bool overlap_int = rule.kind==RuleKind::IsotropicINT &&
++                [] {const char* e=std::getenv("GOLX_GPU_INT_OVERLAP");return e && std::string_view(e)=="1";}();
+             const bool overlap = can_split && nthreads > 1 && count >= 16384 &&
+                 cfg.max_time_sec <= 0 && !desktop::enabled.load(std::memory_order_relaxed) &&
+-                gpu_plan.tier == cuda::GpuRuleTier::B3S23Fast;
++                (gpu_plan.tier == cuda::GpuRuleTier::B3S23Fast || overlap_int);
+             // Balance the parts instead of leaving a tiny launch at the
+             // end. Larger batches have enough work for three launches.
+             const size_t parts = !overlap ? 1 : (count <= 24576 ? 2 : 3);

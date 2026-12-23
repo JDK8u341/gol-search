@@ -1,0 +1,161 @@
+diff --git a/src/cuda/soup_cuda.cu b/src/cuda/soup_cuda.cu
+index c6769cd..237629a 100644
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -14,6 +14,7 @@
+ #include "gpu_kernels_common.cuh"
+ #include "soup_vertical_life.cuh"
+ #include "soup_tile_wake.hpp"
++#include "soup_ray_slack.hpp"
+ #include "period_history.hpp"
+ 
+ namespace golx::cuda {
+@@ -1718,6 +1719,7 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+     __shared__ uint4 s_halo[2][16][2];
+     __shared__ uint32_t s_warp_red[8];
+     __shared__ uint32_t s_loop_flags[2];
++    __shared__ int ray_warp_min[8];
+     __shared__ uint32_t s_changed_cols[2][8];
+     __shared__ uint32_t s_work_idx;
+     __shared__ uint32_t s_block_flag;
+@@ -1888,6 +1890,32 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+             return !__syncthreads_or(bad);
+         };
+ 
++        // Positive budgets prove future four-generation checks; changes in
++        // the track set invalidate them. A terminal check of BOTH original
++        // phase boards remains unconditional, whether or not we have a budget.
++        int ray_checks_left=0;
++        auto checked_ray_budget=[&]() -> int {
++            const uint32_t row[8]={cur_lo.x,cur_lo.y,cur_lo.z,cur_lo.w,
++                                   cur_hi.x,cur_hi.y,cur_hi.z,cur_hi.w};
++            int lo=256,hi=-1;
++            #pragma unroll
++            for(int w=0;w<8;++w) if(row[w]) {
++                lo=min(lo,32*w+(__ffs(static_cast<int>(row[w]))-1));
++                hi=max(hi,32*w+31-__clz(row[w]));
++            }
++            int gap=33;
++            if(hi>=0) for(uint32_t k=0;k<s_npeeled && gap>0;++k)
++                gap=min(gap,detail::peeled_ray_row_gap(y,lo,hi,s_peeled[k],gen));
++            #pragma unroll
++            for(int off=16;off;off>>=1)gap=min(gap,__shfl_down_sync(0xffffffffu,gap,off));
++            if(lane==0)ray_warp_min[warp_id]=gap;
++            __syncthreads();
++            int block_gap=33;
++            #pragma unroll
++            for(int w=0;w<8;++w)block_gap=min(block_gap,ray_warp_min[w]);
++            return detail::safe_four_checks(block_gap);
++        };
++
+         uint32_t awake_cols = 255u;
+         while (gen + 2 <= limit_gen) {
+             const uint32_t evolve = steps_since_peel == 0 ? 255u : awake_cols;
+@@ -1995,7 +2023,14 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+ 
+             // Speed-of-light strict ray verification every 4 gens
+             if (s_npeeled > 0u && ((steps_in_b2 & 3) == 0)) {
+-                if (!verify_all_peeled_rays_256(cur_lo, cur_hi, gen)) {
++                bool clear;
++                if constexpr(Tier==GpuRuleTier::B3S23Fast) {
++                    if(ray_checks_left>0) { --ray_checks_left;clear=true; }
++                    else { ray_checks_left=checked_ray_budget();clear=ray_checks_left>=0; }
++                } else {
++                    clear=verify_all_peeled_rays_256(cur_lo,cur_hi,gen);
++                }
++                if (!clear) {
+                     if (tid == 0u) s_peel_aborted = 1u;
+                     __syncthreads();
+                     break;
+@@ -2160,6 +2195,7 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+                             const uint32_t rem_nz = cur_lo.x | cur_lo.y | cur_lo.z | cur_lo.w |
+                                                     cur_hi.x | cur_hi.y | cur_hi.z | cur_hi.w;
+                             steps_since_peel = 0;
++                            ray_checks_left=0; // newly peeled track has no certificate yet
+                             hash_cnt = 0;
+                             cand_period_slots = 0;
+                             if (!__syncthreads_or(rem_nz != 0u)) {
+diff --git a/src/cuda/soup_ray_slack.hpp b/src/cuda/soup_ray_slack.hpp
+new file mode 100644
+index 0000000..968f29c
+--- /dev/null
++++ b/src/cuda/soup_ray_slack.hpp
+@@ -0,0 +1,31 @@
++#pragma once
++#include <cstdint>
++#if defined(__CUDACC__)
++#define GOLX_RAY_SLACK_HD __host__ __device__ __forceinline__
++#else
++#define GOLX_RAY_SLACK_HD inline
++#endif
++
++namespace golx::cuda::detail {
++// Signed Chebyshev separation from the forbidden prefix/suffix rectangle
++// (half-plane for an orthogonal ship), for one NONEMPTY row. gap<=0 matches
++// the original kSep==10 predicate exactly. max(xgap,ygap) is exact here:
++// y is fixed across a row and the nearest x is one of its two extremal bits.
++template<class Ship>
++GOLX_RAY_SLACK_HD int peeled_ray_row_gap(int y, int lo, int hi, const Ship& p, int gen) {
++    const int dt = gen - p.gen_peeled;
++    const int steps = p.period==4 ? dt/4 : dt/static_cast<int>(p.period);
++    const int x = static_cast<int>(p.x0) + steps*static_cast<int>(p.dx);
++    const int sy = static_cast<int>(p.y0) + steps*static_cast<int>(p.dy);
++    const int gx=p.dx>0 ? x-9-hi : lo-(x+static_cast<int>(p.w)-1+9);
++    const int gy=p.dy>0 ? sy-9-y : y-(sy+static_cast<int>(p.h)-1+9);
++    return p.dx==0 ? gy : (p.dy==0 ? gx : (gx>gy?gx:gy));
++}
++// A radius-one quiescent automaton can spread at most one cell per
++// generation. The forbidden set of a monotonically outward track only
++// shrinks. Every sampled future time d<gap is therefore certainly clear.
++GOLX_RAY_SLACK_HD int safe_four_checks(int gap) {
++    return gap<=0 ? -1 : (gap>=33 ? 8 : ((gap-1)/4));
++}
++}
++#undef GOLX_RAY_SLACK_HD
+diff --git a/tests/test_soup_ray_slack.cpp b/tests/test_soup_ray_slack.cpp
+new file mode 100644
+index 0000000..4a61964
+--- /dev/null
++++ b/tests/test_soup_ray_slack.cpp
+@@ -0,0 +1,41 @@
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <random>
++#include "../src/cuda/soup_ray_slack.hpp"
++struct Track{int x0,y0,dx,dy,w,h,period,gen_peeled;};
++bool contains(int x,int y,Track t,int g) {
++    const int s=(g-t.gen_peeled)/t.period;
++    const int x0=t.x0+s*t.dx,y0=t.y0+s*t.dy,x1=x0+t.w-1,y1=y0+t.h-1;
++    const bool xb=t.dx>0 ? x>x0-10 : x<x1+10;
++    const bool yb=t.dy>0 ? y>y0-10 : y<y1+10;
++    return t.dx==0 ? yb : (t.dy==0 ? xb : (xb&&yb));
++}
++int main(){
++    std::mt19937 rng(388208); unsigned certified=0;
++    for(int i=0;i<20000;++i){
++        std::array<bool,256> row{};int lo=256,hi=-1;
++        int y=rng()%256;
++        Track p{int(rng()%280)-12,int(rng()%280)-12,int(rng()%5)-2,int(rng()%5)-2,
++                1+int(rng()%6),1+int(rng()%6),2+int(rng()%6),int(rng()%1000)};
++        int g=p.gen_peeled+int(rng()%256);
++        for(int j=0;j<1+int(rng()%20);++j){int x=rng()%256;row[x]=true;lo=std::min(lo,x);hi=std::max(hi,x);}
++        bool literal=false; for(int x=lo;x<=hi;++x)if(row[x])literal |= contains(x,y,p,g);
++        using namespace golx::cuda::detail;
++        int gap=peeled_ray_row_gap(y,lo,hi,p,g);
++        if((gap<=0)!=literal) return 1;
++        int h=safe_four_checks(gap);
++        if(h>0){
++            ++certified;
++            // The worst possible descendant of any original cell at d
++            // is within its Chebyshev square. The worst corner is monotone
++            // in the track's directions (also valid for a clipped board).
++            for(int d=1;d<=4*h;++d)for(int x=lo;x<=hi;++x)if(row[x]) {
++                int xx=x+(p.dx>0?d:-d),yy=y+(p.dy>0?d:-d);
++                if(contains(xx,yy,p,g+d))return 2;
++            }
++        }
++    }
++    std::printf("20000 literal quadrant comparisons; %u forward light-cone certificates\n",certified);
++}
