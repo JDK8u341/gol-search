@@ -1,0 +1,174 @@
+{
+  "schema": "GOLX T4 timing and aggregate correctness only",
+  "stage_commit": "3bcbf336f3aeff14a95171302e0b456f6cf40102",
+  "stage_patch_sha256": "9aa925f5c6f140dfaab861c5807dba1b15b81e89863411aee736c824ae2d3a08",
+  "unscored_live_oracle_T4_bin": "e70a5817c486828e5ea3ecaa28f0f8d2404350344f1337fd0bcf29820c2b05f5",
+  "unmodified_release_T4_bin": "b0009dc979d058e8cb671ef8a539ef63f0c46aa18e29365da408c754a3826c73",
+  "normalization_each_full_G1_and_alternate_G1_G3_1000_indices": true,
+  "real_oracle": {
+    "empty": 47750010,
+    "one": 8952010,
+    "adjacent_two": 11423368,
+    "other": 10445268,
+    "all_match_prior_independent_profile": true,
+    "first_errors": 0,
+    "second_errors": 0,
+    "wake_errors": 0,
+    "status_errors": 0,
+    "delta_errors": 0,
+    "odd_errors": 0
+  },
+  "cpu_colab_in_place_model": {
+    "actual_handoffs": 38,
+    "random_boards": 160,
+    "neighborhoods": 4608,
+    "sparse_halves": 9984,
+    "physically_selected_words": 7764864,
+    "reduced_delta_rows": 199232,
+    "all_open_boundary_states_exact": true
+  },
+  "fresh_release_cold_CLI_5pairs_on_V4b": {
+    "G1": [
+      [
+        [
+          1.76269,
+          1.948376
+        ],
+        [
+          1.580621,
+          1.752503
+        ],
+        [
+          1.57753,
+          1.747775
+        ],
+        [
+          1.7138,
+          1.926972
+        ],
+        [
+          2.356331,
+          2.569856
+        ]
+      ],
+      [
+        [
+          2.443303,
+          2.638102
+        ],
+        [
+          1.611031,
+          1.786701
+        ],
+        [
+          1.592128,
+          1.762052
+        ],
+        [
+          1.59765,
+          1.771166
+        ],
+        [
+          1.633949,
+          1.808647
+        ]
+      ],
+      true
+    ],
+    "G3": [
+      [
+        [
+          0.733572,
+          0.997014
+        ],
+        [
+          0.765639,
+          1.045374
+        ],
+        [
+          0.762125,
+          0.980374
+        ],
+        [
+          1.105044,
+          1.421554
+        ],
+        [
+          1.010218,
+          1.295873
+        ]
+      ],
+      [
+        [
+          0.797978,
+          1.080806
+        ],
+        [
+          0.814266,
+          1.10032
+        ],
+        [
+          0.700876,
+          0.89839
+        ],
+        [
+          0.866375,
+          1.180153
+        ],
+        [
+          0.811821,
+          1.059894
+        ]
+      ],
+      true
+    ]
+  },
+  "separate_unscored_one_Nsight_capture_per_switch_same_colab_T4": {
+    "kernel_ms_off_on": [
+      [
+        112.164688,
+        54.453636,
+        50.405804,
+        50.900003,
+        49.386141,
+        54.845535,
+        8.232912
+      ],
+      [
+        98.118214,
+        65.666911,
+        64.976459,
+        65.284678,
+        63.873535,
+        69.322111,
+        11.372216
+      ]
+    ],
+    "sums": {
+      "off": {
+        "stage_b2_256_kernel": 380.388719,
+        "stage_b_128_kernel": 187.518854,
+        "wire_run": 732.304671,
+        "stage_a_pipeline_kernel": 11.37708
+      },
+      "on": {
+        "stage_b2_256_kernel": 438.614124,
+        "stage_b_128_kernel": 154.257805,
+        "wire_run": 660.669171,
+        "stage_a_pipeline_kernel": 9.327324
+      }
+    },
+    "matched_launch_shapes": true,
+    "full_normalized_census_equal": {
+      "off": true,
+      "on": true
+    },
+    "summed_B2_ratio": 0.8672514134542553,
+    "median_launch_ratio": 0.7796623121890867,
+    "launch_wins": 1,
+    "unchanged_B128_ratio": 1.2156198773864313,
+    "relative_B2_over_B128": 0.7134231922225851,
+    "material": false
+  },
+  "decision": "Rejected. Isolated G1 ratio of medians 1.06379 but paired median 0.99083 and 2/5 wins. B256 in profiler regresses with six of seven launches slower despite unchanged B128 getting faster. Not integrated, no additional speculative suite."
+}
