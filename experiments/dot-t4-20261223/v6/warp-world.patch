@@ -1,0 +1,589 @@
+diff --git a/src/cuda/resident24/pool24.cu b/src/cuda/resident24/pool24.cu
+index 6ebae47..ce97b08 100644
+--- a/src/cuda/resident24/pool24.cu
++++ b/src/cuda/resident24/pool24.cu
+@@ -4,6 +4,7 @@
+ #include "resident_wave.cuh"
+ #include "onchip24.cuh"
+ #include "wire24.hpp"
++#include "warp_world.cuh"
+ #include <algorithm>
+ #include <chrono>
+ #include <cstdio>
+@@ -26,6 +27,51 @@ __global__ void wire_load(BatchState* state,BatchState* before,Execution*exec,co
+ template<bool Plane,bool Order=false> __global__ void wire_run(BatchState*s,Work*w,Execution*e,const Wire*h,int limit,Pause*p,bool filtered){
+     int i=blockIdx.x,slot=h[i].slot;onchip_span<Plane,Order>(s[slot],e[slot],limit,p+i,w+slot,filtered);
+ }
++// Shared-L1 and scheduler occupancy are per independent soup, not per 128-lane
++// CTA. Warp-local divergence cannot stall another job at a block barrier.
++template<int Jobs,bool Audit=false> __global__ void wire_warps(BatchState*s,Execution*e,const Wire*h,int n,int limit,Pause*p,ww::Counters* audit=nullptr){
++    __shared__ ww::Store local[Jobs];int w=threadIdx.x>>5,i=blockIdx.x*Jobs+w;
++    if(i<n){const int slot=h[i].slot;ww::span<Audit>(local[w],s[slot],e[slot],limit,p+i,Audit?audit+i:nullptr);}
++}
++// The original input is immutable until wire_pack. Most lanes never enter;
++// a soft growth spill restores **both** native phases and all gate/track input
++// before the original wider CTA interpreter replays the full original span.
++template<bool Always=false> __global__ void wire_warp_rescue(BatchState*s,const BatchState*before,Work*w,Execution*e,const Wire*h,const u32*din,int limit,Pause*p,bool filtered){
++    const int i=blockIdx.x,tid=threadIdx.x,route=Always?-2:p[i].rounds;
++    if(route>=0)return;const auto&z=h[i];int slot=z.slot;auto&g=s[slot];auto&ex=e[slot];
++    if(route==-2){const auto&old=before[slot];const auto*d=din+z.offset;
++      for(int j=tid;j<z.nt;j+=blockDim.x)g.t[j]=old.t[j];
++      for(int j=tid;j<z.na;j+=blockDim.x)g.active[j]=u16(d[j]);
++      for(int j=tid;j<z.ntracks;j+=blockDim.x)memcpy(ex.tracks+j,d+z.na+j*trackw,sizeof(Track));
++      if(!tid){g.nt=z.nt;g.na=z.na;g.ne=g.nn=0;g.overflow=false;g.live=z.live;g.last_b4=z.last_b4;g.last_odd=z.last_odd;ex.c=z.ctl;ex.ntracks=z.ntracks;}
++    }
++    __syncthreads();
++    onchip_span<false>(g,ex,limit,p+i,w+slot,filtered);
++}
++#ifdef R24_WARP_VERIFY_TRANSACTIONS
++// Independent original one-world CTA, including true input control cadence,
++// runs on another state slot. Instrumentation exists ONLY in this QA build.
++struct TxAudit {ww::Counters world;int errors,gate,at,tracks;};
++__global__ void warp_verify(const Wire*h,const BatchState*states,const Execution*ex,const Pause*pa,
++ const BatchState*refs,const Execution*rx,const Pause*rp,const ww::Counters*a,TxAudit*out){
++ int i=blockIdx.x,slot=h[i].slot,t=threadIdx.x;const auto&g=states[slot];const auto&v=refs[slot];auto A=pa[i];auto B=rp[i];
++ const auto&e=ex[slot];const auto&r=rx[slot];int err=0;
++ if(A.why!=B.why||A.rounds!=B.rounds||A.post!=B.post||g.overflow!=v.overflow)err|=1;
++ if(!g.overflow&&!v.overflow&&A.why!=Gate::capacity&&B.why!=Gate::capacity){
++  if(g.nt!=v.nt||g.na!=v.na||g.ne!=v.ne||g.nn!=v.nn||g.live!=v.live||g.last_odd!=v.last_odd||g.last_b4!=v.last_b4)err|=2;
++  const auto& c=e.c;const auto&d=r.c;
++  if(c.at!=d.at||c.limit!=d.limit||c.count!=d.count||c.ray!=d.ray||c.peel!=d.peel||c.check!=d.check||c.force!=d.force||
++   c.peel_enabled!=d.peel_enabled||c.allow!=d.allow||c.device_peel!=d.device_peel||e.ntracks!=r.ntracks)err|=4;
++  if(t<32&&c.hist[t]!=d.hist[t])err|=4;
++  for(int j=t;j<min(g.na,v.na);j+=blockDim.x)if(g.active[j]!=v.active[j])err|=8;
++  for(int j=t;j<min(g.ne,v.ne);j+=blockDim.x)if(g.eval[j]!=v.eval[j])err|=8;
++  for(int j=t;j<min(g.nt,v.nt)*tw;j+=blockDim.x)if(word(&g.t[j/tw],j%tw)!=word(&v.t[j/tw],j%tw))err|=16;
++  for(int j=t;j<min(e.ntracks,r.ntracks)*trackw;j+=blockDim.x)if(word(e.tracks+j/trackw,j%trackw)!=word(r.tracks+j/trackw,j%trackw))err|=32;
++ }
++ __shared__ unsigned z;if(!t)z=0;__syncthreads();if(err)atomicOr(&z,unsigned(err));__syncthreads();
++ if(!t)out[i]={a[i],int(z),int(A.why),e.c.at,e.ntracks};
++}
++#endif
+ __global__ void wire_pack(const BatchState* state,const BatchState* before,const Execution* e,Wire*h,const Pause*pa,u32*chunks){
+     int i=blockIdx.x,tid=threadIdx.x;Wire&z=h[i];const int slot=z.slot;const auto&g=state[slot];const auto&old=before[slot];const auto&p=pa[i];
+     if(p.why==Gate::capacity||g.overflow){if(!tid){z.why=Gate::capacity;z.nwords=0;z.rounds=0;z.post=false;}return;}
+@@ -53,23 +99,41 @@ __global__ void wire_gather(const Wire*h,const u32*chunks,u32*linear){
+     for(int j=threadIdx.x;j<n;j+=blockDim.x)linear[start+j]=chunks[i*maxwords+j];
+ }
+ struct Pool {
+-    int slots;bool bad=false,stats=false,planes=false,order=false,filtered_wake=false;cudaStream_t stream=nullptr;cudaEvent_t ka=nullptr,kb=nullptr,ready=nullptr;
++    int slots;bool bad=false,stats=false,planes=false,order=false,filtered_wake=false,warps=false;int sms=1;cudaStream_t stream=nullptr;cudaEvent_t ka=nullptr,kb=nullptr,ready=nullptr;
+     BatchState*s=nullptr,*before=nullptr,*mir=nullptr;Work*w=nullptr;Execution*e=nullptr;Wire*h=nullptr,*hh=nullptr;
++    #ifdef R24_WARP_VERIFY_TRANSACTIONS
++    BatchState* refs=nullptr;Execution*rx=nullptr;Pause*rp=nullptr;ww::Counters*worldcounts=nullptr;TxAudit*ta=nullptr;
++#endif
+     Pause*p=nullptr;u32 *din=nullptr,*dout=nullptr,*chunks=nullptr,*hostin=nullptr,*hostout=nullptr;
+     unsigned long long calls=0,jobs=0,fails=0,rounds=0,h2d=0,d2h=0,assist_checks=0,assist_units=0,added_tracks=0;double kt=0,ct=0;
+-    Pool(int n):slots(n){const char*mode=std::getenv("GOLX_GPU_RESIDENT24_PLANES");planes=mode&&std::atoi(mode)>0;const char*om=std::getenv("GOLX_GPU_RESIDENT24_ORDER");order=om&&std::atoi(om)>0;const char*fw=std::getenv("GOLX_GPU_RESIDENT24_WAKE");filtered_wake=fw&&std::atoi(fw)>0;}
++    Pool(int n):slots(n){const char*mode=std::getenv("GOLX_GPU_RESIDENT24_PLANES");planes=mode&&std::atoi(mode)>0;const char*om=std::getenv("GOLX_GPU_RESIDENT24_ORDER");order=om&&std::atoi(om)>0;const char*fw=std::getenv("GOLX_GPU_RESIDENT24_WAKE");filtered_wake=fw&&std::atoi(fw)>0;const char*ww=std::getenv("GOLX_GPU_RESIDENT24_WARPS");warps=ww&&std::atoi(ww)>0;}
+     ~Pool(){if(stats&&calls)std::fprintf(stderr,"GOLX_R24_BATCH groups=%llu jobs=%llu accepted_waves=%llu capacity=%llu H2D=%llu D2H=%llu evolve_ms=%.3f driver_ms=%.3f\n",calls,jobs,rounds,fails,h2d,d2h,kt,ct);
+       if(stats&&added_tracks)std::fprintf(stderr,"GOLX_R24_EDITS full_two_phase_tracks=%llu\n",added_tracks);
+       if(stats&&assist_checks)std::fprintf(stderr,"GOLX_R24_ASSIST GPU_wait_checks=%llu useful_quanta=%llu\n",assist_checks,assist_units);
+       if(stream)cudaStreamSynchronize(stream);if(ready)cudaEventDestroy(ready);if(ka)cudaEventDestroy(ka);if(kb)cudaEventDestroy(kb);
++      #ifdef R24_WARP_VERIFY_TRANSACTIONS
++      cudaFree(refs);cudaFree(rx);cudaFree(rp);cudaFree(worldcounts);cudaFree(ta);
++#endif
+       cudaFree(s);cudaFree(before);cudaFree(w);cudaFree(e);cudaFree(h);cudaFree(p);cudaFree(din);cudaFree(dout);cudaFree(chunks);
+       cudaFreeHost(hh);cudaFreeHost(hostin);cudaFreeHost(hostout);if(stream)cudaStreamDestroy(stream);delete[]mir;}
+     bool ck(cudaError_t err){if(err!=cudaSuccess){if(!bad&&stats)std::fprintf(stderr,"GOLX_R24_BATCH fallback: %s\n",cudaGetErrorString(err));bad=true;}return !bad;}
+     template<class T>bool dev(T**dst,size_t n){return ck(cudaMalloc(dst,n*sizeof(T)));}
+     template<class T>bool pinned(T**dst,size_t n){return ck(cudaMallocHost(dst,n*sizeof(T)));}
+     bool init(){if(slots<=0||slots>192)return false;stats=std::getenv("GOLX_RESIDENT_STATS")!=nullptr;
++      if(warps){int dev_id;if(!ck(cudaGetDevice(&dev_id))||!ck(cudaDeviceGetAttribute(&sms,cudaDevAttrMultiProcessorCount,dev_id)))return false;}
+       if(!ck(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking)))return false;
+       if(stats&&(!ck(cudaEventCreate(&ka))||!ck(cudaEventCreate(&kb))))return false;
++      #ifdef R24_WARP_VERIFY_TRANSACTIONS
++      if(warps){
++        if(!dev(&refs,slots)||!dev(&rx,slots)||!dev(&rp,slots)||!dev(&worldcounts,slots)||!dev(&ta,slots))return false;
++        int a,b,c,d;
++        if(!ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a,wire_run<false>,128,0))
++         ||!ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b,wire_warps<1,false>,32,0))
++         ||!ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&c,wire_warps<2,false>,64,0))
++         ||!ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&d,wire_warps<4,false>,128,0)))return false;
++        std::fprintf(stderr,"GOLX_WW_OCCUPANCY sm=%d resident_jobs_per_SM old=%d single=%d dual=%d quad=%d\n",sms,a,b,2*c,4*d);
++      }
++#endif
+       mir=new(std::nothrow) BatchState[slots];const size_t heap=size_t(maxwords)*slots;
+       return mir&&dev(&s,slots)&&dev(&before,slots)&&dev(&w,slots)&&dev(&e,slots)&&dev(&h,slots)&&dev(&p,slots)&&dev(&din,heap)&&dev(&dout,heap)&&dev(&chunks,heap)&&pinned(&hh,slots)&&pinned(&hostin,heap)&&pinned(&hostout,heap);}
+     bool wait_header(R24NativeProgress progress,void*cookie){
+@@ -95,7 +159,40 @@ struct Pool {
+       if(!ck(cudaMemcpyAsync(h,hh,n*sizeof(Wire),cudaMemcpyHostToDevice,stream))||!ck(cudaMemcpyAsync(din,hostin,total*4,cudaMemcpyHostToDevice,stream)))return false;
+       wire_load<<<n,Block24,0,stream>>>(s,before,e,h,din);if(!ck(cudaGetLastError()))return false;
+       if(stats&&!ck(cudaEventRecord(ka,stream)))return false;
+-      if(order)wire_run<true,true><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p,filtered_wake);
++      if(warps&&!planes&&!order){
++        // Never pack away independent SMs for a short grid. On large waves
++        // amortize CTA metadata/order overhead across independent worlds.
++#ifdef R24_WARP_VERIFY_TRANSACTIONS
++        wire_warp_rescue<true><<<n,Block24,0,stream>>>(refs,before,w,rx,h,din,wave_limit,rp,filtered_wake);
++        if(!ck(cudaGetLastError()))return false;
++        if(!ck(cudaMemsetAsync(worldcounts,0,n*sizeof(*worldcounts),stream)))return false;
++        constexpr bool QA=true;auto*qc=worldcounts;
++        // Deliberately exercise each *production* launch template on small
++        // fixture batches, without pretending the QA dispatch is a timing.
++        const int jobs_per_cta=calls%3==0?1:calls%3==1?4:2;
++#else
++        constexpr bool QA=false;ww::Counters*qc=nullptr;const int jobs_per_cta=n>=4*sms?4:n>=2*sms?2:1;
++#endif
++        if(jobs_per_cta==4)wire_warps<4,QA><<<(n+3)/4,128,0,stream>>>(s,e,h,n,wave_limit,p,qc);
++        else if(jobs_per_cta==2)wire_warps<2,QA><<<(n+1)/2,64,0,stream>>>(s,e,h,n,wave_limit,p,qc);
++        else wire_warps<1,QA><<<n,32,0,stream>>>(s,e,h,n,wave_limit,p,qc);
++        if(!ck(cudaGetLastError()))return false;
++        wire_warp_rescue<<<n,Block24,0,stream>>>(s,before,w,e,h,din,wave_limit,p,filtered_wake);
++#ifdef R24_WARP_VERIFY_TRANSACTIONS
++        if(!ck(cudaGetLastError()))return false;
++        warp_verify<<<n,Block24,0,stream>>>(h,s,e,p,refs,rx,rp,worldcounts,ta);
++        if(!ck(cudaGetLastError()))return false;std::vector<TxAudit> audit(n);
++        if(!ck(cudaMemcpyAsync(audit.data(),ta,n*sizeof(TxAudit),cudaMemcpyDeviceToHost,stream))||!ck(cudaStreamSynchronize(stream)))return false;
++        int route[3]{},qrounds=0,qtiles=0,mixed=0;unsigned gates=0;
++        for(int j=0;j<n;++j){auto&u=audit[j];auto&c=u.world;
++          if(u.errors||c.route<0||c.route>2){std::fprintf(stderr,"WARP_TX_MISMATCH job=%d route=%d errors=%d gate=%d at=%d tracks=%d\n",j,c.route,u.errors,u.gate,u.at,u.tracks);std::abort();}
++          ++route[c.route];gates|=1u<<u.gate;if(!c.route){qrounds+=c.rounds;qtiles+=c.tiles;
++            for(int k=j-1;k>=0&&(k/jobs_per_cta==j/jobs_per_cta);--k){const auto&v=audit[k].world;
++              if(!v.route&&v.rounds&&c.rounds&&v.group==c.group&&hh[k].slot!=hh[j].slot){++mixed;break;}}}}
++        std::fprintf(stderr,"GOLX_WW_TRANSACTIONS n=%d warp=%d at_entry_wide=%d restored=%d confirmed_rounds=%d confirmed_tiles=%d actual_gate_mask=%u distinct_slot_siblings=%d lanesets=%d\n",
++         n,route[0],route[1],route[2],qrounds,qtiles,gates,mixed,jobs_per_cta);
++#endif
++      }else if(order)wire_run<true,true><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p,filtered_wake);
+       else if(planes)wire_run<true><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p,filtered_wake);
+       else wire_run<false><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p,filtered_wake);if(!ck(cudaGetLastError()))return false;
+       if(stats&&!ck(cudaEventRecord(kb,stream)))return false;
+diff --git a/src/cuda/resident24/warp_world.cuh b/src/cuda/resident24/warp_world.cuh
+new file mode 100644
+index 0000000..348ac87
+--- /dev/null
++++ b/src/cuda/resident24/warp_world.cuh
+@@ -0,0 +1,139 @@
++// Each independent lane group owns ALL decisions for one sparse native world.
++// No CTA barrier is legal here: another warp may have a different gate/length.
++#pragma once
++namespace r24 {
++namespace ww {
++constexpr int K=128,H=256;
++struct Store {
++ SMeta meta[K];u16 q[2][K],ev[K];u8 index[H];Transition out[K];Control c;
++ int nt,na,nn,ne,side,rounds,count;int64_t live;bool over,b4,odd,after;Gate why;
++};
++struct Counters {int route,rounds,tiles,slots,group;};
++__device__ __forceinline__ ControlView view(Store&s,Tile*d){return{{s.meta,d},s.q[s.side],s.nt,s.na,s.live,false};}
++__device__ __forceinline__ unsigned bucket0(int x,int y){return bucket(x,y)&(H-1);}
++__device__ __forceinline__ int find(const Store&s,int x,int y){
++ unsigned p=bucket0(x,y);for(;;){int k=s.index[p];if(!k)return -1;--k;if(s.meta[k].x==x&&s.meta[k].y==y)return k;p=(p+1)&(H-1);}
++}
++__device__ __forceinline__ void put(Store&s,int i){
++ unsigned p=bucket0(s.meta[i].x,s.meta[i].y);while(s.index[p])p=(p+1)&(H-1);s.index[p]=u8(i+1);
++}
++// A missing edge guarantees absence on legal native directories: nevertheless
++// consult the hash before allocating, just as the general native path does.
++__device__ __forceinline__ void grow(Store&s,Tile*data,int from,int dir,int l){
++ const int x=s.meta[from].x+dx(dir),y=s.meta[from].y+dy(dir);
++ int i=!l?find(s,x,y):-1;i=__shfl_sync(full,i,0);
++ if(i>=0){if(!l)s.meta[from].n[dir]=short(i);__syncwarp(full);return;}
++ i=__shfl_sync(full,s.nt,0);
++ if(i==K){if(!l)s.over=true;__syncwarp(full);return;}
++ if(!l){++s.nt;SMeta&a=s.meta[i];a.x=x;a.y=y;a.pop=0;a.dirty=255;a.rim=a.active=a.queued=a.prev_nz=0;}
++ data[i].row[l]=0;if(l<24)data[i].prev[l]=0;
++ int n=l<8?find(s,x+dx(l),y+dy(l)):-1;
++ if(l<8){s.meta[i].n[l]=short(n);if(n>=0)s.meta[n].n[7-l]=short(i);}
++ unsigned nz=__ballot_sync(full,n>=0&&s.meta[n].pop!=0);
++ if(!l){s.meta[i].nz=u8(nz);put(s,i);}__syncwarp(full);
++}
++// One source's eight destinations are distinct lattice coordinates. Allocations
++// occur in ascending direction before the collective mark; allocation alone
++// never changes queue membership or the occupied value of an old destination.
++__device__ __forceinline__ void events(Store&s,Tile*data,int i,unsigned diff,unsigned request,bool next,int l){
++ if(!diff)return;const unsigned bit=1u<<l;int dst=l<8?s.meta[i].n[l]:-1;
++ unsigned missing=__ballot_sync(full,dst<0&&(request&bit));
++ while(missing){int d=__ffs(missing)-1;missing&=missing-1;grow(s,data,i,d,l);if(s.over)return;}
++ if(l<8)dst=s.meta[i].n[l];bool take=false;
++ if((diff&bit)&&dst>=0){auto& b=s.meta[dst];if(next)b.dirty|=u8(1u<<(7-l));
++  take=!b.queued&&(!next||b.pop||(request&bit));}
++ unsigned marks=__ballot_sync(full,take);__syncwarp(full);if(!marks)return;
++ const int n=__shfl_sync(full,next?s.nn:s.na,0);
++ if(n+__popc(marks)>K){if(!l)s.over=true;__syncwarp(full);return;}
++ if(take){s.q[s.side^int(next)][n+__popc(marks&(bit-1))]=u16(dst);s.meta[dst].active=s.meta[dst].queued=1;}
++ if(!l){if(next)s.nn=n+__popc(marks);else s.na=n+__popc(marks);}__syncwarp(full);
++}
++__device__ __forceinline__ u32 nrow(const Store&s,const Tile*d,const SMeta&m,int k,int y){int n=m.n[k];return n>=0&&s.meta[n].pop?d[n].row[y]:0;}
++__device__ __forceinline__ u32 refresh(const Store&s,const Tile*d,int i,int y){
++ const SMeta&m=s.meta[i];unsigned dm=m.dirty;u32 v=d[i].row[y];
++ if(y<4||y>=28){int k=y<4?0:5,sy=y<4?y+24:y-24;
++  if(dm&(1u<<k))v=(v&~15u)|(nrow(s,d,m,k,sy)>>24&15u);
++  if(dm&(2u<<k))v=(v&~Core)|(nrow(s,d,m,k+1,sy)&Core);
++  if(dm&(4u<<k))v=(v&~0xf0000000u)|(nrow(s,d,m,k+2,sy)<<24&0xf0000000u);
++ }else{if(dm&8u)v=(v&~15u)|(nrow(s,d,m,3,y)>>24&15u);if(dm&16u)v=(v&~0xf0000000u)|(nrow(s,d,m,4,y)<<24&0xf0000000u);}
++ return v;
++}
++__device__ __forceinline__ void wake(Store&s,Tile*d,int l){
++ for(int base=0;;){int end=min(base+32,__shfl_sync(full,s.na,0));if(base>=end)return;
++  bool need=false;if(base+l<end){const auto&a=s.meta[s.q[s.side][base+l]];unsigned m=a.rim&expand_dirty(a.dirty);
++   while(m){int k=__ffs(m)-1;m&=m-1;int v=a.n[k];if(v<0||!s.meta[v].queued){need=true;break;}}}
++  unsigned todo=__ballot_sync(full,need);__syncwarp(full);
++  while(todo){int p=__ffs(todo)-1;todo&=todo-1;int id=s.q[s.side][base+p];const auto&a=s.meta[id];unsigned req=a.rim&expand_dirty(a.dirty);
++   events(s,d,id,req,req,false,l);if(s.over)return;}
++  base=end;
++ }
++}
++__device__ __forceinline__ u8 wm(const Store&s,int i,const Transition&o){return !o.pop?0u:(o.diff_rim&~s.meta[i].nz)?o.cur_rim:255u;}
++__device__ __forceinline__ void commit(Store&s,Tile*d,int i,const Transition&o,u8 request,int l){
++ auto&m=s.meta[i];if(!(o.flags&15u)){if(!l&&!m.queued)m.active=0;__syncwarp(full);return;}
++ int old=__shfl_sync(full,int(m.pop),0),pop=o.pop;
++ if(bool(old)!=bool(pop)&&l<8){int n=m.n[l];if(n>=0){auto& v=s.meta[n].nz;unsigned bit=1u<<(7-l);if(pop)v|=u8(bit);else v&=u8(~bit);}}
++ if(!l){m.pop=u16(pop);s.live+=pop-old;if(pop||m.prev_nz){m.active=1;if(!m.queued){if(s.nn>=K)s.over=true;else{s.q[s.side^1][s.nn++]=u16(i);m.queued=1;}}}else if(!m.queued)m.active=0;}
++ __syncwarp(full);if(!s.over)events(s,d,i,o.diff_rim,unsigned(o.diff_rim&request),true,l);
++}
++__device__ __forceinline__ void wave(Store&s,Tile*d,int l){
++ if(!l)s.ne=s.nn=0;__syncwarp(full);wake(s,d,l);if(s.over)return;
++ // Per-tile halo refresh in one warp may overwrite cached (never source core)
++ // bits, but all eight directions read neighbors' *core* before evaluation.
++ for(int j=0;j<s.na;++j){int id=s.q[s.side][j];auto&m=s.meta[id];int dm=__shfl_sync(full,int(m.dirty),0);
++  bool use=m.pop||m.prev_nz;if(dm){u32 v=refresh(s,d,id,l);__syncwarp(full);
++   if(!use){if(dm&0x18){int rows=__popc(__ballot_sync(full,v!=0));
++    use=rows>=3||(rows==2&&__any_sync(full,(v&(v-1))!=0))||(rows==1&&__any_sync(full,__popc(v)>=3));}
++    else use=m.nz&&__any_sync(full,v!=0);}d[id].row[l]=v;}
++  if(!l){m.dirty=m.queued=0;if(use)s.ev[s.ne++]=u16(id);else m.active=0;}
++ }__syncwarp(full);
++ const int n=s.ne;for(int j=0;j<n;++j){int id=s.ev[j];sfused(d[id],s.meta[id],s.out[j],l,j<(n&~1));}
++ __syncwarp(full);u8 flags=0;
++ for(int j=0;j<n;j+=2){int a=s.ev[j],b=j+1<n?int(s.ev[j+1]):-1;
++  // Broadcast both masks before either source can update a neighbor's nz.
++  int m=__shfl_sync(full,int(wm(s,a,s.out[j])),0),k=__shfl_sync(full,b<0?0:int(wm(s,b,s.out[j+1])),0);
++  flags|=s.out[j].flags;commit(s,d,a,s.out[j],m,l);if(s.over)return;
++  if(b>=0){flags|=s.out[j+1].flags;commit(s,d,b,s.out[j+1],k,l);if(s.over)return;}}
++ if(!l){if(n){bool b1=flags&1,b2=flags&2,b3=flags&4,b4=flags&8;
++  if(s.b4&&!b1)s.odd=true;else if(b1&&!b2)s.odd=false;else if(b2&&!b3)s.odd=true;else if(b3&&!b4)s.odd=false;s.b4=b4;}
++  s.na=s.nn;s.side^=1;}__syncwarp(full);
++}
++struct Erase {
++ Store&s;Tile*d;
++ template<class V> __device__ __forceinline__ void operator()(V&g,int ai,int id)const{
++  auto&m=s.meta[id];const int old=m.pop;s.live-=old;m.pop=0;m.active=m.queued=m.prev_nz=m.rim=0;m.dirty=255;
++  for(int y=0;y<32;++y)d[id].row[y]=0;for(int y=0;y<24;++y)d[id].prev[y]=0;
++  for(int k=0;k<8;++k){int n=m.n[k];if(n>=0){u8 flip=u8(1u<<(7-k));s.meta[n].dirty|=flip;if(old)s.meta[n].nz&=u8(~flip);}}
++  s.q[s.side][ai]=s.q[s.side][--s.na];g.na=s.na;g.live=s.live;
++ }
++};
++template<bool Audit> __device__ __forceinline__ void span(Store&s,State<cap>&g,Execution&e,int bound,Pause*out,Counters*counts){
++ const int l=threadIdx.x&31;
++ if(g.nt>K||g.na>K||g.overflow){if(!l){out->rounds=-1;if constexpr(Audit)counts->route=1;}return;}
++ if(!l){s.nt=g.nt;s.na=g.na;s.ne=s.nn=s.rounds=s.side=0;s.live=g.live;s.over=false;
++  s.odd=g.last_odd;s.b4=g.last_b4;s.c=e.c;s.count=e.ntracks;s.after=false;s.why=Gate::run;}
++ for(int k=l;k<H;k+=32)s.index[k]=0;
++ for(int k=l;k<g.na;k+=32)s.q[0][k]=g.active[k];
++ for(int i=l;i<g.nt;i+=32){const auto&a=g.t[i];auto&m=s.meta[i];m.x=a.x;m.y=a.y;m.pop=a.pop;m.nz=a.nz;m.dirty=a.dirty;
++  m.rim=a.rim;m.active=a.active;m.queued=a.queued;m.prev_nz=a.prev_nz;for(int j=0;j<8;++j)m.n[j]=short(a.nbr[j]);}
++ __syncwarp(full);if(!l){for(int i=0;i<s.nt;++i)put(s,i);s.why=s.count>track_cap?Gate::capacity:pre(view(s,g.t),s.c);}__syncwarp(full);
++ int evals=0;
++ while(s.why==Gate::run&&s.rounds<bound){
++  wave(s,g.t,l);
++  if(s.over){if(!l){out->rounds=-2;if constexpr(Audit)counts->route=2;}return;}
++  if(!l){if constexpr(Audit)evals+=s.ne;++s.rounds;s.c.at+=4;s.c.hist[s.c.count++&31]=s.live;
++   auto v=view(s,g.t);s.why=post(v,s.c,e.tracks,s.count);
++   if(s.why==Gate::possible_peel&&s.c.device_peel){Erase erase{s,g.t};if(device_peel(v,s.c,e.tracks,s.count,track_cap,erase))s.why=Gate::run;}
++   if(s.why!=Gate::run)s.after=true;else if(s.rounds<bound)s.why=pre(view(s,g.t),s.c);
++  }__syncwarp(full);
++ }
++ if(!l){*out={s.rounds,s.why,s.after};g.overflow=false;g.nt=s.nt;g.na=s.na;g.nn=s.nn;g.ne=s.ne;g.live=s.live;
++  g.last_b4=s.b4;g.last_odd=s.odd;e.c=s.c;e.ntracks=s.count;
++  if constexpr(Audit)*counts={0,s.rounds,evals,int(blockDim.x>>5),int(blockIdx.x)};}
++ for(int j=l;j<s.na;j+=32)g.active[j]=s.q[s.side][j];
++ for(int j=l;j<s.ne;j+=32)g.eval[j]=s.ev[j];
++ for(int i=l;i<s.nt;i+=32){auto&a=g.t[i];const auto&m=s.meta[i];a.x=m.x;a.y=m.y;a.pop=m.pop;a.nz=m.nz;a.dirty=m.dirty;
++  a.rim=m.rim;a.active=m.active;a.queued=m.queued;a.prev_nz=m.prev_nz;for(int j=0;j<8;++j)a.nbr[j]=m.n[j];}
++}
++} // namespace ww
++} // namespace r24
+diff --git a/tests/resident24_batch/check_batch.py b/tests/resident24_batch/check_batch.py
+index b3bc5fe..9870d09 100644
+--- a/tests/resident24_batch/check_batch.py
++++ b/tests/resident24_batch/check_batch.py
+@@ -18,7 +18,7 @@ if '--mock' in sys.argv:
+ else:
+    faultobj=out/'fault.o';subprocess.run([link[0],*cfg,'-I'+str(rdir),'-c',proto/'pool_device_faults.cpp','-o',faultobj],cwd=b,check=True)
+    link.insert(link.index('-o'),str(faultobj))
+-   nvcc=sys.argv[sys.argv.index('--device')+1];subprocess.run([nvcc,'-Dr24_pool_call=r24_real_pool_call','-Dr24_pool_assist=r24_real_pool_assist','-O3','-std=c++17','-arch=sm_75','-c',rdir/'pool24.cu','-o',bo],check=True)
++   nvcc=sys.argv[sys.argv.index('--device')+1];subprocess.run([nvcc,*(['-DR24_WARP_VERIFY_TRANSACTIONS=1'] if '--audit-warps' in sys.argv else []),'-Dr24_pool_call=r24_real_pool_call','-Dr24_pool_assist=r24_real_pool_assist','-O3','-std=c++17','-arch=sm_75','-c',rdir/'pool24.cu','-o',bo],check=True)
+    if not any('cudart' in arg for arg in link):
+       from shutil import which
+       kit=Path(which(nvcc) or nvcc).resolve().parent.parent;link.extend(['-L'+str(kit/'lib64'),'-L'+str(kit/'lib'),'-L'+str(kit/'targets/x86_64-linux/lib'),'-lcudart','-pthread','-ldl'])
+diff --git a/tests/resident24_batch/check_warp.py b/tests/resident24_batch/check_warp.py
+new file mode 100644
+index 0000000..6da1161
+--- /dev/null
++++ b/tests/resident24_batch/check_warp.py
+@@ -0,0 +1,22 @@
++"""Full T4 qualification; uses only this repo + in-runtime procedural input.
++python check_warp.py CANDIDATE_BASE PRIOR_BUILD_TREE OUT handoff.gz [nvcc] [--compile-only]
++No benchmark timings come from any oracle executable.
++"""
++from pathlib import Path
++import os,re,subprocess,shutil,sys
++here=Path(__file__).resolve().parent;tree=Path(sys.argv[1]).resolve();base=Path(sys.argv[2]).resolve();out=Path(sys.argv[3]).resolve();out.mkdir(parents=True,exist_ok=True)
++kit=sys.argv[5] if len(sys.argv)>5 else 'nvcc';only='--compile-only' in sys.argv[6:]
++kit_root=Path(shutil.which(kit) or kit).resolve().parent.parent
++ld=['-L'+str(x) for x in (kit_root/'lib',kit_root/'lib64',kit_root/'targets/x86_64-linux/lib') if x.exists()]
++subprocess.run([kit,'-O3','-std=c++17','-arch=sm_75',*ld,'-I'+str(tree/'src/cuda/resident24'),here/'test_warp_gates.cu','-o',out/'seams'],check=True)
++if not only:subprocess.run([out/'seams'],check=True)
++src=out/'src';src.mkdir(exist_ok=True)
++for fn in ('state24.hpp','resident_wave.cuh','control24.hpp','order24.hpp','onchip24.cuh','warp_world.cuh'):shutil.copyfile(tree/'src/cuda/resident24'/fn,src/fn)
++shutil.copyfile(here/'warp_oracle_kernels.cuh',src/'warp_oracle_kernels.cuh')
++shutil.copyfile(here/'device_warp_compare.cu',src/'device_wave_compare.cu')
++for fn in ('replay.cpp','check_actual_gpu.py'):shutil.copyfile(here/'native_reference'/fn,src/fn)
++subprocess.run([sys.executable,src/'check_actual_gpu.py',base,out/'native',sys.argv[4],kit]+(['--compile-only'] if only else []),check=True)
++if not only:
++ s=(out/'native/result.txt').read_text();rows=[x for x in s.splitlines() if x.startswith('GOLX_WW_NATIVE ')];assert rows,'no actual warp coverage';print(rows[-1])
++ m=dict(re.findall(r'(\w+)=(\d+)',rows[-1]));m={k:int(v) for k,v in m.items()}
++ assert m['endpoints']==15038 and m['baseline_evals']==246212 and all(m[k]>0 for k in ('warp','entry','restored','physical_rounds','physical_tiles','mixed_bound_siblings','multiwave')),m
+diff --git a/tests/resident24_batch/device_warp_compare.cu b/tests/resident24_batch/device_warp_compare.cu
+new file mode 100644
+index 0000000..b0796f9
+--- /dev/null
++++ b/tests/resident24_batch/device_warp_compare.cu
+@@ -0,0 +1,56 @@
++// Native AVX endpoint on all exact contiguous 1..8-wave windows.
++// A second production-transaction harness verifies actual scheduled first gates.
++#include "warp_oracle_kernels.cuh"
++#include <vector>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++using World=r24::State<384>;
++static bool ww_same(const World&a,const World&b,bool check_eval){
++ return a.nt==b.nt&&a.na==b.na&&a.live==b.live&&a.last_odd==b.last_odd&&a.last_b4==b.last_b4
++  &&!memcmp(a.t,b.t,a.nt*sizeof(r24::Tile))&&!memcmp(a.active,b.active,a.na*2)
++  &&(!check_eval||(a.ne==b.ne&&!memcmp(a.eval,b.eval,a.ne*2)));
++}
++extern "C" int compare_wave_batch(const World*in,const World*expected,int n,int*cap){
++ using namespace r24;struct Host{
++  World *g=nullptr,*orig=nullptr;Execution *e=nullptr,*oe=nullptr;
++  int*l=nullptr;Pause*p=nullptr;ww::Counters*count=nullptr;
++  std::vector<World> init=std::vector<World>(16),got=std::vector<World>(16);
++  std::vector<Execution> ex=std::vector<Execution>(16);
++  long long route[3]{},rounds=0,tiles=0,mixed=0,multiround=0,baseline_evals=0;int calls=0;
++ };static Host b;if(n<1||n>16)abort();
++ auto ck=[](cudaError_t v,const char*s){if(v!=cudaSuccess){fprintf(stderr,"%s: %s\n",s,cudaGetErrorString(v));abort();}};
++ if(!b.g){
++  ck(cudaMalloc(&b.g,16*sizeof(World)),"state");ck(cudaMalloc(&b.orig,16*sizeof(World)),"original");
++  ck(cudaMalloc(&b.e,16*sizeof(Execution)),"exec");ck(cudaMalloc(&b.oe,16*sizeof(Execution)),"original exec");
++  ck(cudaMalloc(&b.l,16*sizeof(int)),"bounds");ck(cudaMalloc(&b.p,16*sizeof(Pause)),"gate");ck(cudaMalloc(&b.count,16*sizeof(ww::Counters)),"evidence");
++  for(auto&a:b.ex){a={};a.c.limit=a.c.check=a.c.force=INT_MAX;}
++ }
++ int limits[16],starts[16],work[16]{};
++ for(int i=0;i<n;++i){int k=i;while(k>0&&i-k<7&&ww_same(expected[k-1],in[k],false))--k;
++  b.init[i]=in[k];limits[i]=i-k+1;starts[i]=k;for(int w=k;w<=i;++w)work[i]+=expected[w].ne;}
++ ck(cudaMemcpy(b.orig,b.init.data(),n*sizeof(World),cudaMemcpyHostToDevice),"copy input");
++ ck(cudaMemcpy(b.g,b.orig,n*sizeof(World),cudaMemcpyDeviceToDevice),"snap");
++ ck(cudaMemcpy(b.oe,b.ex.data(),n*sizeof(Execution),cudaMemcpyHostToDevice),"controls");
++ ck(cudaMemcpy(b.e,b.oe,n*sizeof(Execution),cudaMemcpyDeviceToDevice),"exec snap");
++ ck(cudaMemcpy(b.l,limits,n*sizeof(int),cudaMemcpyHostToDevice),"bounds");ck(cudaMemset(b.count,0,n*sizeof(ww::Counters)),"reset counts");
++ int jobs=1<<(b.calls%3);if(jobs==4)warporacle<4><<<(n+3)/4,128>>>(b.g,b.e,n,b.l,b.p,b.count);
++ else if(jobs==2)warporacle<2><<<(n+1)/2,64>>>(b.g,b.e,n,b.l,b.p,b.count);else warporacle<1><<<n,32>>>(b.g,b.e,n,b.l,b.p,b.count);
++ ck(cudaGetLastError(),"warp interpreter");warprepair<<<n,128>>>(b.g,b.orig,b.e,b.oe,n,b.l,b.p);ck(cudaGetLastError(),"repair");
++ ck(cudaMemcpy(b.got.data(),b.g,n*sizeof(World),cudaMemcpyDeviceToHost),"full state");
++ Pause p[16];ww::Counters c[16];ck(cudaMemcpy(p,b.p,n*sizeof(*p),cudaMemcpyDeviceToHost),"gate");ck(cudaMemcpy(c,b.count,n*sizeof(*c),cudaMemcpyDeviceToHost),"actual per-job");
++ int exact=0;for(int i=0;i<n;++i){const auto& z=b.got[i];if(z.overflow){++*cap;continue;}
++  int route=b.init[i].nt>ww::K?1:expected[i].nt>ww::K?2:0;
++  if(!ww_same(z,expected[i],true)||p[i].rounds!=limits[i]||c[i].route!=route||
++   (!route&&(c[i].rounds!=limits[i]||c[i].tiles!=work[i]||c[i].slots!=jobs||c[i].group!=i/jobs))){
++   fprintf(stderr,"WARP_NATIVE_ERROR batch=%d job=%d first=%d wanted/actual route=%d/%d rounds=%d/%d eval=%d/%d nt=%d/%d na=%d/%d ne=%d/%d flags=%d%d/%d%d\n",b.calls,i,starts[i],
++    route,c[i].route,limits[i],p[i].rounds,work[i],c[i].tiles,expected[i].nt,z.nt,expected[i].na,z.na,expected[i].ne,z.ne,
++    int(expected[i].last_b4),int(expected[i].last_odd),int(z.last_b4),int(z.last_odd));abort();}
++  ++b.route[route];if(!route){b.rounds+=c[i].rounds;b.tiles+=c[i].tiles;b.multiround+=limits[i]>1;
++   for(int k=i-1;k>=0&&i/jobs==k/jobs;--k)if(!c[k].route&&c[k].rounds!=c[i].rounds){++b.mixed;break;}}
++  b.baseline_evals+=expected[i].ne;++exact;
++ }
++ ++b.calls;fprintf(stderr,"GOLX_WW_NATIVE endpoints=%lld baseline_evals=%lld warp=%lld entry=%lld restored=%lld physical_rounds=%lld physical_tiles=%lld multiwave=%lld mixed_bound_siblings=%lld\n",
++ b.route[0]+b.route[1]+b.route[2],b.baseline_evals,b.route[0],b.route[1],b.route[2],b.rounds,b.tiles,b.multiround,b.mixed);
++ return exact;
++}
+diff --git a/tests/resident24_batch/native_warp_model.cpp b/tests/resident24_batch/native_warp_model.cpp
+new file mode 100644
+index 0000000..529f9da
+--- /dev/null
++++ b/tests/resident24_batch/native_warp_model.cpp
+@@ -0,0 +1,50 @@
++// Independent scalar specification of source-ordered, eight-destination warp events.
++// Linked in place of the physical GPU callback of the real native AVX oracle.
++#include "state24.hpp"
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++namespace {
++using namespace r24; using S=State<384>;
++struct Stats {long long all=0,hit=0,eval=0,eligible=0,src=0,groups=0,growth=0,dups=0,soft=0;
++ ~Stats(){printf("WARP_WORLD_MODEL native=%lld fit=%lld tile_evals=%lld fit_evals=%lld source_events=%lld grouped_enqueues=%lld allocate=%lld suppressed_duplicate=%lld growth_fallback=%lld\n",all,hit,eval,eligible,src,groups,growth,dups,soft);}};
++Stats st;
++void grouped(S&g,int i,unsigned diff,unsigned request,bool next){
++ auto&a=g.t[i]; if(!diff)return; ++st.src;
++ unsigned create=0,want=0;int dest[8]{};
++ for(int d=0;d<8;++d)if((request>>d&1)&&a.nbr[d]<0)create|=1u<<d;
++ while(create){int d=__builtin_ctz(create);create&=create-1;g.get(a.x+dx(d),a.y+dy(d));++st.growth;}
++ for(int d=0;d<8;++d)if(diff>>d&1){int k=dest[d]=a.nbr[d];if(k<0)continue;auto& b=g.t[k];
++  if(next)b.dirty|=u8(1u<<(7-d));if(!next||b.pop||(request>>d&1)){if(!b.queued)want|=1u<<d;else ++st.dups;}}
++ if(want)++st.groups;
++ while(want){int d=__builtin_ctz(want);want&=want-1;g.mark(dest[d],next);}
++}
++bool wave(S&g){
++ g.ne=g.nn=0;
++ for(int base=0;base<g.na;){int end=std::min(base+32,g.na);unsigned pending=0;
++  for(int p=base;p<end;++p){auto&a=g.t[g.active[p]];unsigned m=a.rim&expand_dirty(a.dirty);
++   while(m){int d=__builtin_ctz(m);m&=m-1;if(a.nbr[d]<0||!g.t[a.nbr[d]].queued){pending|=1u<<(p-base);break;}}}
++  while(pending){int p=__builtin_ctz(pending);pending&=pending-1;int i=g.active[base+p];auto&a=g.t[i];unsigned req=a.rim&expand_dirty(a.dirty);grouped(g,i,req,req,false);}
++  base=end;
++ }
++ for(int j=0;j<g.na;++j){int id=g.active[j];auto&a=g.t[id];bool use=a.pop||a.prev_nz;
++  if(a.dirty){const auto dm=a.dirty;unsigned any=0,cnt=0;for(int l=0;l<32;++l){auto x=g.refreshed(a,l);a.row[l]=x;any|=x;cnt+=__builtin_popcount(x);}
++   use|=(dm&0x18)?(cnt>=3):(a.nz&&any);a.dirty=0;}
++  a.queued=false;if(use)g.eval[g.ne++]=u16(id);else a.active=false;}
++ Update out[384];u8 flags=0;
++ for(int j=0;j<g.ne;++j){int i=g.eval[j];out[j]=cpu_eval(g.t[i]);flags|=out[j].flags;g.apply_rows(i,out[j],j<(g.ne&~1));}
++ for(int p=0;p<g.ne;p+=2){u8 w[2]{};for(int z=p;z<std::min(p+2,g.ne);++z)w[z-p]=g.vwm(g.eval[z],out[z]);
++  for(int z=p;z<std::min(p+2,g.ne);++z){int i=g.eval[z];auto&a=g.t[i];auto&o=out[z];if(!(o.flags&15)){if(!a.queued)a.active=false;continue;}
++   g.set_pop(i,o.pop);if(o.pop||a.prev_nz)g.mark(i,true);else if(!a.queued)a.active=false;grouped(g,i,o.diff_rim,o.diff_rim&w[z-p],true);}
++ }
++ g.flags(flags);g.na=g.nn;std::copy_n(g.next,g.na,g.active);return !g.overflow;
++}
++bool eq(const S&a,const S&b){return a.nt==b.nt&&a.na==b.na&&a.ne==b.ne&&a.live==b.live&&a.last_b4==b.last_b4&&a.last_odd==b.last_odd&&!memcmp(a.active,b.active,2*a.na)&&!memcmp(a.eval,b.eval,2*a.ne)&&!memcmp(a.t,b.t,a.nt*sizeof(Tile));}
++}
++extern "C" int compare_wave_batch(const S*in,const S*ex,int n,int*){
++ static auto g=std::make_unique<S>();for(int j=0;j<n;++j){*g=in[j];if(!wave(*g)||!eq(*g,ex[j])){fprintf(stderr,"warp grouped mismatch at wave %lld, nt %d/%d na %d/%d ne %d/%d\n",st.all,g->nt,ex[j].nt,g->na,ex[j].na,g->ne,ex[j].ne);abort();}
++ ++st.all;st.eval+=g->ne;if(g->nt<=128){++st.hit;st.eligible+=g->ne;}else if(in[j].nt<=128)++st.soft;
++ }return n;
++}
+diff --git a/tests/resident24_batch/test_warp_gates.cu b/tests/resident24_batch/test_warp_gates.cu
+new file mode 100644
+index 0000000..1df39f9
+--- /dev/null
++++ b/tests/resident24_batch/test_warp_gates.cu
+@@ -0,0 +1,58 @@
++// Convergent but historically distinct Life worlds. The native cadence is
++// supplied to the original pre/post checks; no synthetic period is substituted.
++#include "warp_oracle_kernels.cuh"
++#include <array>
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <memory>
++#include <vector>
++using namespace r24;using S=State<384>;
++void load(S&g,int x,int y,bool corner){
++ const std::array<std::pair<int,int>,7> points={{{0,0},{1,0},{0,1},{1,1},{10,0},{11,0},{12,0}}};
++ for(int k=0;k<7;++k){if(k==3&&!corner)continue;int X=x+points[k].first,Y=y+points[k].second;
++  int tx=X>=0?X/24:(X-23)/24,ty=Y>=0?Y/24:(Y-23)/24;
++  int id=g.get(tx,ty);auto&a=g.t[id];int lx=X-tx*24,ly=Y-ty*24;
++  a.row[4+ly]|=1u<<(lx+4);a.rim|=rim(1u<<(lx+4),4+ly);g.set_pop(id,a.pop+1);g.mark(id,false);}
++}
++void refspan(S&g,Execution&e,int bound,Pause&p){
++ std::array<Update,384> a;int rounds=0;bool after=false;Gate gate=pre(g,e.c);
++ while(gate==Gate::run&&rounds<bound){
++  if(!cpu_wave(g,a.data())){gate=Gate::capacity;break;}++rounds;e.c.at+=4;e.c.hist[e.c.count++&31]=g.live;
++  gate=post(g,e.c,e.tracks,e.ntracks);if(gate==Gate::possible_peel&&e.c.device_peel){
++   NativeErase<384> er;if(device_peel(g,e.c,e.tracks,e.ntracks,track_cap,er))gate=Gate::run;}
++  if(gate!=Gate::run){after=true;break;}if(rounds<bound)gate=pre(g,e.c);
++ }p={rounds,gate,after};
++}
++bool same(const S&a,const S&b){return a.nt==b.nt&&a.na==b.na&&a.ne==b.ne&&a.live==b.live&&a.last_odd==b.last_odd&&a.last_b4==b.last_b4&&
++ !memcmp(a.t,b.t,a.nt*sizeof(Tile))&&!memcmp(a.active,b.active,a.na*2)&&!memcmp(a.eval,b.eval,a.ne*2);}
++bool same_control(const Control&a,const Control&b){return a.at==b.at&&a.limit==b.limit&&a.count==b.count&&a.ray==b.ray&&a.peel==b.peel&&a.check==b.check&&a.force==b.force&&a.peel_enabled==b.peel_enabled&&a.allow==b.allow&&a.device_peel==b.device_peel&&!memcmp(a.hist,b.hist,sizeof(a.hist));}
++int main(){
++ const int N=128;std::vector<S> start(N),got(N);std::vector<Execution> ex(N),out(N);
++ std::vector<Pause> stop(N);std::vector<ww::Counters> seen(N);int limits[N];
++ const int xs[4]={0,22,23,-1},ys[2]={0,23};int k=0;
++ for(int mode=0;mode<8;++mode)for(int y:ys)for(int x:xs)for(int corner:{0,1}){
++  auto&c=ex[k].c;load(start[k],x,y,corner);c.at=192;c.count=0;c.check=320;c.force=512;c.ray=192;c.peel=192;c.limit=8192;
++  c.peel_enabled=true;c.device_peel=true;limits[k]=16;
++  if(mode==1)c.limit=c.at+1;if(mode==2)c.limit=c.at+4;if(mode==3)c.force=c.at+4;
++  if(mode==4)c.check=c.at+4;if(mode==5){limits[k]=1;c.check=c.at;}if(mode==6){limits[k]=2;c.peel=c.at+32;}
++  if(mode==7){c.count=5;c.check=c.at+4;for(int j=0;j<5;++j)c.hist[j]=7;}
++  ++k;
++ }
++ auto ck=[](auto e,const char*s){if(e!=cudaSuccess){fprintf(stderr,"%s %s\n",s,cudaGetErrorString(e));abort();}};
++ S* dev;Execution* de;int* dl;Pause* p;ww::Counters* dc;
++ ck(cudaMalloc(&dev,N*sizeof(S)),"states");ck(cudaMalloc(&de,N*sizeof(Execution)),"ex");ck(cudaMalloc(&dl,N*sizeof(int)),"lim");
++ ck(cudaMalloc(&p,N*sizeof(Pause)),"pauses");ck(cudaMalloc(&dc,N*sizeof(ww::Counters)),"counts");
++ ck(cudaMemcpy(dev,start.data(),N*sizeof(S),cudaMemcpyHostToDevice),"upload");ck(cudaMemcpy(de,ex.data(),N*sizeof(Execution),cudaMemcpyHostToDevice),"controls");
++ ck(cudaMemcpy(dl,limits,sizeof(limits),cudaMemcpyHostToDevice),"bounds");
++ warporacle<4><<<N/4,128>>>(dev,de,N,dl,p,dc);ck(cudaGetLastError(),"run");ck(cudaMemcpy(got.data(),dev,N*sizeof(S),cudaMemcpyDeviceToHost),"state result");
++ ck(cudaMemcpy(out.data(),de,N*sizeof(Execution),cudaMemcpyDeviceToHost),"control result");ck(cudaMemcpy(stop.data(),p,N*sizeof(Pause),cudaMemcpyDeviceToHost),"gate result");ck(cudaMemcpy(seen.data(),dc,N*sizeof(ww::Counters),cudaMemcpyDeviceToHost),"count result");
++ unsigned gates=0;int odd=0,even=0;
++ for(int j=0;j<N;++j){Pause ref{};refspan(start[j],ex[j],limits[j],ref);gates|=1u<<int(ref.why);if(start[j].last_odd)++odd;else ++even;
++  if(seen[j].route||!same(start[j],got[j])||ref.rounds!=stop[j].rounds||ref.why!=stop[j].why||ref.post!=stop[j].post||
++    !same_control(ex[j].c,out[j].c)||ex[j].ntracks!=out[j].ntracks||
++    memcmp(ex[j].tracks,out[j].tracks,ex[j].ntracks*sizeof(Track))){fprintf(stderr,"WARP_GATE_FAIL case %d expected at/gate/phase=%d/%d/%d actual=%d/%d/%d\n",
++    j,ex[j].c.at,int(ref.why),int(start[j].last_odd),out[j].c.at,int(stop[j].why),int(got[j].last_odd));return 4;}}
++ if(!odd||!even||__builtin_popcount(gates)<4)return 5;
++ printf("WARP_GATES exact_first_event=%d mask=%u last_odd=%d last_even=%d translations=8 starting_phases=2 native_control_configurations=8\n",N,gates,odd,even);
++}
+diff --git a/tests/resident24_batch/warp_oracle_kernels.cuh b/tests/resident24_batch/warp_oracle_kernels.cuh
+new file mode 100644
+index 0000000..1ae6777
+--- /dev/null
++++ b/tests/resident24_batch/warp_oracle_kernels.cuh
+@@ -0,0 +1,20 @@
++// Diagnostic only. Each job may have its own true native bound/control.
++// Fresh pre-state is immutable for every exact scratch-capacity recovery.
++#pragma once
++#include "resident_wave.cuh"
++#include "onchip24.cuh"
++#include "warp_world.cuh"
++namespace r24 {
++template<int Jobs> __global__ void warporacle(State<cap>*s,Execution*e,int n,const int*limits,Pause*p,ww::Counters*c){
++ __shared__ ww::Store stores[Jobs];int w=threadIdx.x>>5,i=blockIdx.x*Jobs+w;
++ if(i<n)ww::span<true>(stores[w],s[i],e[i],limits[i],p+i,c+i);
++}
++__global__ void warprepair(State<cap>*s,const State<cap>*orig,Execution*e,const Execution*oe,int n,const int*lim,Pause*p){
++ int i=blockIdx.x,t=threadIdx.x;if(i>=n||p[i].rounds>=0)return;
++ if(p[i].rounds==-2){auto&v=orig[i];auto&g=s[i];
++  for(int j=t;j<v.nt;j+=blockDim.x)g.t[j]=v.t[j];
++  for(int j=t;j<v.na;j+=blockDim.x)g.active[j]=v.active[j];
++  if(!t){g.nt=v.nt;g.na=v.na;g.ne=g.nn=0;g.live=v.live;g.overflow=v.overflow;g.last_odd=v.last_odd;g.last_b4=v.last_b4;e[i]=oe[i];}}
++ __syncthreads();onchip_span(s[i],e[i],lim[i],p+i,nullptr,true);
++}
++}
+diff --git a/tests/resident24_batch/warp_world.md b/tests/resident24_batch/warp_world.md
+new file mode 100644
+index 0000000..f008d99
+--- /dev/null
++++ b/tests/resident24_batch/warp_world.md
+@@ -0,0 +1,39 @@
++# Warp-owned sparse continuation (opt in; never a benchmark shortcut)
++`GOLX_GPU_RESIDENT24_WARPS=1` with the original `RESIDENT24` pool and existing
++`PEEL/REFILL/WAKE` flags. Ignored if the old experimental ORDER/PLANES branch is
++explicitly chosen. No alteration to gate timing, seeds, generations, timer or CPU
++progress loop. Off is the original CTA interpreter. Not a performance claim.
++
++Each 32-lane warp runs its own world's independent FIFO, two-phase data, sparse
++coordinate hash and complete native pre/post/track history. Common worlds use a
++bounded 128-tile private directory. More space at entry routes directly to the old
++384-tile CTA; a mid-span soft spill restores the complete immutable wire preimage
++(including both row planes, queues, track list, generation and history) then
++reruns the whole original span. It never publishes a partial input or discards an
++unrepresentable birth. Ordered pair masks are sampled before modifying the first
++tile. Within one source, directions have distinct destinations: after ordered
++allocation, ballot prefix ranks emit them in native order. Private soft fallback
++does not change the production capacity/error/CPU recovery semantics.
++
++## Verification (never use an audit executable to time a benchmark)
++1. Regenerate the 38 procedural handoffs in the existing hardware session.
++2. `python tests/resident24_batch/check_warp.py THIS_TREE REGULAR_REFERENCE_BUILD_TREE OUT HANDOFF_FILE nvcc`.
++   Requires all 15,038 independently captured native endpoints/246,212 eligible
++   tile evaluations exact, positive physical warp rounds, two unrelated warp jobs
++   in one CTA with different span lengths, both entry and mid-span rescues.
++   The 128 independent seam/phase fixtures compare **first** actual gate/round,
++   history, scratch queues, tracks and both phases against scalar production
++   pre/post logic. The AVX differential compares every tile word and FIFO, not
++   only the living board.
++3. `GOLX_GPU_RESIDENT24_WARPS=1 GOLX_GPU_RESIDENT24_PEEL=1 GOLX_GPU_RESIDENT24_REFILL=1 GOLX_GPU_RESIDENT24_WAKE=1 python tests/resident24_batch/check_batch.py THIS_TREE BUILD OUT2 HANDOFF_FILE --device nvcc --assist --audit-warps`.
++   The separate test-instrumented build replays each *actual* job's original
++   immutable preimage through the wide V5 CTA and compares the first gate
++   (including post flag, actual generation), complete sparse state, full 32-entry
++   history and complete track records before allowing a reply. It runs all three
++   launch layouts on the small sample to exercise simultaneous real slots;
++   check nonzero `distinct_slot_siblings` and `confirmed_rounds`. Both sample
++   modes, capacities and acquired/lost replies must pass the original unrelaxed
++   tests. Actual tuner availability values show resident **jobs**, not achieved
++   throughput. Use an uninstrumented build for all A/B and Nsight.
++4. Keep only a material measured plain-release improvement on the original full
++   workloads with original timing enabled and normalized full census exact.
