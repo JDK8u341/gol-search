@@ -1,0 +1,164 @@
+diff --git a/src/cuda/gun_cuda.cu b/src/cuda/gun_cuda.cu
+index 70fd297..2525f53 100644
+--- a/src/cuda/gun_cuda.cu
++++ b/src/cuda/gun_cuda.cu
+@@ -182,6 +182,21 @@ __device__ __forceinline__ bool row_ship_blocked(int y, const uint32_t row[W_WOR
+ // Zero dynamic shmem for B3S23Fast/TotalisticBS; horizontal-first B3/S23!
+ // =============================================================================
+ 
++// Exactly four warps participate. Fold all conditions behind one block
++// barrier; this also publishes the second generation's shared-plane stores.
++// Every subsequent iteration crosses another barrier before s_flags is reused.
++__device__ __forceinline__ unsigned gun_block_flags(bool alive, bool border, bool diff,
++                                                     bool rim, unsigned* s_flags) {
++    constexpr unsigned full = 0xffffffffu;
++    unsigned flags = static_cast<unsigned>(__any_sync(full, alive));
++    flags |= static_cast<unsigned>(__any_sync(full, border)) << 1;
++    flags |= static_cast<unsigned>(__any_sync(full, diff)) << 2;
++    flags |= static_cast<unsigned>(__any_sync(full, rim)) << 3;
++    if ((threadIdx.x & 31u) == 0u) s_flags[threadIdx.x >> 5] = flags;
++    __syncthreads();
++    return s_flags[0] | s_flags[1] | s_flags[2] | s_flags[3];
++}
++
+ template <GpuRuleTier Tier>
+ __global__ void gun_stage_a_kernel(int source_mode,
+                                    uint64_t base_soup_idx,
+@@ -403,6 +418,7 @@ __global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
+     __shared__ uint64_t s_w1[4];
+     // Both warps must still be able to read s_w0 when one finishes voting.
+     __shared__ uint32_t s_matches[2];
++    __shared__ unsigned s_status[4];
+     __shared__ uint64_t s_h0[64];
+     __shared__ uint64_t s_h1[64];
+     __shared__ MatchedRimShip s_ships[8];
+@@ -483,41 +499,23 @@ __global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
+             buf ^= 1;
+             store_row(buf, y + 1, cur);
+         }
+-        __syncthreads();
+         gen += 2;
+-
+         const bool row_nz = (cur.x | cur.y | cur.z | cur.w) != 0u;
+-        if (!__syncthreads_or(row_nz)) {
+-            rejected = true;
+-            break;
+-        }
+-
+-        const bool row_border = is_border_128_row(y, cur, p1);
+-        if (__syncthreads_or(row_border)) {
+-            border = true;
+-            break;
+-        }
+-
+-        if (!skip_p2_once) {
+-            const bool row_diff = (cur.x != p2.x) || (cur.y != p2.y) || (cur.z != p2.z) || (cur.w != p2.w);
+-            if (!__syncthreads_or(row_diff)) {
+-                rejected = true;
+-                break;
+-            }
+-        } else {
+-            skip_p2_once = false;
+-        }
+-
+-        // Sound Rim Ship Peeling inside 128x128 every 4 gens when live cells enter outer band:
+-        //   cols [4..27] (word 0 & 0x0FFFFFF0) or [100..123] (word 3 & 0x0FFFFFF0) or rows [4..27] / [100..123]
+-        if (has_ships && ((gen & 3) == 0)) {
+-            const bool rim_row =
+-                ((cur.x & 0x0FFFFFF0u) != 0u) ||
+-                ((cur.w & 0x0FFFFFF0u) != 0u) ||
+-                ((y >= 4 && y <= 27) && row_nz) ||
+-                ((y >= 100 && y <= 123) && row_nz);
+-
+-            if (__syncthreads_or(rim_row)) {
++        const bool row_diff = (cur.x != p2.x) || (cur.y != p2.y) ||
++                              (cur.z != p2.z) || (cur.w != p2.w);
++        const bool check_rim = has_ships && ((gen & 3) == 0);
++        const bool rim_row = ((cur.x & 0x0FFFFFF0u) != 0u) ||
++                             ((cur.w & 0x0FFFFFF0u) != 0u) ||
++                             (((y >= 4 && y <= 27) || (y >= 100 && y <= 123)) && row_nz);
++        const auto flags = gun_block_flags(row_nz, is_border_128_row(y, cur, p1), row_diff,
++                                           check_rim && rim_row, s_status);
++        if (!(flags & 1u)) { rejected = true; break; }
++        if (flags & 2u) { border = true; break; }
++        if (!skip_p2_once && !(flags & 4u)) { rejected = true; break; }
++        skip_p2_once = false;
++
++        if (check_rim) {
++            if (flags & 8u) {
+                 const int d5_buf = buf ^ 1;
+                 const uint32_t r4[4] = {cur.x, cur.y, cur.z, cur.w};
+                 detail::dilate5_row<4>(r4, s_plane[d5_buf][y + 1]);
+@@ -723,6 +721,7 @@ __global__ void gun_stage_c_256_kernel(const uint32_t* __restrict__ d_c_indices,
+     __shared__ uint64_t s_w1[4];
+     // Both warps must still be able to read s_w0 when one finishes voting.
+     __shared__ uint32_t s_matches[2];
++    __shared__ unsigned s_status[4];
+     __shared__ uint64_t s_h0[64];
+     __shared__ uint64_t s_h1[64];
+     __shared__ MatchedRimShip s_ships[8];
+@@ -808,7 +807,6 @@ __global__ void gun_stage_c_256_kernel(const uint32_t* __restrict__ d_c_indices,
+ 
+         step_pair_256(buf, p1_0, p1_1, cur0, cur1);
+         buf ^= 1;
+-        __syncthreads();
+         gen += 2;
+ 
+         uint32_t nz = 0u;
+@@ -822,42 +820,25 @@ __global__ void gun_stage_c_256_kernel(const uint32_t* __restrict__ d_c_indices,
+             diff |= (cur0[w] ^ p2_0[w]) | (cur1[w] ^ p2_1[w]);
+         }
+ 
+-        if (!__syncthreads_or(nz != 0u)) {
+-            rejected = true;
+-            break;
+-        }
+-
+         const bool lb =
+             (((cur0[0] | p1_0[0] | cur1[0] | p1_1[0]) & 0x00000003u) != 0u) ||
+             (((cur0[7] | p1_0[7] | cur1[7] | p1_1[7]) & 0xC0000000u) != 0u) ||
+             (y0 <= 1 && b0_or != 0u) || (y1 <= 1 && b1_or != 0u) ||
+             (y0 >= 254 && b0_or != 0u) || (y1 >= 254 && b1_or != 0u);
+-        if (__syncthreads_or(lb)) {
+-            border = true;
+-            break;
+-        }
+-
+-        if (!skip_p2_once) {
+-            if (!__syncthreads_or(diff != 0u)) {
+-                rejected = true;
+-                break;
+-            }
+-        } else {
+-            skip_p2_once = false;
+-        }
+-
+-        // Wide 64-cell Sound Rim Ship Peeling every 4 gens:
+-        //   cols [4..63] (words 0, 1) or [192..251] (words 6, 7), or rows [4..63] / [192..251]
+-        if (has_ships && ((gen & 3) == 0)) {
+-            const bool rim_row =
+-                (((cur0[0] | cur1[0]) & 0xFFFFFFF0u) != 0u) ||
+-                ((cur0[1] | cur1[1]) != 0u) ||
+-                ((cur0[6] | cur1[6]) != 0u) ||
+-                (((cur0[7] | cur1[7]) & 0x0FFFFFFFu) != 0u) ||
+-                ((y0 >= 4 && y0 <= 63) && (nz != 0u)) ||
+-                ((y1 >= 192 && y1 <= 251) && (nz != 0u));
+-
+-            if (__syncthreads_or(rim_row)) {
++        const bool check_rim = has_ships && ((gen & 3) == 0);
++        const bool rim_row =
++            (((cur0[0] | cur1[0]) & 0xFFFFFFF0u) != 0u) ||
++            ((cur0[1] | cur1[1]) != 0u) || ((cur0[6] | cur1[6]) != 0u) ||
++            (((cur0[7] | cur1[7]) & 0x0FFFFFFFu) != 0u) ||
++            ((y0 >= 4 && y0 <= 63) && nz != 0u) || ((y1 >= 192 && y1 <= 251) && nz != 0u);
++        const auto flags = gun_block_flags(nz != 0u, lb, diff != 0u, check_rim && rim_row, s_status);
++        if (!(flags & 1u)) { rejected = true; break; }
++        if (flags & 2u) { border = true; break; }
++        if (!skip_p2_once && !(flags & 4u)) { rejected = true; break; }
++        skip_p2_once = false;
++
++        if (check_rim) {
++            if (flags & 8u) {
+                 const int d5_buf = buf ^ 1;
+                 detail::dilate5_row<8>(cur0, s_plane[d5_buf][y0 + 1]);
+                 detail::dilate5_row<8>(cur1, s_plane[d5_buf][y1 + 1]);

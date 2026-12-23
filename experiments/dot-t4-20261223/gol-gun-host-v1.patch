@@ -1,0 +1,133 @@
+diff --git a/src/engines/gun_engine.cpp b/src/engines/gun_engine.cpp
+index 1078288..6f0fb1c 100644
+--- a/src/engines/gun_engine.cpp
++++ b/src/engines/gun_engine.cpp
+@@ -354,6 +354,9 @@ bool verify_gun_with_options(const Pattern2D& pat,
+     std::vector<uint8_t> ok_1(static_cast<size_t>(search_max_p) + 1, 0);
+     std::vector<uint8_t> ok_2_init(static_cast<size_t>(search_max_p) + 1, 0);
+     std::vector<int> cand_periods;
++    // The fixed-period caller has only one candidate. Reuse the exact
++    // snapshots from the mandatory minimality/clearance simulation.
++    std::array<CellSet, 3> fixed_snapshots;
+ 
+     SparseTileGrid sim2(&compiled);
+     for (const auto& [x, y] : c0.sorted_cells) {
+@@ -370,6 +373,7 @@ bool verify_gun_with_options(const Pattern2D& pat,
+                 ok_1[static_cast<size_t>(t)] = 1;
+                 if (expected_period == 0 || t == expected_period) {
+                     cand_periods.push_back(t);
++                    if (expected_period > 0) fixed_snapshots[0] = CellSet::from_grid(sim2);
+                 }
+             }
+         }
+@@ -391,6 +395,12 @@ bool verify_gun_with_options(const Pattern2D& pat,
+             if (sim2.population() == 0) return false;
+             if (check_grid_core_and_halo(sim2, c0, halo2_only, false)) {
+                 ok_2[static_cast<size_t>(cur_t)] = 1;
++                if (expected_period > 0) {
++                    if (static_cast<int64_t>(cur_t) == 2LL * expected_period)
++                        fixed_snapshots[1] = CellSet::from_grid(sim2);
++                    else if (static_cast<int64_t>(cur_t) == 3LL * expected_period)
++                        fixed_snapshots[2] = CellSet::from_grid(sim2);
++                }
+             }
+         }
+         return true;
+@@ -427,16 +437,23 @@ bool verify_gun_with_options(const Pattern2D& pat,
+             continue;
+         }
+ 
+-        SparseTileGrid g_exact(&compiled);
+-        for (const auto& [x, y] : c0.sorted_cells) {
+-            g_exact.set_cell(x, y, true);
++        CellSet g1, g2, g3;
++        if (expected_period > 0) {
++            g1 = std::move(fixed_snapshots[0]);
++            g2 = std::move(fixed_snapshots[1]);
++            g3 = std::move(fixed_snapshots[2]);
++        } else {
++            SparseTileGrid g_exact(&compiled);
++            for (const auto& [x, y] : c0.sorted_cells) {
++                g_exact.set_cell(x, y, true);
++            }
++            g_exact.step(Pg);
++            g1 = CellSet::from_grid(g_exact);
++            g_exact.step(Pg);
++            g2 = CellSet::from_grid(g_exact);
++            g_exact.step(Pg);
++            g3 = CellSet::from_grid(g_exact);
+         }
+-        g_exact.step(Pg);
+-        CellSet g1 = CellSet::from_grid(g_exact);
+-        g_exact.step(Pg);
+-        CellSet g2 = CellSet::from_grid(g_exact);
+-        g_exact.step(Pg);
+-        CellSet g3 = CellSet::from_grid(g_exact);
+ 
+         auto subtract_c0 = [&](const CellSet& g) -> CellSet {
+             Pattern2D p;
+@@ -1198,6 +1215,7 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
+         size_t missing = 0, later_missing = 0;
+         CellSet base;
+         std::vector<std::pair<int64_t, int64_t>> halo;
++        unsigned dormant_miss_streak = 0;
+         for (int64_t t = 1; t <= max_p || (later && later->excluded && t - delay <= max_p); ++t) {
+             probe.step();
+             const uint64_t pop = probe.population();
+@@ -1211,7 +1229,21 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
+                     later->excluded = false;
+                 }
+             }
+-            if (t > max_p || t < min_p || pop <= core_pop || !contains(core, missing, 0, 0)) continue;
++            if (t > max_p || t < min_p) continue;
++            const bool possible = pop > core_pop && contains(core, missing, 0, 0);
++            // With no active tiles the two phase bitmaps cannot change.
++            // If neither consecutive phase can contain a candidate, no
++            // future phase can. A deferred later core is independently
++            // probed unless its own trajectory exclusion was completed.
++            if (probe.active_tile_count() == 0 && !possible) {
++                if (++dormant_miss_streak == 2) {
++                    if (later) later->excluded = false;
++                    return false;
++                }
++            } else {
++                dormant_miss_streak = 0;
++            }
++            if (!possible) continue;
+             if (base.empty()) {
+                 base = CellSet::from_pattern(core);
+                 halo = build_halo2_minus_core(base);
+diff --git a/tests/test_cuda_and_gun.cpp b/tests/test_cuda_and_gun.cpp
+index 4899af9..9913d2c 100644
+--- a/tests/test_cuda_and_gun.cpp
++++ b/tests/test_cuda_and_gun.cpp
+@@ -849,6 +849,14 @@ void test_gun_verification_and_search() {
+         CHECK(rec.ships_per_cycle == 1);
+         CHECK(rec.core_pop == 36);
+         CHECK(rec.apgcode.rfind("yl30_", 0) == 0);
++        GunRecord fixed;
++        CHECK(verify_gun_pattern(parse_rle(gosper_rle), life, cr_life, fixed, 30, 512));
++        CHECK(fixed.verified);
++        CHECK(fixed.apgcode == rec.apgcode);
++        CHECK(fixed.rle == rec.rle);
++        CHECK(fixed.gun_period == rec.gun_period);
++        CHECK(fixed.ship_period == rec.ship_period);
++        CHECK(fixed.ship_dx == rec.ship_dx && fixed.ship_dy == rec.ship_dy);
+     }
+ 
+     const std::string simkin_rle =
+@@ -863,6 +871,14 @@ void test_gun_verification_and_search() {
+         CHECK(rec.ship_period == 4);
+         CHECK(rec.ships_per_cycle == 1);
+         CHECK(rec.apgcode.rfind("yl120_", 0) == 0);
++        GunRecord fixed;
++        CHECK(verify_gun_pattern(parse_rle(simkin_rle), life, cr_life, fixed, 120, 512));
++        CHECK(fixed.verified);
++        CHECK(fixed.apgcode == rec.apgcode);
++        CHECK(fixed.rle == rec.rle);
++        CHECK(fixed.gun_period == rec.gun_period);
++        CHECK(fixed.ship_period == rec.ship_period);
++        CHECK(fixed.ship_dx == rec.ship_dx && fixed.ship_dy == rec.ship_dy);
+     }
+ 
+     // Negative checks

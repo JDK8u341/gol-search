@@ -1,0 +1,383 @@
+diff --git a/src/cuda/soup_cuda.cu b/src/cuda/soup_cuda.cu
+index 868cb46..39bbb16 100644
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -7,10 +7,12 @@
+ #include <cstring>
+ #include <mutex>
+ #include <string>
++#include <type_traits>
+ #include <vector>
+ 
+ #include "golx/common/hashsoup.hpp"
+ #include "gpu_kernels_common.cuh"
++#include "soup_vertical_life.cuh"
+ #include "period_history.hpp"
+ 
+ namespace golx::cuda {
+@@ -490,79 +492,23 @@ __global__ void stage_a_pipeline_kernel(const uint64_t* __restrict__ d_init_64,
+ 
+     const uint2* src = reinterpret_cast<const uint2*>(
+         d_init_64 + static_cast<size_t>(soup_local_idx) * 64);
+-    uint2 cur_t = src[lane];
+-    uint2 cur_b = src[lane + 32];
+-    uint2 p1_t = make_uint2(0u, 0u);
+-    uint2 p1_b = make_uint2(0u, 0u);
++    // Each lane owns *adjacent* rows. Their interior edge stays in
++    // registers, leaving only two packed rows per lane to fetch by shuffle.
++    uint2 cur_t = src[2 * lane];
++    uint2 cur_b = src[2 * lane + 1];
++    uint2 p1_t = make_uint2(0u, 0u), p1_b = p1_t;
+     constexpr unsigned mask = 0xFFFFFFFFu;
+-
+-    auto step_pair = [&](uint2 in_t, uint2 in_b, uint2& out_t, uint2& out_b) {
++    auto step_pair = [&](uint2 a, uint2 b, uint2& at, uint2& bt) {
++        uint2 n = make_uint2(__shfl_up_sync(mask, b.x, 1), __shfl_up_sync(mask, b.y, 1));
++        uint2 s = make_uint2(__shfl_down_sync(mask, a.x, 1), __shfl_down_sync(mask, a.y, 1));
++        if (lane == 0) n = make_uint2(0,0);
++        if (lane == 31) s = make_uint2(0,0);
+         if constexpr (Tier == GpuRuleTier::B3S23Fast) {
+-            uint2 hst, hct, hsb, hcb;
+-            detail::row64_hshc(in_t, hst, hct);
+-            detail::row64_hshc(in_b, hsb, hcb);
+-
+-            const uint32_t up_hstx = __shfl_up_sync(mask, hst.x, 1);
+-            const uint32_t up_hsty = __shfl_up_sync(mask, hst.y, 1);
+-            const uint32_t dn_hstx = __shfl_down_sync(mask, hst.x, 1);
+-            const uint32_t dn_hsty = __shfl_down_sync(mask, hst.y, 1);
+-            const uint32_t up_hctx = __shfl_up_sync(mask, hct.x, 1);
+-            const uint32_t up_hcty = __shfl_up_sync(mask, hct.y, 1);
+-            const uint32_t dn_hctx = __shfl_down_sync(mask, hct.x, 1);
+-            const uint32_t dn_hcty = __shfl_down_sync(mask, hct.y, 1);
+-
+-            const uint32_t up_hsbx = __shfl_up_sync(mask, hsb.x, 1);
+-            const uint32_t up_hsby = __shfl_up_sync(mask, hsb.y, 1);
+-            const uint32_t dn_hsbx = __shfl_down_sync(mask, hsb.x, 1);
+-            const uint32_t dn_hsby = __shfl_down_sync(mask, hsb.y, 1);
+-            const uint32_t up_hcbx = __shfl_up_sync(mask, hcb.x, 1);
+-            const uint32_t up_hcby = __shfl_up_sync(mask, hcb.y, 1);
+-            const uint32_t dn_hcbx = __shfl_down_sync(mask, hcb.x, 1);
+-            const uint32_t dn_hcby = __shfl_down_sync(mask, hcb.y, 1);
+-
+-            const uint32_t b0_hsx = __shfl_sync(mask, hsb.x, 0);
+-            const uint32_t b0_hsy = __shfl_sync(mask, hsb.y, 0);
+-            const uint32_t b0_hcx = __shfl_sync(mask, hcb.x, 0);
+-            const uint32_t b0_hcy = __shfl_sync(mask, hcb.y, 0);
+-            const uint32_t t31_hsx = __shfl_sync(mask, hst.x, 31);
+-            const uint32_t t31_hsy = __shfl_sync(mask, hst.y, 31);
+-            const uint32_t t31_hcx = __shfl_sync(mask, hct.x, 31);
+-            const uint32_t t31_hcy = __shfl_sync(mask, hct.y, 31);
+-
+-            const uint2 thsn = (lane == 0) ? make_uint2(0u, 0u) : make_uint2(up_hstx, up_hsty);
+-            const uint2 thcn = (lane == 0) ? make_uint2(0u, 0u) : make_uint2(up_hctx, up_hcty);
+-            const uint2 thss = (lane == 31) ? make_uint2(b0_hsx, b0_hsy) : make_uint2(dn_hstx, dn_hsty);
+-            const uint2 thcs = (lane == 31) ? make_uint2(b0_hcx, b0_hcy) : make_uint2(dn_hctx, dn_hcty);
+-
+-            const uint2 bhsn = (lane == 0) ? make_uint2(t31_hsx, t31_hsy) : make_uint2(up_hsbx, up_hsby);
+-            const uint2 bhcn = (lane == 0) ? make_uint2(t31_hcx, t31_hcy) : make_uint2(up_hcbx, up_hcby);
+-            const uint2 bhss = (lane == 31) ? make_uint2(0u, 0u) : make_uint2(dn_hsbx, dn_hsby);
+-            const uint2 bhcs = (lane == 31) ? make_uint2(0u, 0u) : make_uint2(dn_hcbx, dn_hcby);
+-
+-            out_t = detail::eval_b3s23_row64_from_hshc(in_t, thsn, hst, thss, thcn, hct, thcs);
+-            out_b = detail::eval_b3s23_row64_from_hshc(in_b, bhsn, hsb, bhss, bhcn, hcb, bhcs);
++            at = detail::vertical_life64(n,a,b);
++            bt = detail::vertical_life64(a,b,s);
+         } else {
+-            const uint32_t up_tx = __shfl_up_sync(mask, in_t.x, 1);
+-            const uint32_t up_ty = __shfl_up_sync(mask, in_t.y, 1);
+-            const uint32_t dn_tx = __shfl_down_sync(mask, in_t.x, 1);
+-            const uint32_t dn_ty = __shfl_down_sync(mask, in_t.y, 1);
+-            const uint32_t up_bx = __shfl_up_sync(mask, in_b.x, 1);
+-            const uint32_t up_by = __shfl_up_sync(mask, in_b.y, 1);
+-            const uint32_t dn_bx = __shfl_down_sync(mask, in_b.x, 1);
+-            const uint32_t dn_by = __shfl_down_sync(mask, in_b.y, 1);
+-
+-            const uint32_t b0x = __shfl_sync(mask, in_b.x, 0);
+-            const uint32_t b0y = __shfl_sync(mask, in_b.y, 0);
+-            const uint32_t t31x = __shfl_sync(mask, in_t.x, 31);
+-            const uint32_t t31y = __shfl_sync(mask, in_t.y, 31);
+-
+-            const uint2 tn = (lane == 0) ? make_uint2(0u, 0u) : make_uint2(up_tx, up_ty);
+-            const uint2 ts = (lane == 31) ? make_uint2(b0x, b0y) : make_uint2(dn_tx, dn_ty);
+-            const uint2 bn = (lane == 0) ? make_uint2(t31x, t31y) : make_uint2(up_bx, up_by);
+-            const uint2 bs = (lane == 31) ? make_uint2(0u, 0u) : make_uint2(dn_bx, dn_by);
+-
+-            out_t = detail::eval_rule_row64_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid, tn, in_t, ts);
+-            out_b = detail::eval_rule_row64_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid, bn, in_b, bs);
++            at = detail::eval_rule_row64_tier<Tier>(c_soup_plan,s_dyn_regs,128u,tid,n,a,b);
++            bt = detail::eval_rule_row64_tier<Tier>(c_soup_plan,s_dyn_regs,128u,tid,a,b,s);
+         }
+     };
+ 
+@@ -573,7 +519,58 @@ __global__ void stage_a_pipeline_kernel(const uint64_t* __restrict__ d_init_64,
+     constexpr uint32_t kColBorderLo = 0x00000003u;
+     constexpr uint32_t kColBorderHi = 0xC0000000u;
+ 
+-    while (gen + 2 <= eff_stage_a_max) {
++    // Most seeds occupy only the middle of the board. Until either phase
++    // enters the two-cell guard, a whole 32x32 island fits in one warp, one
++    // 32-bit row per lane. A radius-one update cannot see outside this box
++    // during the next pair. This is only a representation switch: Stage A
++    // retains its original 64x64 stopping rules and generation count.
++    const uint32_t initial_lo = cur_t.x | cur_b.x;
++    const uint32_t initial_hi = cur_t.y | cur_b.y;
++    const bool compact_input = ((initial_lo & 0x0003ffffu) | (initial_hi & 0xffffc000u)) == 0u &&
++        ((lane >= 9 && lane <= 22) || (initial_lo | initial_hi) == 0u);
++    if ((c_soup_plan.lut_words[0] & 1u) == 0u && __all_sync(mask, compact_input)) {
++        const uint2 orig = src[lane + 16];
++        uint32_t c = __funnelshift_r(orig.x, orig.y, 16), p = 0u;
++        auto step32 = [&](uint32_t row) {
++            uint32_t n = __shfl_up_sync(mask, row, 1);
++            uint32_t s = __shfl_down_sync(mask, row, 1);
++            if (lane == 0) n = 0u;
++            if (lane == 31) s = 0u;
++            if constexpr (Tier == GpuRuleTier::B3S23Fast) {
++                uint32_t out[1];
++                const uint32_t north[1] = {n}, center[1] = {row}, south[1] = {s};
++                detail::vertical_life(north, center, south, out);
++                return out[0];
++            } else {
++                return detail::eval_rule_word_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid,
++                    s >> 1, s, s << 1, row >> 1, row << 1, n >> 1, n, n << 1, row);
++            }
++        };
++        while (gen + 2 <= eff_stage_a_max) {
++            const uint32_t new_p = step32(c), new_c = step32(new_p);
++            gen += 2;
++            p2_eq = __all_sync(mask, new_c == c);
++            if (p2_eq && gen >= 4) odd_phase = __all_sync(mask, new_p == p);
++            const uint32_t active = new_c | new_p;
++            const bool guard = (active & 0xc0000003u) != 0u ||
++                               ((lane < 2 || lane >= 30) && active != 0u);
++            p = new_p;
++            c = new_c;
++            if (p2_eq || __any_sync(mask, guard)) break;
++        }
++        // Zero-extend both phases to the exact rows and columns from which
++        // the seed was read. Also restore the odd phase on max-gen exits.
++        const int i = (2 * lane + 16) & 31;  // (2*lane - 16) modulo warp width
++        uint32_t ct = __shfl_sync(mask, c, i), cb = __shfl_sync(mask, c, i + 1);
++        uint32_t pt = __shfl_sync(mask, p, i), pb = __shfl_sync(mask, p, i + 1);
++        if (lane < 8 || lane >= 24) ct = cb = pt = pb = 0u;
++        cur_t = make_uint2(ct << 16, ct >> 16);
++        cur_b = make_uint2(cb << 16, cb >> 16);
++        p1_t = make_uint2(pt << 16, pt >> 16);
++        p1_b = make_uint2(pb << 16, pb >> 16);
++    }
++
++    while (!p2_eq && gen + 2 <= eff_stage_a_max) {
+         uint2 p1_new_t, p1_new_b, cur_new_t, cur_new_b;
+         step_pair(cur_t, cur_b, p1_new_t, p1_new_b);
+         step_pair(p1_new_t, p1_new_b, cur_new_t, cur_new_b);
+@@ -587,8 +584,7 @@ __global__ void stage_a_pipeline_kernel(const uint64_t* __restrict__ d_init_64,
+         const bool lane_border =
+             (((both_tx | both_bx) & kColBorderLo) != 0u) ||
+             (((both_ty | both_by) & kColBorderHi) != 0u) ||
+-            (lane <= 1 && (both_tx | both_ty) != 0u) ||
+-            (lane >= 30 && (both_bx | both_by) != 0u);
++            ((lane == 0 || lane == 31) && (both_tx | both_ty | both_bx | both_by) != 0u);
+ 
+         if (__any_sync(mask, lane_border)) {
+             border = true;
+@@ -647,6 +643,21 @@ __global__ void stage_a_pipeline_kernel(const uint64_t* __restrict__ d_init_64,
+         return;
+     }
+ 
++    // The packing used by the unchanged ash/promotion path is rows y/y+32.
++    // Reuse its scratch only once, after simulation. All live lanes in this
++    // warp arrive here; empty soups took the uniform early return above.
++    auto& trans_c = s_a_grid[warp_in_blk]; auto& trans_p = s_a_d5[warp_in_blk];
++    trans_c[2*lane+1][0] = cur_t.x; trans_c[2*lane+1][1] = cur_t.y;
++    trans_c[2*lane+2][0] = cur_b.x; trans_c[2*lane+2][1] = cur_b.y;
++    trans_p[2*lane+1][0] = p1_t.x;  trans_p[2*lane+1][1] = p1_t.y;
++    trans_p[2*lane+2][0] = p1_b.x;  trans_p[2*lane+2][1] = p1_b.y;
++    __syncwarp();
++    cur_t = make_uint2(trans_c[lane+1][0], trans_c[lane+1][1]);
++    cur_b = make_uint2(trans_c[lane+33][0],trans_c[lane+33][1]);
++    p1_t  = make_uint2(trans_p[lane+1][0], trans_p[lane+1][1]);
++    p1_b  = make_uint2(trans_p[lane+33][0],trans_p[lane+33][1]);
++    __syncwarp();
++
+     if ((p2_eq && !border) || (gen >= max_gen)) {
+         uint2 out_t = (p2_eq && !border && odd_phase) ? p1_t : cur_t;
+         uint2 out_b = (p2_eq && !border && odd_phase) ? p1_b : cur_b;
+@@ -887,7 +898,10 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
+         if (lane == 31) {
+             rs = (warp_id < 3) ? s_halo[hslot][(warp_id + 1) * 2 + 0] : make_uint4(0u, 0u, 0u, 0u);
+         }
+-        return detail::eval_rule_row128_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid, rn, in_row, rs);
++        if constexpr (Tier == GpuRuleTier::B3S23Fast)
++            return detail::vertical_life128(rn, in_row, rs);
++        else
++            return detail::eval_rule_row128_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid, rn, in_row, rs);
+     };
+     auto step_row_128 = [&](uint4 in_row, int hslot) -> uint4 {
+         if (lane == 0)  s_halo[hslot][warp_id * 2 + 0] = in_row;
+@@ -1739,7 +1753,9 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+             rs_lo = (warp_id < 7) ? s_halo[hslot][(warp_id + 1) * 2 + 0][0] : make_uint4(0u, 0u, 0u, 0u);
+             rs_hi = (warp_id < 7) ? s_halo[hslot][(warp_id + 1) * 2 + 0][1] : make_uint4(0u, 0u, 0u, 0u);
+         }
+-        detail::eval_rule_row256_regs_tier<Tier>(
++        if constexpr (Tier == GpuRuleTier::B3S23Fast)
++            detail::vertical_life256(rn_lo,rn_hi,in_lo,in_hi,rs_lo,rs_hi,out_lo,out_hi);
++        else detail::eval_rule_row256_regs_tier<Tier>(
+             c_soup_plan, s_dyn_regs, 256u, tid,
+             rn_lo, rn_hi, in_lo, in_hi, rs_lo, rs_hi, out_lo, out_hi);
+     };
+@@ -2558,6 +2574,8 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+                                     uint4* __restrict__ d_b3_payload) {
+     extern __shared__ uint32_t s_dyn_regs[];
+     __shared__ uint32_t s_warp_red[4];
++    __shared__ uint32_t s_tile_wake[16], s_tile_changed[16];
++    __shared__ uint32_t s_tile_up[16], s_tile_down[16];
+     __shared__ uint32_t s_work_idx;
+     __shared__ uint32_t s_block_flag;
+     __shared__ uint64_t s_hash0[64];
+@@ -2591,6 +2609,7 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+         const uint32_t b3_idx = s_work_idx;
+         if (b3_idx >= total_b3) break;
+         if (tid < 16u) {
++            s_tile_wake[tid] = 0xffffu;
+             planes[0][0][tid] = 0u;
+             planes[0][513][tid] = 0u;
+             planes[1][0][tid] = 0u;
+@@ -2662,14 +2681,76 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+             if (col_b != 0u) out_border = true;
+         };
+ 
++        // Each tile is 32 columns by 32 rows. If the last two even
++        // phases match throughout the two-cell halo of a tile, its next
++        // odd and even phases are already present in the ping-pong planes.
++        // Preserve both explicitly, including the live mask used for empty
++        // detection. A changed word wakes its neighbours only when its
++        // changed bits or lanes touch the corresponding two-cell strip.
++        uint32_t live_tiles[4]{};
++        auto step_awake_tiles = [&](auto even_tag, int input, int output,
++                                    uint32_t& diff, uint32_t& both_or, bool& border) {
++            constexpr bool even = decltype(even_tag)::value;
++            #pragma unroll
++            for (int dr = 0; dr < 4; ++dr) {
++                const int gy = y_lane + 32 * dr, ty = 4 * warp_id + dr;
++                const auto rn = planes[input][gy], rc = planes[input][gy + 1];
++                const auto rs = planes[input][gy + 2], dst = planes[output][gy + 1];
++                uint32_t todo = s_tile_wake[ty];
++                if constexpr (!even) live_tiles[dr] &= ~todo;
++                uint32_t live = 0u, change = 0u, side = 0u;
++                while (todo != 0u) {
++                    const int w = __ffs(static_cast<int>(todo)) - 1;
++                    const uint32_t bit = 1u << w;
++                    todo &= todo - 1u;
++                    const uint32_t n = rn[w], c = rc[w], s = rs[w];
++                    const uint32_t nl = w ? rn[w - 1] : 0u, nr = w < 15 ? rn[w + 1] : 0u;
++                    const uint32_t cl = w ? rc[w - 1] : 0u, cr = w < 15 ? rc[w + 1] : 0u;
++                    const uint32_t sl = w ? rs[w - 1] : 0u, sr = w < 15 ? rs[w + 1] : 0u;
++                    uint32_t nv = 0u;
++                    if ((n | c | s | nl | nr | cl | cr | sl | sr) != 0u) {
++                        nv = detail::eval_rule_word_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid,
++                            __funnelshift_r(s, sr, 1), s, __funnelshift_l(sl, s, 1),
++                            __funnelshift_r(c, cr, 1), __funnelshift_l(cl, c, 1),
++                            __funnelshift_r(n, nr, 1), n, __funnelshift_l(nl, n, 1), c);
++                    }
++                    const uint32_t dv = nv ^ dst[w];
++                    dst[w] = nv;
++                    diff |= dv;
++                    if (nv != 0u) live |= bit;
++                    if (w == 0) side |= nv & 3u;
++                    if (w == 15) side |= nv & 0xc0000000u;
++                    if constexpr (even) {
++                        if (dv != 0u) change |= bit;
++                        if ((dv & 3u) != 0u) change |= bit >> 1;
++                        if ((dv & 0xc0000000u) != 0u) change |= bit << 1;
++                    }
++                }
++                live_tiles[dr] |= live;
++                border |= side != 0u || ((gy < 2 || gy >= 510) && live != 0u);
++                if constexpr (even) {
++                    both_or |= live_tiles[dr];
++                    const uint32_t adjacent = __shfl_xor_sync(0xffffffffu, change, 1);
++                    uint32_t any_change = change;
++                    #pragma unroll
++                    for (int d = 16; d >= 1; d >>= 1)
++                        any_change |= __shfl_down_sync(0xffffffffu, any_change, d);
++                    if (lane == 0) {
++                        s_tile_changed[ty] = any_change;
++                        s_tile_up[ty] = change | adjacent;
++                    }
++                    if (lane == 31) s_tile_down[ty] = change | adjacent;
++                }
++            }
++        };
++
+         while (gen + 2 <= limit_gen) {
+             uint32_t diff_odd = 0u, diff2 = 0u, both_or = 0u;
+             bool lane_border = false;
+ 
+-            step_one_512(cur_plane, cur_plane ^ 1, diff_odd, both_or, lane_border);
+-            __syncthreads();
+-            step_one_512(cur_plane ^ 1, cur_plane, diff2, both_or, lane_border);
++            step_awake_tiles(std::false_type{}, cur_plane, cur_plane ^ 1, diff_odd, both_or, lane_border);
+             __syncthreads();
++            step_awake_tiles(std::true_type{}, cur_plane ^ 1, cur_plane, diff2, both_or, lane_border);
+ 
+             gen += 2;
+ 
+@@ -2680,6 +2761,11 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+             if (__any_sync(0xFFFFFFFFu, diff_odd != 0u)) warp_bits |= 8u;
+             if (lane == 0) s_warp_red[warp_id] = warp_bits;
+             __syncthreads();
++            if (tid < 16u) {
++                s_tile_wake[tid] = (s_tile_changed[tid] |
++                    (tid == 0u ? 0u : s_tile_down[tid - 1]) |
++                    (tid == 15u ? 0u : s_tile_up[tid + 1])) & 0xffffu;
++            }
+             if (tid == 0u) {
+                 s_block_flag = s_warp_red[0] | s_warp_red[1] | s_warp_red[2] | s_warp_red[3];
+             }
+diff --git a/src/cuda/soup_vertical_life.cuh b/src/cuda/soup_vertical_life.cuh
+new file mode 100644
+index 0000000..47f0cfb
+--- /dev/null
++++ b/src/cuda/soup_vertical_life.cuh
+@@ -0,0 +1,42 @@
++#pragma once
++// Integer Conway step for a contiguous packed row. Count *columns* of three
++// bits before shifting: every column summary is then reused by the words
++// to its left and right. The inclusive nine-cell total is 3, or 4 with the
++// centre set, the same predicate as B3/S23 on the eight neighbours.
++namespace golx::cuda::detail {
++template<int W>
++__device__ __forceinline__ void vertical_life(const uint32_t (&n)[W],const uint32_t (&c)[W],
++                                              const uint32_t (&s)[W],uint32_t (&o)[W]){
++    uint32_t sums[W], carry[W];
++    #pragma unroll
++    for(int i=0;i<W;++i) {
++        sums[i]=lop3<0x96>(n[i],c[i],s[i]);
++        carry[i]=lop3<0xe8>(n[i],c[i],s[i]);
++    }
++    #pragma unroll
++    for(int i=0;i<W;++i) {
++        const uint32_t x=sums[i], h=carry[i];
++        const uint32_t l=i ? __funnelshift_l(sums[i-1],x,1) : (x<<1);
++        const uint32_t r=i+1<W ? __funnelshift_r(x,sums[i+1],1) : (x>>1);
++        const uint32_t hl=i ? __funnelshift_l(carry[i-1],h,1) : (h<<1);
++        const uint32_t hr=i+1<W ? __funnelshift_r(h,carry[i+1],1) : (h>>1);
++        o[i]=eval_b3s23_from_hshc(c[i],l,x,r,hl,h,hr);
++    }
++}
++__device__ __forceinline__ uint2 vertical_life64(uint2 n, uint2 c, uint2 s) {
++    const uint32_t a[2]={n.x,n.y}, b[2]={c.x,c.y}, d[2]={s.x,s.y};
++    uint32_t o[2]; vertical_life(a,b,d,o); return make_uint2(o[0],o[1]);
++}
++__device__ __forceinline__ uint4 vertical_life128(uint4 n, uint4 c, uint4 s) {
++    const uint32_t a[4]={n.x,n.y,n.z,n.w}, b[4]={c.x,c.y,c.z,c.w}, d[4]={s.x,s.y,s.z,s.w};
++    uint32_t o[4]; vertical_life(a,b,d,o); return make_uint4(o[0],o[1],o[2],o[3]);
++}
++__device__ __forceinline__ void vertical_life256(uint4 nl,uint4 nh,uint4 cl,uint4 ch,
++                                                 uint4 sl,uint4 sh,uint4 &lo,uint4 &hi) {
++    const uint32_t a[8]={nl.x,nl.y,nl.z,nl.w,nh.x,nh.y,nh.z,nh.w};
++    const uint32_t b[8]={cl.x,cl.y,cl.z,cl.w,ch.x,ch.y,ch.z,ch.w};
++    const uint32_t d[8]={sl.x,sl.y,sl.z,sl.w,sh.x,sh.y,sh.z,sh.w};
++    uint32_t o[8]; vertical_life(a,b,d,o);
++    lo=make_uint4(o[0],o[1],o[2],o[3]); hi=make_uint4(o[4],o[5],o[6],o[7]);
++}
++} // namespace golx::cuda::detail

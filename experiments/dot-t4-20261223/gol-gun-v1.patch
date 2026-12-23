@@ -1,0 +1,418 @@
+From 55ff2415b80abcdd0e59d4f38bd5e56aef8ef9b7 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 22 Dec 2026 16:54:39 -0800
+Subject: [PATCH] Index reaction contact times and keep adjacent screening rows
+ in each CUDA lane
+
+---
+ src/cuda/gun_cuda.cu       | 113 +++++++++-----------------
+ src/engines/gun_engine.cpp | 157 +++++++++++++------------------------
+ 2 files changed, 90 insertions(+), 180 deletions(-)
+
+diff --git a/src/cuda/gun_cuda.cu b/src/cuda/gun_cuda.cu
+index e859ee3..70fd297 100644
+--- a/src/cuda/gun_cuda.cu
++++ b/src/cuda/gun_cuda.cu
+@@ -212,17 +212,21 @@ __global__ void gun_stage_a_kernel(int source_mode,
+     const uint32_t idx = blockIdx.x * 4u + warp_in_blk;
+     if (idx >= count) return;
+ 
++    // Each lane holds adjacent rows, not the same row of two half-planes.
++    // The internal edge is free: only two adjacent lanes need to communicate.
++    const int row_t = static_cast<int>(2u * lane);
++    const int row_b = row_t + 1;
+     uint2 cur_t = make_uint2(0u, 0u);
+     uint2 cur_b = make_uint2(0u, 0u);
+ 
+     if (source_mode == 2) {
+         const uint64_t* src = d_init_rows + static_cast<size_t>(idx) * 64u;
+-        cur_t = u64_to_u2(src[lane]);
+-        cur_b = u64_to_u2(src[lane + 32u]);
++        cur_t = u64_to_u2(src[row_t]);
++        cur_b = u64_to_u2(src[row_b]);
+     } else if (source_mode == 1) {
+         const uint64_t sidx = base_soup_idx + static_cast<uint64_t>(idx);
+-        cur_t = u64_to_u2(gun_prng_row_device(sidx, prng_seed_hash, width, height, density_pct, static_cast<int>(lane)));
+-        cur_b = u64_to_u2(gun_prng_row_device(sidx, prng_seed_hash, width, height, density_pct, static_cast<int>(lane + 32u)));
++        cur_t = u64_to_u2(gun_prng_row_device(sidx, prng_seed_hash, width, height, density_pct, row_t));
++        cur_b = u64_to_u2(gun_prng_row_device(sidx, prng_seed_hash, width, height, density_pct, row_b));
+     } else {
+         if (lane == 0u) {
+             uint32_t local_rows[32];
+@@ -244,12 +248,12 @@ __global__ void gun_stage_a_kernel(int source_mode,
+         const int oy = (64 - h) / 2;
+         const uint64_t wmask = (w == 32) ? 0xFFFFFFFFULL : ((w == 0) ? 0ULL : ((1ULL << w) - 1ULL));
+ 
+-        const int yt = static_cast<int>(lane);
++        const int yt = row_t;
+         if (yt >= oy && yt < oy + h) {
+             const uint64_t r = (static_cast<uint64_t>(s_seed_rows[warp_in_blk][yt - oy]) & wmask) << ox;
+             cur_t = u64_to_u2(r);
+         }
+-        const int yb = static_cast<int>(lane + 32u);
++        const int yb = row_b;
+         if (yb >= oy && yb < oy + h) {
+             const uint64_t r = (static_cast<uint64_t>(s_seed_rows[warp_in_blk][yb - oy]) & wmask) << ox;
+             cur_b = u64_to_u2(r);
+@@ -270,8 +274,8 @@ __global__ void gun_stage_a_kernel(int source_mode,
+ 
+     const bool init_border = __any_sync(
+         mask,
+-        is_border_64_row(static_cast<int>(lane), cur_t, make_uint2(0u, 0u)) ||
+-        is_border_64_row(static_cast<int>(lane + 32u), cur_b, make_uint2(0u, 0u)));
++        is_border_64_row(row_t, cur_t, make_uint2(0u, 0u)) ||
++        is_border_64_row(row_b, cur_b, make_uint2(0u, 0u)));
+     if (init_border) {
+         uint32_t slot = 0u;
+         if (lane == 0u) {
+@@ -281,8 +285,8 @@ __global__ void gun_stage_a_kernel(int source_mode,
+         }
+         slot = __shfl_sync(mask, slot, 0);
+         uint64_t* dst = d_promoted_rows + static_cast<size_t>(slot) * 64u;
+-        dst[lane] = u2_to_u64(cur_t);
+-        dst[lane + 32u] = u2_to_u64(cur_b);
++        dst[row_t] = u2_to_u64(cur_t);
++        dst[row_b] = u2_to_u64(cur_b);
+         return;
+     }
+ 
+@@ -292,68 +296,21 @@ __global__ void gun_stage_a_kernel(int source_mode,
+             detail::row64_hshc(in_t, hst, hct);
+             detail::row64_hshc(in_b, hsb, hcb);
+ 
+-            const uint32_t up_hstx = __shfl_up_sync(mask, hst.x, 1);
+-            const uint32_t up_hsty = __shfl_up_sync(mask, hst.y, 1);
+-            const uint32_t dn_hstx = __shfl_down_sync(mask, hst.x, 1);
+-            const uint32_t dn_hsty = __shfl_down_sync(mask, hst.y, 1);
+-            const uint32_t up_hctx = __shfl_up_sync(mask, hct.x, 1);
+-            const uint32_t up_hcty = __shfl_up_sync(mask, hct.y, 1);
+-            const uint32_t dn_hctx = __shfl_down_sync(mask, hct.x, 1);
+-            const uint32_t dn_hcty = __shfl_down_sync(mask, hct.y, 1);
+-
+-            const uint32_t up_hsbx = __shfl_up_sync(mask, hsb.x, 1);
+-            const uint32_t up_hsby = __shfl_up_sync(mask, hsb.y, 1);
+-            const uint32_t dn_hsbx = __shfl_down_sync(mask, hsb.x, 1);
+-            const uint32_t dn_hsby = __shfl_down_sync(mask, hsb.y, 1);
+-            const uint32_t up_hcbx = __shfl_up_sync(mask, hcb.x, 1);
+-            const uint32_t up_hcby = __shfl_up_sync(mask, hcb.y, 1);
+-            const uint32_t dn_hcbx = __shfl_down_sync(mask, hcb.x, 1);
+-            const uint32_t dn_hcby = __shfl_down_sync(mask, hcb.y, 1);
+-
+-            const uint32_t b0_hsx = __shfl_sync(mask, hsb.x, 0);
+-            const uint32_t b0_hsy = __shfl_sync(mask, hsb.y, 0);
+-            const uint32_t b0_hcx = __shfl_sync(mask, hcb.x, 0);
+-            const uint32_t b0_hcy = __shfl_sync(mask, hcb.y, 0);
+-            const uint32_t t31_hsx = __shfl_sync(mask, hst.x, 31);
+-            const uint32_t t31_hsy = __shfl_sync(mask, hst.y, 31);
+-            const uint32_t t31_hcx = __shfl_sync(mask, hct.x, 31);
+-            const uint32_t t31_hcy = __shfl_sync(mask, hct.y, 31);
+-
+-            const uint2 thsn = (lane == 0u) ? make_uint2(0u, 0u) : make_uint2(up_hstx, up_hsty);
+-            const uint2 thcn = (lane == 0u) ? make_uint2(0u, 0u) : make_uint2(up_hctx, up_hcty);
+-            const uint2 thss = (lane == 31u) ? make_uint2(b0_hsx, b0_hsy) : make_uint2(dn_hstx, dn_hsty);
+-            const uint2 thcs = (lane == 31u) ? make_uint2(b0_hcx, b0_hcy) : make_uint2(dn_hctx, dn_hcty);
+-
+-            const uint2 bhsn = (lane == 0u) ? make_uint2(t31_hsx, t31_hsy) : make_uint2(up_hsbx, up_hsby);
+-            const uint2 bhcn = (lane == 0u) ? make_uint2(t31_hcx, t31_hcy) : make_uint2(up_hcbx, up_hcby);
+-            const uint2 bhss = (lane == 31u) ? make_uint2(0u, 0u) : make_uint2(dn_hsbx, dn_hsby);
+-            const uint2 bhcs = (lane == 31u) ? make_uint2(0u, 0u) : make_uint2(dn_hcbx, dn_hcby);
+-
+-            out_t = detail::eval_b3s23_row64_from_hshc(in_t, thsn, hst, thss, thcn, hct, thcs);
+-            out_b = detail::eval_b3s23_row64_from_hshc(in_b, bhsn, hsb, bhss, bhcn, hcb, bhcs);
++            uint2 ns = make_uint2(__shfl_up_sync(mask, hsb.x, 1), __shfl_up_sync(mask, hsb.y, 1));
++            uint2 nc = make_uint2(__shfl_up_sync(mask, hcb.x, 1), __shfl_up_sync(mask, hcb.y, 1));
++            uint2 ss = make_uint2(__shfl_down_sync(mask, hst.x, 1), __shfl_down_sync(mask, hst.y, 1));
++            uint2 sc = make_uint2(__shfl_down_sync(mask, hct.x, 1), __shfl_down_sync(mask, hct.y, 1));
++            if (lane == 0u) ns = nc = make_uint2(0u, 0u);
++            if (lane == 31u) ss = sc = make_uint2(0u, 0u);
++            out_t = detail::eval_b3s23_row64_from_hshc(in_t, ns, hst, hsb, nc, hct, hcb);
++            out_b = detail::eval_b3s23_row64_from_hshc(in_b, hst, hsb, ss, hct, hcb, sc);
+         } else {
+-            const uint32_t up_tx = __shfl_up_sync(mask, in_t.x, 1);
+-            const uint32_t up_ty = __shfl_up_sync(mask, in_t.y, 1);
+-            const uint32_t dn_tx = __shfl_down_sync(mask, in_t.x, 1);
+-            const uint32_t dn_ty = __shfl_down_sync(mask, in_t.y, 1);
+-
+-            const uint32_t up_bx = __shfl_up_sync(mask, in_b.x, 1);
+-            const uint32_t up_by = __shfl_up_sync(mask, in_b.y, 1);
+-            const uint32_t dn_bx = __shfl_down_sync(mask, in_b.x, 1);
+-            const uint32_t dn_by = __shfl_down_sync(mask, in_b.y, 1);
+-
+-            const uint32_t b0x = __shfl_sync(mask, in_b.x, 0);
+-            const uint32_t b0y = __shfl_sync(mask, in_b.y, 0);
+-            const uint32_t t31x = __shfl_sync(mask, in_t.x, 31);
+-            const uint32_t t31y = __shfl_sync(mask, in_t.y, 31);
+-
+-            const uint2 tn = (lane == 0u) ? make_uint2(0u, 0u) : make_uint2(up_tx, up_ty);
+-            const uint2 ts = (lane == 31u) ? make_uint2(b0x, b0y) : make_uint2(dn_tx, dn_ty);
+-            const uint2 bn = (lane == 0u) ? make_uint2(t31x, t31y) : make_uint2(up_bx, up_by);
+-            const uint2 bs = (lane == 31u) ? make_uint2(0u, 0u) : make_uint2(dn_bx, dn_by);
+-
+-            out_t = detail::eval_rule_row64_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, tn, in_t, ts);
+-            out_b = detail::eval_rule_row64_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, bn, in_b, bs);
++            uint2 n = make_uint2(__shfl_up_sync(mask, in_b.x, 1), __shfl_up_sync(mask, in_b.y, 1));
++            uint2 s = make_uint2(__shfl_down_sync(mask, in_t.x, 1), __shfl_down_sync(mask, in_t.y, 1));
++            if (lane == 0u) n = make_uint2(0u, 0u);
++            if (lane == 31u) s = make_uint2(0u, 0u);
++            out_t = detail::eval_rule_row64_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, n, in_t, in_b);
++            out_b = detail::eval_rule_row64_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, in_t, in_b, s);
+         }
+     };
+ 
+@@ -382,8 +339,8 @@ __global__ void gun_stage_a_kernel(int source_mode,
+         }
+ 
+         const bool lane_border =
+-            is_border_64_row(static_cast<int>(lane), cur_t, prv_t) ||
+-            is_border_64_row(static_cast<int>(lane + 32u), cur_b, prv_b);
++            is_border_64_row(row_t, cur_t, prv_t) ||
++            is_border_64_row(row_b, cur_b, prv_b);
+         if (__any_sync(mask, lane_border)) {
+             border = true;
+             break;
+@@ -416,14 +373,14 @@ __global__ void gun_stage_a_kernel(int source_mode,
+     }
+     slot = __shfl_sync(mask, slot, 0);
+     uint64_t* dst = d_promoted_rows + static_cast<size_t>(slot) * 64u;
+-    dst[lane] = u2_to_u64(cur_t);
+-    dst[lane + 32u] = u2_to_u64(cur_b);
++    dst[row_t] = u2_to_u64(cur_t);
++    dst[row_b] = u2_to_u64(cur_b);
+ }
+ 
+ // =============================================================================
+ // Stage B Kernel: 128x128 Full-Horizon + Sound Rim Ship Peeling (128 threads/blk)
+ // Handles 90%+ of all promoted candidates without ever expanding to 256x256!
+-//   - Double-buffered s_plane[2][130][4] (~4.16 KiB static shmem!)
++//   - Double-buffered s_plane[2][130][5] (one padding word for conflict-free row loads)
+ //   - Sound Rim Ship Peeling in outer 32-cell rim every 4 gens
+ //   - Exact 128-bit grid-hash periodicity check for p <= 64 (64-slot ring)
+ //   - Promotes ONLY genuine >128x128 expanders to Stage C (256x256)
+@@ -441,7 +398,7 @@ __global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
+                                        int* __restrict__ d_c_gen,
+                                        uint32_t* __restrict__ d_c_count) {
+     extern __shared__ uint32_t s_dyn_regs[];
+-    __shared__ uint32_t s_plane[2][130][4];
++    __shared__ uint32_t s_plane[2][130][5];
+     __shared__ uint64_t s_w0[4];
+     __shared__ uint64_t s_w1[4];
+     // Both warps must still be able to read s_w0 when one finishes voting.
+@@ -594,7 +551,7 @@ __global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
+                             int sx0 = 0, sy0 = 0;
+                             uint8_t sw = 0, sh = 0;
+                             uint32_t srows[6]{};
+-                            const int eidx = detail::try_match_isolated_ship6<128, 4>(
++                            const int eidx = detail::try_match_isolated_ship6<128, 4, 5>(
+                                 s_plane[buf], c_gun_ships, sx, y, sx0, sy0, sw, sh, srows);
+                             if (eidx >= 0) {
+                                 const GpuShipEntry& se = c_gun_ships.entries[eidx];
+diff --git a/src/engines/gun_engine.cpp b/src/engines/gun_engine.cpp
+index 1078288..b6fdf3d 100644
+--- a/src/engines/gun_engine.cpp
++++ b/src/engines/gun_engine.cpp
+@@ -1517,50 +1517,6 @@ inline bool is_valid_reaction_sym(const std::string& sym) {
+             sym == "C2_1" || sym == "C2_2" || sym == "C2_4");
+ }
+ 
+-void apply_reaction_symmetry(const std::string& sym,
+-                             const std::array<uint64_t, 64>& src,
+-                             std::array<uint64_t, 64>& dst) {
+-    dst = src;
+-    if (sym == "C1") return;
+-
+-    auto rev64 = [](uint64_t v) -> uint64_t {
+-        v = ((v & 0x5555555555555555ULL) << 1) | ((v >> 1) & 0x5555555555555555ULL);
+-        v = ((v & 0x3333333333333333ULL) << 2) | ((v >> 2) & 0x3333333333333333ULL);
+-        v = ((v & 0x0F0F0F0F0F0F0F0FULL) << 4) | ((v >> 4) & 0x0F0F0F0F0F0F0F0FULL);
+-        v = ((v & 0x00FF00FF00FF00FFULL) << 8) | ((v >> 8) & 0x00FF00FF00FF00FFULL);
+-        v = ((v & 0x0000FFFF0000FFFFULL) << 16) | ((v >> 16) & 0x0000FFFF0000FFFFULL);
+-        return (v << 32) | (v >> 32);
+-    };
+-
+-    if (sym == "D2_+1") {
+-        // Mirror around y = 31 (y <-> 62 - y)
+-        for (int y = 0; y <= 62; ++y) {
+-            dst[static_cast<size_t>(62 - y)] |= src[static_cast<size_t>(y)];
+-        }
+-    } else if (sym == "D2_+2") {
+-        // Mirror around y = 31.5 (y <-> 63 - y)
+-        for (int y = 0; y < 64; ++y) {
+-            dst[static_cast<size_t>(63 - y)] |= src[static_cast<size_t>(y)];
+-        }
+-    } else if (sym == "C2_4") {
+-        // 180-deg around (31.5, 31.5)
+-        for (int y = 0; y < 64; ++y) {
+-            dst[static_cast<size_t>(63 - y)] |= rev64(src[static_cast<size_t>(y)]);
+-        }
+-    } else if (sym == "C2_2") {
+-        // 180-deg around (31.5, 31)
+-        for (int y = 0; y <= 62; ++y) {
+-            dst[static_cast<size_t>(62 - y)] |= rev64(src[static_cast<size_t>(y)]);
+-        }
+-    } else if (sym == "C2_1") {
+-        // 180-deg around (31, 31): x <-> 62 - x, y <-> 62 - y
+-        for (int y = 0; y <= 62; ++y) {
+-            const uint64_t r = rev64(src[static_cast<size_t>(y)]) >> 1;
+-            dst[static_cast<size_t>(62 - y)] |= r;
+-        }
+-    }
+-}
+-
+ uint64_t hash_64x64(const std::array<uint64_t, 64>& rows) {
+     uint64_t h = 0x9e3779b97f4a7c15ULL;
+     for (int y = 0; y < 64; ++y) {
+@@ -1583,17 +1539,21 @@ std::vector<std::array<uint64_t, 64>> build_reaction_seeds(const GunConfig& cfg,
+     if (catalog.empty()) return {};
+ 
+     struct RawCand {
+-        int tier = 0;
+-        int t_hit = 0;
+-        int cat_pop = 0;
+-        int cat_idx = 0;
+-        int dy = 0;
+-        int dx = 0;
+-        std::array<uint64_t, 64> seed{};
++        int tier, t_hit, cat_pop, cat_idx, dy, dx;
++        size_t seed_index;
+     };
+     std::vector<RawCand> raw_cands;
++    std::vector<std::array<uint64_t, 64>> unsorted;
+     std::unordered_set<uint64_t> seen_hashes;
+ 
++    // Source coordinates lie in [3,59]. All supported reflections therefore
++    // stay in the original allowed [2,61] box, including odd symmetry axes.
++    const bool paired = cfg.symmetry != "C1";
++    const bool turn = cfg.symmetry.rfind("C2_", 0) == 0;
++    const int x_axis = cfg.symmetry == "C2_1" ? 62 : 63;
++    const int y_axis = (cfg.symmetry == "D2_+1" || cfg.symmetry == "C2_1" ||
++                        cfg.symmetry == "C2_2") ? 62 : 63;
++
+     const int traj_max = std::min(std::max(cfg.screen_gen, 64), 256);
+ 
+     for (const Pattern2D& inp : inputs) {
+@@ -1638,70 +1598,63 @@ std::vector<std::array<uint64_t, 64>> build_reaction_seeds(const GunConfig& cfg,
+         std::array<uint64_t, 64> halo2_union{};
+         dilate_64x64(halo_union, halo2_union);
+ 
++        // Earliest t for which a 1-neighbourhood around (x,y) intersects
++        // halo_traj[t] *in rows 2..61*. Dilation is symmetric: clip those rows
++        // before dilating, then fill each grid entry only on its first visit.
++        constexpr uint16_t never = std::numeric_limits<uint16_t>::max();
++        std::array<std::array<uint16_t,64>,64> first;
++        for (auto& line : first) line.fill(never);
++        std::array<uint64_t,64> seen{};
++        for (int t = 0; t <= valid_gens; ++t) {
++            auto middle = halo_traj[t];
++            middle[0] = middle[1] = middle[62] = middle[63] = 0;
++            std::array<uint64_t,64> eligible;
++            dilate_64x64(middle, eligible);
++            for (int y = 0; y < 64; ++y) {
++                for (uint64_t bits = eligible[y] & ~seen[y]; bits; bits &= bits - 1) {
++                    first[y][std::countr_zero(bits)] = static_cast<uint16_t>(t);
++                }
++                seen[y] |= eligible[y];
++            }
++        }
++
+         for (size_t ci = 0; ci < catalog.size(); ++ci) {
+             const Pattern2D& cat = catalog[ci].pat;
+             const int ctier = catalog[ci].tier;
+             const int cpop = static_cast<int>(cat.cells.size());
+             const bool is_small_cluster = (ctier == 1);
+ 
++            const auto& forbidden = is_small_cluster ? base : halo_traj[0];
++            const auto& touching = is_small_cluster ? halo2_union : halo_union;
+             for (int dy = 3; dy <= 60 - cat.height; ++dy) {
+                 for (int dx = 3; dx <= 60 - cat.width; ++dx) {
+-                    std::array<uint64_t, 64> c_rows{};
++                    bool bad = false, touches_union = false;
++                    uint16_t t_hit = never;
++                    auto inspect = [&](int x, int y) {
++                        const uint64_t bit = uint64_t{1} << x;
++                        bad |= (forbidden[y] & bit) != 0;
++                        touches_union |= (touching[y] & bit) != 0;
++                        t_hit = std::min(t_hit, first[y][x]);
++                    };
+                     for (auto [cx, cy] : cat.cells) {
+-                        c_rows[static_cast<size_t>(dy + cy)] |= (1ULL << (dx + cx));
+-                    }
+-                    std::array<uint64_t, 64> sym_rows{};
+-                    apply_reaction_symmetry(cfg.symmetry, c_rows, sym_rows);
+-
+-                    // Ensure perturbation stays inside [2..61]x[2..61] and does not overwrite base cells
+-                    if ((sym_rows[0] | sym_rows[1] | sym_rows[62] | sym_rows[63]) != 0ULL) continue;
+-                    bool bad = false;
+-                    bool touches_union = false;
+-                    for (int y = 2; y < 62; ++y) {
+-                        const uint64_t sr = sym_rows[static_cast<size_t>(y)];
+-                        if (sr == 0ULL) continue;
+-                        if (sr & (3ULL | (3ULL << 62))) {
+-                            bad = true;
+-                            break;
+-                        }
+-                        if (is_small_cluster) {
+-                            if (sr & base[static_cast<size_t>(y)]) {
+-                                bad = true;
+-                                break;
+-                            }
+-                            if (sr & halo2_union[static_cast<size_t>(y)]) touches_union = true;
+-                        } else {
+-                            if (sr & halo_traj[0][static_cast<size_t>(y)]) {
+-                                bad = true;
+-                                break;
+-                            }
+-                            if (sr & halo_union[static_cast<size_t>(y)]) touches_union = true;
+-                        }
++                        const int x = dx + cx, y = dy + cy;
++                        inspect(x, y);
++                        if (paired) inspect(turn ? x_axis - x : x, y_axis - y);
++                        if (bad) break;
+                     }
+-                    if (bad || !touches_union) continue;
+-
+-                    // Compute earliest interaction generation t_hit
+-                    std::array<uint64_t, 64> s_halo{};
+-                    dilate_64x64(sym_rows, s_halo);
+-                    int t_hit = -1;
+-                    for (int t = 0; t <= valid_gens; ++t) {
+-                        for (int y = 2; y < 62; ++y) {
+-                            if (s_halo[static_cast<size_t>(y)] & halo_traj[static_cast<size_t>(t)][static_cast<size_t>(y)]) {
+-                                t_hit = t;
+-                                break;
+-                            }
+-                        }
+-                        if (t_hit >= 0) break;
++                    if (bad || !touches_union || t_hit == never) continue;
++                    // Do not materialize a 64-row board for rejected placements.
++                    auto comb = base;
++                    for (auto [cx, cy] : cat.cells) {
++                        const int x = dx + cx, y = dy + cy;
++                        comb[y] |= uint64_t{1} << x;
++                        if (paired) comb[y_axis-y] |= uint64_t{1} << (turn ? x_axis-x : x);
+                     }
+-                    if (t_hit < 0) continue;
+-
+-                    std::array<uint64_t, 64> comb = base;
+-                    for (int y = 0; y < 64; ++y) comb[static_cast<size_t>(y)] |= sym_rows[static_cast<size_t>(y)];
+-
+                     const uint64_t kh = hash_64x64(comb);
+                     if (!seen_hashes.insert(kh).second) continue;
+ 
+-                    raw_cands.push_back(RawCand{ctier, t_hit, cpop, static_cast<int>(ci), dy, dx, comb});
++                    raw_cands.push_back({ctier, t_hit, cpop, static_cast<int>(ci), dy, dx, unsorted.size()});
++                    unsorted.push_back(comb);
+                 }
+             }
+         }
+@@ -1721,7 +1674,7 @@ std::vector<std::array<uint64_t, 64>> build_reaction_seeds(const GunConfig& cfg,
+ 
+     std::vector<std::array<uint64_t, 64>> seeds;
+     seeds.reserve(raw_cands.size());
+-    for (auto& rc : raw_cands) seeds.push_back(std::move(rc.seed));
++    for (const auto& rc : raw_cands) seeds.push_back(unsorted[rc.seed_index]);
+     return seeds;
+ }
+ 
+-- 
+2.56.1
+
