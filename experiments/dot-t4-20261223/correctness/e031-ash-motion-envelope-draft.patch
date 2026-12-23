@@ -1,0 +1,272 @@
+diff --git a/docs/ash-motion-envelope-correctness.md b/docs/ash-motion-envelope-correctness.md
+new file mode 100644
+--- /dev/null
++++ b/docs/ash-motion-envelope-correctness.md
+@@ -0,0 +1,75 @@
++# Draft correctness fix: cache a shape label without inventing a motion envelope
++
++This is a correctness-only patch against `e031d0f` on `codex/gpu-throughput`.
++It does not change a benchmark denominator or belong in a throughput comparison
++that requires the historical output. It also applies to the V6A experimental
++tree. The optional lazy APG cache storage is a different patch.
++
++A stable or period-two *whole board* at extraction time allows classifying its
++small components immediately. It does not give the isolated period, drift or
++complete swept bounding box of each piece. The old writer cached those facts
++anyway with period 2, no drift, and four zero offsets. A later independent-motion
++test then treated a nontrivial object as occupying only its top-left cell.
++Whichever path first visited that shape on a worker could change a later soup's
++stopping generation and its census.
++
++The fix stores only an APG label from this path. Genuine period detection still
++caches the true motion and bounds, and a previously established motion proof is
++retained. The deferred merge likewise does not publish motion it did not prove.
++Benchmarks requiring historical parity should keep the old baseline unchanged.
++
++## Reproducing
++
++Build the project CPU-only and run the supplemental native check:
++
++```sh
++cmake -S . -B build-cpu -DGOLX_ENABLE_CUDA=OFF -DCMAKE_BUILD_TYPE=Release
++cmake --build build-cpu --target golx_lib
++python3 scripts/check-ash-motion-native.py build-cpu --procedural
++```
++
++To see the historical failure without changing engine code, start from a separate
++clean `e031d0f` checkout, apply *only* this patch's test and documentation files
++(`git apply --exclude=src/engines/soup_engine.cpp <patch>`), and repeat those
++commands. The final check is expected to return nonzero.
++
++The minimal case is a nine-cell stationary longboat and a five-cell southeast
++glider. Full unbounded cellular evolution gives 15 cells at generation 2, not
++the 14 in their isolated superposition. The original cold check correctly
++refuses separation. Classifying the same longboat in an earlier P2-stable board
++makes the original gate accept; the fixed gate refuses in both cases. A second
++control moves the glider well clear: both modes must accept. The optional case
++generates an original 16×16 soup, evolves it from scratch, and primes the cache
++with a component derived independently from that evolution. No saved private
++boards, candidate seed table, or timing shortcuts are used by the program.
++
++## Observed original behavior
++
++The same native hot/cold false positive was reproduced by compiling independently
++at [the untouched original](https://github.com/JDK8u341/gol-search/commit/e031d0f23114fcdbef3be4c3688f6b23d2ba2c39)
++and [the historic reference](https://github.com/JDK8u341/gol-search/commit/43ba3424e6068da274bbb5109c30456d09a62c42).
++The minimal glider-interaction test passes on [the parent](https://github.com/JDK8u341/gol-search/commit/8a9c4a54cd745712b78affcadf8b9f103fa35e92)
++and fails on its [immediate child](https://github.com/JDK8u341/gol-search/commit/853016a04b0386fff25bada2f47286f44fbc2bd0).
++The child started consuming the cached phase offsets, while the older terminal
++writer still supplied zeros. The parent passed this witness; that does not
++establish its correctness for every other moving or oscillating component.
++
++In the two-worker CPU fallback of both `e031d0f` and V6A, the exact same two
++captured schedules of the original G1 100,000 soups had equal
++total objects but different records for **71162**. Both schedules rejected the
++generation-260 gate. At 312 the bad zero-envelope fact for a 3×7 component made
++one schedule stop, while the other continued to 524 after determining its
++actual period 1 and full bounds. Independent literal simulation at 524, 1,024,
++and 2,048 confirms the later census: 2 gliders rather than the transient 3,
++4 blocks rather than 3, and a different still life. For **837**, native
++prematurely stopped at 268; the correction continued to 300. Literal
++simulation confirms a single oscillator in place of a transient glider and
++still life.
++
++On these two complete captured G1 schedules the fix changed only soups 837 and
++71162 on schedule A, only 837 on B, and the corrected complete **per-soup**
++results became identical. Totals on these schedules changed from 1,875,364 to
++1,875,363 with unchanged stage routing (30,164 Stage A; 69,836 promoted). All
++four original CPU CTests passed with the fix. G2's 50,000 and G3's 2,000 regenerated
++per-soup outputs were unchanged. These are CPU correctness checks, not GPU
++throughput results or a general claim that all nondeterminism is eliminated.
+diff --git a/scripts/check-ash-motion-native.py b/scripts/check-ash-motion-native.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/check-ash-motion-native.py
+@@ -0,0 +1,24 @@
++#!/usr/bin/env python3
++"""Run the native ash/ray cache gate against a literal unbounded Life witness."""
++import argparse
++import os
++from pathlib import Path
++import subprocess
++from tempfile import TemporaryDirectory
++
++p=argparse.ArgumentParser(description=__doc__)
++p.add_argument("build",type=Path,help="CMake CPU-only build directory containing libgolx_lib.a")
++p.add_argument("--cxx",default=os.getenv("CXX","c++"))
++p.add_argument("--procedural", action="store_true",help="also regenerate and verify the real 71162 soup, without captures")
++a=p.parse_args()
++root=Path(__file__).resolve().parents[1]
++lib=a.build.resolve()/"libgolx_lib.a"
++if not lib.is_file():
++    p.error("first build the project's CPU-only golx_lib target")
++with TemporaryDirectory() as td:
++    tmp=Path(td); wrapper=tmp/"native.cpp"; exe=tmp/"native"
++    engine=root/"src/engines/soup_engine.cpp"; check=root/"tests/ash-motion/native-envelope.inc"
++    wrapper.write_text(f'#include "{engine.as_posix()}"\n#include "{check.as_posix()}"\n')
++    subprocess.run([a.cxx,"-std=c++20","-O1","-pthread",f"-I{root/'include'}",
++                    str(wrapper),str(lib),"-o",str(exe)],check=True)
++    subprocess.run([str(exe)] + (["procedural"] if a.procedural else []),check=True)
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -3281,7 +3281,10 @@
+                                        uint64_t soup_idx, bool is_sample,
+                                        bool verified_p2_stable) {
+         if (!defer_unknown_ash || verified_p2_stable) {
+-            const uint32_t cid = classify_bb64(bb, w, h, verified_p2_stable ? 1u : 0u, 2, 0, 0);
++            // This terminal-board observation asks for immediate classification,
++            // not a proof of this component's isolated period, drift or swept
++            // envelope. Populate those fields only after actual motion detection.
++            const uint32_t cid = classify_bb64(bb, w, h);
+             record_code_id(cid, soup_idx, is_sample);
+             return;
+         }
+@@ -7403,8 +7406,7 @@
+                         ctx.ash_cache.insert(da.h1, code);
+                     }
+                     if (da.has_bb64) {
+-                        ctx.bb_cache.insert(da.bb64, cid,
+-                                            (da.verified_p2_stable ? 1u : 0u) | 4u, 2, 0, 0);
++                        ctx.bb_cache.insert(da.bb64, cid, 4u);
+                     }
+                     ctx.record_code_id(cid, da.soup_idx, da.is_sample);
+                 }
+diff --git a/tests/ash-motion/native-envelope.inc b/tests/ash-motion/native-envelope.inc
+new file mode 100644
+--- /dev/null
++++ b/tests/ash-motion/native-envelope.inc
+@@ -0,0 +1,74 @@
++// Included after src/engines/soup_engine.cpp in a private standalone check.
++// The production target has no new test-only export or runtime switch.
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <set>
++
++namespace golx {
++namespace {
++using Cells = std::set<std::pair<int,int>>;
++const Cells boat{{4,0},{4,1},{3,0},{3,2},{2,1},{2,3},{1,2},{1,4},{0,3}};
++const Cells glider{{5,-5},{6,-4},{4,-3},{5,-3},{6,-3}};
++Cells literal_step(const Cells& cells) {
++    std::map<std::pair<int,int>, unsigned> counts;
++    for (auto [x,y] : cells)
++        for (int i=-1; i<=1; ++i) for (int j=-1; j<=1; ++j)
++            if (i || j) ++counts[{x+i,y+j}];
++    Cells next;
++    for (auto [cell,n] : counts)
++        if (n == 3 || (n == 2 && cells.count(cell))) next.insert(cell);
++    return next;
++}
++Cells join(Cells a, const Cells& b) { a.insert(b.begin(),b.end()); return a; }
++template<class Entry> void print_envelope(const Entry& e) {
++    if constexpr (requires {e.env_l; e.env_r; e.env_t; e.env_b;})
++        std::printf(" bounds=%d,%d,%d,%d",e.env_l,e.env_r,e.env_t,e.env_b);
++}
++bool accepted(bool previous_terminal, int ray_x) {
++    const auto rule = parse_rule("B3/S23");
++    CompiledRule cr(rule);
++    SoupConfig cfg;
++    WorkerContext worker(cfg,rule,cr,cr.cpu(),1);
++    std::uint64_t packed=0, rows[64]{};
++    for (auto [x,y] : boat) {
++        packed |= std::uint64_t(1) << (8*y+x);
++        rows[16+y] |= std::uint64_t(1) << (16+x);
++    }
++    // Use the actual earlier stable-board extraction (including native pattern
++    // construction and cache updates), not a manually injected cache entry.
++    if (previous_terminal) worker.extract_ash_64x64(rows,0,true);
++    WorkerContext::FastComp fc{};
++    fc.bb = packed; fc.is_8x8 = true; fc.in_active_tile = true;
++    fc.max_x = 4; fc.max_y = 4;
++    worker.fast_comps.assign(1,fc);
++    PeeledGlider pg{}; pg.x0=ray_x; pg.y0=-5; pg.dx=1; pg.dy=1; pg.gen_peeled=0;
++    const std::vector<PeeledGlider> previous_ray{pg};
++    bool collision=false;
++    const bool pass=worker.check_fast_comps_stabilized(256,&previous_ray,0,&collision);
++    const auto* entry=worker.bb_cache.find(packed);
++    if (!entry) std::abort();
++    std::printf("ASH_MOTION_NATIVE primed=%d x=%d accepted=%d collision=%d period=%u",
++                previous_terminal,ray_x,pass,collision,unsigned(entry->period));
++    print_envelope(*entry); std::puts("");
++    return pass;
++}
++} // namespace
++int run_ash_motion_check() {
++    if (literal_step(boat) != boat) return 2;
++    const Cells one=literal_step(join(boat,glider)), isolated_one=join(boat,literal_step(glider));
++    const Cells two=literal_step(one), isolated_two=join(boat,literal_step(literal_step(glider)));
++    Cells actual_expected=isolated_two; actual_expected.insert({4,-1});
++    if (one!=isolated_one || two!=actual_expected || actual_expected.size()!=15 || isolated_two.size()!=14) return 3;
++    std::printf("ASH_MOTION_LITERAL first_difference=2 joint=%zu independent=%zu\n",two.size(),isolated_two.size());
++    const bool cold=accepted(false,4), primed=accepted(true,4);
++    const bool cold_far=accepted(false,24), primed_far=accepted(true,24);
++    return cold || primed || !cold_far || !primed_far ? 1 : 0;
++}
++} // namespace golx
++#include "procedural-seed.inc"
++int main(int argc, char**) {
++    const int minimal = golx::run_ash_motion_check();
++    const int sample = (argc > 1) ? golx::procedural_seed_71162() : 0;
++    return minimal != 0 || sample != 0;
++}
+diff --git a/tests/ash-motion/procedural-seed.inc b/tests/ash-motion/procedural-seed.inc
+new file mode 100644
+--- /dev/null
++++ b/tests/ash-motion/procedural-seed.inc
+@@ -0,0 +1,54 @@
++// Optional, slower original-seed regression. The stored data contain no
++// trajectory or capture: construct both the 16x16 soup and previous terminal
++// observation from the original generator and an unbounded B3/S23 evolution.
++#include "golx/common/hashsoup.hpp"
++namespace golx {
++namespace {
++std::vector<Cells> native_test_components(Cells world) {
++ std::vector<Cells> result;
++ while(!world.empty()){
++  std::vector<std::pair<int,int>> q{*world.begin()};world.erase(world.begin());Cells c;
++  for(size_t i=0;i<q.size();i++){auto [x,y]=q[i];c.insert({x,y});
++   for(int dx=-2;dx<=2;dx++)for(int dy=-2;dy<=2;dy++){auto p=std::make_pair(x+dx,y+dy);if(world.erase(p))q.push_back(p);}}
++  result.push_back(std::move(c));}
++ return result;
++}
++Pattern2D normalized(const Cells& c) {
++ int mx=c.begin()->first,my=c.begin()->second,hx=mx,hy=my;
++ for(auto[x,y]:c){mx=std::min(mx,x);my=std::min(my,y);hx=std::max(hx,x);hy=std::max(hy,y);}
++ Pattern2D p;p.width=hx-mx+1;p.height=hy-my+1;for(auto[x,y]:c)p.cells.emplace_back(x-mx,y-my);
++ return p;
++}
++using Census=std::map<std::string,uint64_t>;
++Census literal_census(const Cells& world,const CompiledRule& cr) {
++ Census c;for(auto& component:native_test_components(world))++c[encode_apgcode(normalized(component),cr,4096)];return c;
++}
++Census host_seed(const RuleSpec& r,const CompiledRule& cr,const Pattern2D* prior) {
++ SoupConfig cfg;cfg.seed="gpubench_b3s23_";cfg.soups=100000;cfg.use_gpu=true;
++ WorkerContext c(cfg,r,cr,cr.cpu(),0);
++ if(prior){uint64_t rows[64]{};for(auto[x,y]:prior->cells)rows[y+16]|=uint64_t(1)<<(x+16);
++  c.extract_ash_64x64(rows,0,true);std::fill(c.id_counts.begin(),c.id_counts.end(),0);}
++ c.run_chunk(71162,71163);Census out;for(size_t i=0;i<c.id_counts.size();i++)if(c.id_counts[i])out[c.id_to_code[i]]=c.id_counts[i];
++ return out;
++}
++}
++int procedural_seed_71162(){
++ const auto r=parse_rule("B3/S23");const CompiledRule cr(r);
++ if(!cr.cpu().avx2){std::puts("ASH_MOTION_71162 skip=requires-AVX2-Tile24");return 0;}
++ auto soup=hashsoup("gpubench_b3s23_71162","C1");
++ Cells world;for(int y=0;y<soup.height;y++)for(int x=0;x<soup.width;x++)if(soup.rows[y]&(uint64_t(1)<<x))world.emplace(x,y);
++ Pattern2D prime;Census transient,correct,late;
++ for(int t=0;t<=1024;++t){
++  if(t==260){for(auto& c:native_test_components(world)){auto p=normalized(c);
++    if(p.width==3&&p.height==7&&literal_step(c)==c&&encode_apgcode(p,cr,4096)=="xs12_3560653"){prime=p;break;}}}
++  if(t==312)transient=literal_census(world,cr);
++  if(t==524)correct=literal_census(world,cr);
++  if(t==1024)late=literal_census(world,cr);
++  world=literal_step(world);
++ }
++ if(prime.cells.empty()||transient==correct||late!=correct)return 3;
++ auto cold=host_seed(r,cr,nullptr), warmed=host_seed(r,cr,&prime);
++ std::printf("ASH_MOTION_71162 cold_correct=%d primed_correct=%d primed_transient=%d\n",int(cold==correct),int(warmed==correct),int(warmed==transient));
++ return cold==correct && warmed==correct ? 0:1;
++}
++}
