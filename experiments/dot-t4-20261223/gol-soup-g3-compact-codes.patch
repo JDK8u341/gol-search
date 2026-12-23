@@ -1,0 +1,426 @@
+diff --git a/include/golx/cuda/soup_cuda.hpp b/include/golx/cuda/soup_cuda.hpp
+index 68e81a1..35ba905 100644
+--- a/include/golx/cuda/soup_cuda.hpp
++++ b/include/golx/cuda/soup_cuda.hpp
+@@ -172,11 +172,21 @@ bool hashsoup_batch_cuda(const std::string& prefix,
+                          uint32_t count,
+                          std::vector<SoupSeed>& out_seeds);
+ 
++struct GpuAshCompactCode {
++    uint8_t period = 0; // zero: no proof; original CPU encoder required
++    uint8_t length = 0;
++    char text[124]{};
++    uint16_t padding = 0;
++};
++static_assert(sizeof(GpuAshCompactCode) == 128);
++
+ // Optional host scheduling hooks. ready(end) publishes an immutable contiguous
+ // D2H-complete prefix. A smaller chunk changes only exact GPU/CPU dispatch, not
+ // the simulation bounds or result semantics. Neither hook uses CUDA.
+ struct GpuAshScreenHooks {
+     uint32_t max_batch = 0;
++    // Set only when the rule permits the full D8 group.
++    std::vector<GpuAshCompactCode>* compact_codes = nullptr;
+     std::function<void(std::size_t)> ready;
+     std::function<bool()> help_while_pending;
+ };
+diff --git a/src/cuda/compact_wechsler.hpp b/src/cuda/compact_wechsler.hpp
+new file mode 100644
+index 0000000..c4ac427
+--- /dev/null
++++ b/src/cuda/compact_wechsler.hpp
+@@ -0,0 +1,55 @@
++#pragma once
++#include <cstdint>
++#ifdef __CUDACC__
++#define GOLX_ASH_HD __host__ __device__ __forceinline__
++#else
++#define GOLX_ASH_HD inline
++#endif
++
++namespace golx::cuda::detail {
++constexpr int kCompactAshDim = 24;
++// Each five-row strip appends at most one symbol per column, plus a separator.
++// A run of 1,2,3 zero columns costs one symbol; a run of 4..23 costs two.
++constexpr int kCompactAshChars = ((kCompactAshDim + 4) / 5) * (kCompactAshDim + 1) - 1;
++static_assert(kCompactAshChars == 124);
++
++GOLX_ASH_HD char ash_digit(unsigned x) { return char(x < 10 ? '0' + x : 'a' + x - 10); }
++
++// rows: tight, normalized, zero-origin bitmap. All eight elements of D8
++// are visited by transpose then flip in the oriented coordinate system.
++GOLX_ASH_HD int compact_wechsler(const uint32_t* rows, int w, int h, unsigned ori, char* out) {
++    const bool tr = (ori & 4u) != 0;
++    const int W = tr ? h : w, H = tr ? w : h;
++    int len = 0;
++    for (int band = 0; band < H; band += 5) {
++        if (band) out[len++] = 'z';
++        int zeros = 0;
++        for (int col = 0; col < W; ++col) {
++            const int u = (ori & 1u) ? W - 1 - col : col;
++            unsigned code = 0;
++            for (int j = 0; j != 5 && band + j < H; ++j) {
++                const int v = (ori & 2u) ? H - 1 - (band + j) : band + j;
++                const int x = tr ? v : u, y = tr ? u : v;
++                code |= ((rows[y] >> x) & 1u) << j;
++            }
++            if (!code) { ++zeros; continue; }
++            if (zeros) {
++                if (zeros == 1) out[len++] = '0';
++                else if (zeros == 2) out[len++] = 'w';
++                else if (zeros == 3) out[len++] = 'x';
++                else { out[len++] = 'y'; out[len++] = ash_digit(zeros - 4); }
++                zeros = 0;
++            }
++            out[len++] = ash_digit(code);
++        }
++    }
++    return len;
++}
++
++GOLX_ASH_HD bool compact_shorter(const char* a, int na, const char* b, int nb) {
++    if (nb == 0 || na != nb) return nb == 0 || na < nb;
++    for (int i = 0; i < na; ++i) if (a[i] != b[i]) return a[i] < b[i];
++    return false;
++}
++}  // namespace golx::cuda::detail
++#undef GOLX_ASH_HD
+diff --git a/src/cuda/soup_cuda.cu b/src/cuda/soup_cuda.cu
+index 448d817..43bd86a 100644
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -6,6 +6,7 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <mutex>
++#include <new>
+ #include <string>
+ #include <type_traits>
+ #include <vector>
+@@ -15,6 +16,7 @@
+ #include "soup_vertical_life.cuh"
+ #include "soup_tile_wake.hpp"
+ #include "period_history.hpp"
++#include "compact_wechsler.hpp"
+ 
+ namespace golx::cuda {
+ namespace {
+@@ -4839,6 +4841,94 @@ __global__ __launch_bounds__(256, 3) void ash_screen_512_kernel(
+     }
+ }
+ 
++// Independent exact short-cycle encoder. One warp owns a centered 32-square
++// board; reaching its guard, exceeding the size/period cap, or a non-return
++// produces NO code. The original full CPU encoder then handles the object.
++static_assert(sizeof(GpuAshCompactCode::text) == detail::kCompactAshChars);
++struct CompactAshWarp {
++    uint32_t rows[32];
++    char orientation[8][detail::kCompactAshChars];
++    char best[detail::kCompactAshChars];
++    int lengths[8];
++};
++
++__global__ void ash_compact_codes_kernel(const uint64_t* __restrict__ input,
++                                         const AshCandMeta* __restrict__ metas,
++                                         uint32_t count, int limit,
++                                         const uint8_t* __restrict__ status,
++                                         GpuAshCompactCode* __restrict__ result) {
++    constexpr uint32_t mask = 0xffffffffu;
++    constexpr int k = detail::kCompactAshDim;
++    __shared__ CompactAshWarp scratch[4];
++    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5u;
++    const uint32_t idx = blockIdx.x * 4u + warp;
++    if (idx >= count) return;
++    const AshCandMeta meta = metas[idx];
++    if (meta.gen0_w > k || meta.gen0_h > k || status[meta.orig_idx] == 1u) return;
++    const uint32_t initial = uint32_t(input[size_t(idx)*64u + 16u + lane] >> 16u);
++    auto step = [&](uint32_t c) {
++        uint32_t n = __shfl_up_sync(mask, c, 1), s = __shfl_down_sync(mask, c, 1);
++        if (lane == 0u) n = 0u;
++        if (lane == 31u) s = 0u;
++        if ((n | c | s) == 0u) return 0u; // B0 ruled out by the screen
++        return detail::eval_int_word(c_ash_plan, s>>1, s, s<<1, c>>1, c<<1, n>>1, n, n<<1, c);
++    };
++    int period = status[meta.orig_idx] == 2u ? 1 : 0;
++    uint32_t cur = initial;
++    if (!period) {
++        for (int t = 1; t <= limit; ++t) {
++            cur = step(cur);
++            const bool border = (cur & 0x80000001u) || ((lane == 0 || lane == 31) && cur);
++            if (__any_sync(mask, border) || !__any_sync(mask, cur != 0u)) return;
++            if (__all_sync(mask, cur == initial)) { period = t; break; }
++        }
++    }
++    if (!period) return;
++    // A finite nonempty shape returning to these exact coordinates cannot
++    // have translated on an earlier return: every repetition would carry the
++    // same nonzero translation. Thus this is a stationary minimal period.
++    cur = initial;
++    int best_n = 0;
++    CompactAshWarp& ws = scratch[warp];
++    for (int phase = 0; phase < period; ++phase) {
++        uint32_t cols = cur;
++#pragma unroll
++        for (int d=16; d; d>>=1) cols |= __shfl_xor_sync(mask, cols, d);
++        const unsigned ys = __ballot_sync(mask, cur != 0);
++        const int x0 = __ffs(int(cols))-1, y0 = __ffs(int(ys))-1;
++        const int w = 32-__clz(cols)-x0, h = 32-__clz(ys)-y0;
++        if (w > k || h > k) return;
++        ws.rows[lane] = cur >> x0;
++        __syncwarp(mask);
++        if (lane < 8) {
++            ws.lengths[lane] = detail::compact_wechsler(ws.rows+y0,w,h,lane,ws.orientation[lane]);
++        }
++        __syncwarp(mask);
++        int winner = -1;
++        if (lane == 0) {
++            const char* ref = ws.best;
++            int rn = best_n;
++            for(int o=0; o<8; ++o) {
++                const int n=ws.lengths[o];
++                if (detail::compact_shorter(ws.orientation[o],n,ref,rn)) {
++                    winner=o; ref=ws.orientation[o]; rn=n;
++                }
++            }
++            best_n=rn;
++        }
++        winner = __shfl_sync(mask,winner,0);
++        best_n = __shfl_sync(mask,best_n,0);
++        if (winner >= 0) {
++            for (unsigned j=lane; j<unsigned(best_n); j+=32u) ws.best[j]=ws.orientation[winner][j];
++        }
++        __syncwarp(mask);
++        if (phase+1 < period) cur = step(cur);
++    }
++    GpuAshCompactCode& out = result[meta.orig_idx];
++    for (unsigned j=lane; j<unsigned(best_n); j+=32u) out.text[j]=ws.best[j];
++    if (lane == 0) { out.length=uint8_t(best_n); out.period=uint8_t(period); }
++}
++
+ struct AshScreenWorkspace {
+     std::mutex mtx;
+     bool initialized = false;
+@@ -4864,6 +4954,16 @@ struct AshScreenWorkspace {
+     uint4* h_s3_rows = nullptr;
+     AshCandMeta* h_s3_meta = nullptr;
+     uint8_t* h_out_patho = nullptr;
++    GpuAshCompactCode* d_codes = nullptr;
++    GpuAshCompactCode* h_codes = nullptr;
++
++    bool ensure_codes() {
++        if (d_codes && h_codes) return true;
++        const size_t bytes = size_t(kMaxAshBatch) * sizeof(GpuAshCompactCode);
++        if (!d_codes && cudaMalloc(&d_codes, bytes) != cudaSuccess) return false;
++        if (!h_codes && cudaHostAlloc(&h_codes, bytes, cudaHostAllocDefault) != cudaSuccess) return false;
++        return true;
++    }
+ 
+     ~AshScreenWorkspace() { destroy(); }
+ 
+@@ -4889,6 +4989,9 @@ struct AshScreenWorkspace {
+         if (h_s3_rows) cudaFreeHost(h_s3_rows);
+         if (h_s3_meta) cudaFreeHost(h_s3_meta);
+         if (h_out_patho) cudaFreeHost(h_out_patho);
++        if (d_codes) cudaFree(d_codes);
++        if (h_codes) cudaFreeHost(h_codes);
++        d_codes = nullptr; h_codes = nullptr;
+         stream = nullptr;
+         d_cnt = nullptr; d_s1_rows = nullptr; d_s1_meta = nullptr;
+         d_s2_rows = nullptr; d_s2_meta = nullptr;
+@@ -5019,6 +5122,11 @@ bool screen_ash_periods_cuda(const GpuRulePlan& plan,
+                              std::vector<uint8_t>& out_pathological,
+                              const GpuAshScreenHooks* hooks) {
+     out_pathological.assign(cands.size(), 0u);
++    auto* compact_codes = hooks ? hooks->compact_codes : nullptr;
++    if (compact_codes) {
++        try { compact_codes->assign(cands.size(), {}); }
++        catch (const std::bad_alloc&) { compact_codes->clear(); compact_codes = nullptr; }
++    }
+     if (cands.empty() || !is_cuda_available()) return false;
+     if ((plan.lut_words[0] & 1u) != 0u) return false;
+ 
+@@ -5032,6 +5140,9 @@ bool screen_ash_periods_cuda(const GpuRulePlan& plan,
+         return false;
+     }
+ 
++    // make_device_plan selects IntPatch only after the complete orbit truth
++    // table is verified. The caller separately confirms all D8 transforms.
++    const bool do_codes = compact_codes && device_plan.tier == GpuRuleTier::IntPatch && ws.ensure_codes();
+     const int limit = std::max(1, max_period);
+     const uint32_t batch = hooks && hooks->max_batch
+                          ? std::min(kMaxAshBatch, hooks->max_batch) : kMaxAshBatch;
+@@ -5148,6 +5259,17 @@ bool screen_ash_periods_cuda(const GpuRulePlan& plan,
+         }
+         if (!ok) return false;
+ 
++        if (do_codes) {
++            const size_t bytes = size_t(chunk_n) * sizeof(GpuAshCompactCode);
++            if (cudaMemsetAsync(ws.d_codes, 0, bytes, ws.stream) != cudaSuccess) return false;
++            if (n_s1) {
++                ash_compact_codes_kernel<<<(n_s1+3u)/4u,128,0,ws.stream>>>(
++                    ws.d_s1_rows, ws.d_s1_meta, n_s1, std::min(12,limit), ws.d_out_patho, ws.d_codes);
++                if (cudaGetLastError() != cudaSuccess) return false;
++            }
++            if (cudaMemcpyAsync(ws.h_codes,ws.d_codes,bytes,cudaMemcpyDeviceToHost,ws.stream) != cudaSuccess)
++                return false;
++        }
+         if (cudaMemcpyAsync(ws.h_out_patho, ws.d_out_patho, chunk_n * sizeof(uint8_t),
+                             cudaMemcpyDeviceToHost, ws.stream) != cudaSuccess) {
+             return false;
+@@ -5164,6 +5286,7 @@ bool screen_ash_periods_cuda(const GpuRulePlan& plan,
+         }
+         if (cudaStreamSynchronize(ws.stream) != cudaSuccess) return false;
+         std::memcpy(out_pathological.data() + base, ws.h_out_patho, chunk_n);
++        if (do_codes) std::memcpy(compact_codes->data()+base, ws.h_codes, size_t(chunk_n)*sizeof(GpuAshCompactCode));
+         if (hooks && hooks->ready) hooks->ready(base + chunk_n);
+     }
+     return true;
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index 9e8b22e..b9066f7 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -7348,8 +7348,17 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+             const int max_p = (cfg.max_gen >= 1024) ? 4096 : 1024;
+             std::vector<uint8_t> is_patho(unique_ptrs.size(), 0u);
+             std::vector<std::string> unique_codes(unique_ptrs.size());
++            std::vector<cuda::GpuAshCompactCode> compact_codes;
++            const bool request_compact = rule.sym.is_isotropic && unique_ptrs.size() >= 1024;
++
+             auto encode_one = [&](WorkerContext& ctx, uint32_t u) {
+-                if (is_patho[u] == 1u) {
++                if (!compact_codes.empty() && compact_codes[u].period != 0) {
++                    const auto& hit = compact_codes[u];
++                    unique_codes[u] = hit.period == 1
++                        ? ("xs" + std::to_string(unique_ptrs[u]->cells.size()) + "_")
++                        : ("xp" + std::to_string(hit.period) + "_");
++                    unique_codes[u].append(hit.text, hit.length);
++                } else if (is_patho[u] == 1u) {
+                     unique_codes[u] = "PATHOLOGICAL";
+                 } else if (is_patho[u] == 2u) {
+                     const Pattern2D& p = *unique_ptrs[u];
+@@ -7385,6 +7394,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+                 };
+                 cuda::GpuAshScreenHooks hooks;
+                 hooks.max_batch = 4096;
++                if (request_compact) hooks.compact_codes = &compact_codes;
+                 hooks.ready = [&](size_t end) { work.publish(end); };
+                 hooks.help_while_pending = [&] { return consume(0, false); };
+                 {
+@@ -7409,7 +7419,10 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+                 work.rethrow_if_error();
+             } else {
+                 if (unique_ptrs.size() >= 8) {
+-                    cuda::screen_ash_periods_cuda(plan, max_p, unique_ptrs, is_patho);
++                    cuda::GpuAshScreenHooks hooks;
++                    if (request_compact) hooks.compact_codes = &compact_codes;
++                    cuda::screen_ash_periods_cuda(plan, max_p, unique_ptrs, is_patho,
++                                                  request_compact ? &hooks : nullptr);
+                 }
+                 std::vector<uint32_t> todo_cpu;
+                 todo_cpu.reserve(unique_ptrs.size());
+diff --git a/tests/test_compact_wechsler.cpp b/tests/test_compact_wechsler.cpp
+new file mode 100644
+index 0000000..587bf87
+--- /dev/null
++++ b/tests/test_compact_wechsler.cpp
+@@ -0,0 +1,100 @@
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <iostream>
++#include <random>
++#include <string>
++#include "golx/core/apgcode.hpp"
++#include "golx/cuda/soup_cuda.hpp"
++#include "../src/cuda/compact_wechsler.hpp"
++
++static golx::Pattern2D read_phase(const char* text) {
++    golx::Pattern2D p;
++    int x=0, y=0;
++    auto digit=[](char c){return c<='9'?c-'0':c-'a'+10;};
++    for(const char* it=text;*it;++it) {
++        const char c=*it;
++        if(c=='z'){x=0;y+=5;continue;}
++        if(c=='w'){x+=2;continue;} if(c=='x'){x+=3;continue;}
++        if(c=='y'){x+=4+digit(*++it);continue;}
++        const int bits=digit(c);
++        for(int j=0;j<5;++j) if(bits&(1<<j)){
++            p.cells.emplace_back(x,y+j); p.width=std::max(p.width,x+1);p.height=std::max(p.height,y+j+1);
++        }
++        ++x;
++    }
++    return p;
++}
++
++static int check_cuda() {
++    using namespace golx;
++    if (!cuda::is_cuda_available()) return 0;
++    const auto rule=parse_rule("B2e3-jnqr8/S234cijrty");
++    const CompiledRule cr(rule);
++    std::vector<Pattern2D> pats;
++    // Independent period 1,2,3,4,5,6,12 fixtures and a transient.
++    for(const char* code:{"33","7","3r8o0oozor23","310jq3","m4223oo033z1dc","1r1","obp0gozrq3","1"}){
++        const auto p=read_phase(code);
++        for(unsigned t=0;t<8;++t){
++            Pattern2D q;q.width=(t&4)?p.height:p.width;q.height=(t&4)?p.width:p.height;
++            for(auto [x,y]:p.cells){
++                if(t&4)std::swap(x,y);if(t&1)x=q.width-x-1;if(t&2)y=q.height-y-1;q.cells.emplace_back(x,y);
++            }
++            pats.push_back(std::move(q));
++        }
++    }
++    // Out-of-domain shapes never get a partial compact result.
++    Pattern2D wide;wide.width=25;wide.height=1;wide.cells={{0,0},{24,0}};pats.push_back(wide);
++    std::vector<const Pattern2D*> refs;for(const auto& p:pats)refs.push_back(&p);
++    for(int limit:{1,6,12}){
++        std::vector<cuda::GpuAshCompactCode> codes;std::vector<uint8_t> status;
++        cuda::GpuAshScreenHooks hooks;hooks.max_batch=13;hooks.compact_codes=&codes;
++        if(!cuda::screen_ash_periods_cuda(cuda::build_gpu_rule_plan(cr),limit,refs,status,&hooks) ||
++           codes.size()!=pats.size())return 3;
++        int found=0;
++        for(size_t i=0;i<pats.size();++i){
++            const auto expected=encode_apgcode(pats[i],cr,limit);const auto& hit=codes[i];
++            if(hit.period){
++                std::string got=hit.period==1?("xs"+std::to_string(pats[i].cells.size())+"_"):
++                                              ("xp"+std::to_string(hit.period)+"_");
++                got.append(hit.text,hit.length);
++                if(got!=expected || i+1==pats.size())return 4;
++                ++found;
++            } else if(i+1!=pats.size() && (expected.rfind("xp",0)==0 || expected.rfind("xs",0)==0))return 5;
++        }
++        if(found<8)return 6;
++    }
++    return 0;
++}
++
++int main() {
++    using namespace golx;
++    using namespace golx::cuda::detail;
++    std::mt19937 rnd(0x931410);
++    const auto sym=parse_rule("B2e3-jnqr8/S234cijrty").sym;
++    int n=0;
++    for(int h=1;h<=24;++h)for(int w=1;w<=24;++w)for(int rep=0;rep<4;++rep){
++        std::array<uint32_t,24> bits{};
++        const uint32_t mask=(1u<<w)-1u;
++        for(int y=0;y<h;++y){
++            uint32_t a=rnd();
++            if(rep==1) a &= rnd()&rnd();
++            if(rep==2) a = ~a | rnd();
++            if(rep==3) a = 0; // long runs and fully empty 5-row interior strips
++            bits[y]=a&mask;
++        }
++        bits[0]|=1u;bits[h-1]|=1u<<(w-1);
++        Pattern2D p;p.width=w;p.height=h;
++        for(int y=0;y<h;++y)for(int x=0;x<w;++x)if(bits[y]&(1u<<x))p.cells.emplace_back(x,y);
++        char best[kCompactAshChars]{}, text[kCompactAshChars]; int bn=0;
++        for(int o=0;o<8;++o){
++            int z=compact_wechsler(bits.data(),w,h,o,text);
++            if(z<1||z>kCompactAshChars)return 1;
++            if(compact_shorter(text,z,best,bn)){std::copy_n(text,z,best);bn=z;}
++        }
++        if(std::string(best,bn)!=encode_wechsler(p,sym))return 2;
++        ++n;
++    }
++    std::cout<<n<<" compact D8 shape strings match the CPU encoder\n";
++    return check_cuda();
++}
