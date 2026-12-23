@@ -80,6 +80,12 @@ extern "C" cudaError_t __real_cudaLaunchKernel(const void*,dim3,dim3,void**,size
 extern "C" cudaError_t __wrap_cudaLaunchKernel(const void*f,dim3 g,dim3 b,void**a,size_t n,cudaStream_t s){
  auto e=__real_cudaLaunchKernel(f,g,b,a,n,s);if(e==cudaSuccess)work(s,true);return e;
 }
+#ifdef GOLQ_WRAP_DEVICE_HANDLE
+extern "C" cudaError_t CUDARTAPI __real___cudaLaunchKernel(cudaKernel_t,dim3,dim3,void**,size_t,cudaStream_t);
+extern "C" cudaError_t CUDARTAPI __wrap___cudaLaunchKernel(cudaKernel_t k,dim3 g,dim3 b,void**a,size_t n,cudaStream_t s){
+ auto e=__real___cudaLaunchKernel(k,g,b,a,n,s);if(e==cudaSuccess)work(s,true);return e;
+}
+#endif
 extern "C" cudaError_t __real_cudaLaunchKernelExC(const cudaLaunchConfig_t*,const void*,void**);
 extern "C" cudaError_t __wrap_cudaLaunchKernelExC(const cudaLaunchConfig_t* c,const void*f,void**a){
  auto e=__real_cudaLaunchKernelExC(c,f,a);if(e==cudaSuccess&&c)work(c->stream,true);return e;
@@ -101,6 +107,18 @@ def build(tr,build_dir,output):
  nv=Path(re.search(r'^CMAKE_CUDA_COMPILER:[^=]+=(.*)$',cache,re.M)[1]).resolve().parent.parent
  cudaincs=[p for p in [nv/'include',*nv.glob('targets/*/include'),Path('/usr/local/cuda/include'),Path('/usr/include')] if (p/'cuda_runtime_api.h').is_file()]
  need(cudaincs,'CUDA API headers missing')
+ # CUDA 13 emits a different ABI (cudaKernel_t handle, not a host function
+ # stub). Only add that linker forwarding shim if this exact archive needs it
+ # AND the installed kernel-launch header declares the precise six argument ABI.
+ nm=subprocess.check_output(['nm','-A','-u',str(b/'libgolx_lib.a')],text=True,stderr=subprocess.DEVNULL)
+ launches={line.split()[-1] for line in nm.splitlines() if line.split() and 'cudaLaunchKernel' in line.split()[-1]}
+ need(launches and launches<=set(WRAPS)|{'__cudaLaunchKernel'},'unsupported/missing native launch ABI: '+str(sorted(launches)))
+ use_handle='__cudaLaunchKernel' in launches
+ if use_handle:
+  hh=[p/'crt/device_functions.h' for p in cudaincs if (p/'crt/device_functions.h').is_file()]
+  sig=r"cudaError_t\s+CUDARTAPI\s+__cudaLaunchKernel\s*\(\s*cudaKernel_t\s+\w+\s*,\s*dim3\s+\w+\s*,\s*dim3\s+\w+\s*,\s*void\s*\*\s*\*\s*\w+\s*,\s*size_t\s+\w+\s*,\s*cudaStream_t\s+\w+\s*\)\s*;"
+  need(any(re.search(sig,p.read_text()) for p in hh),'unrecognized installed __cudaLaunchKernel signature; do not infer a kernel count')
+ wrap_names=(*WRAPS,*(['__cudaLaunchKernel'] if use_handle else []))
  def obj(label,text,source_path=None):
   src=out/(label+'.cpp');o=out/(label+'.o');src.write_text(text);extra=[]
   if source_path:
@@ -118,13 +136,13 @@ def build(tr,build_dir,output):
   for v,ev,m in ((first,'begin',1),(last,'end',n)):
    anchor='const auto '+v+' = std::chrono::steady_clock::now();';s=marked(s,anchor,' qclock("'+mode+'.'+ev+'");',m)
   objects.append(obj(mode,head+s,p))
- objects.append(obj('wrap','#include <initializer_list>\n'+WRAPPER))
+ objects.append(obj('wrap',('#define GOLQ_WRAP_DEVICE_HANDLE 1\n' if use_handle else '')+'#include <initializer_list>\n'+WRAPPER))
  link=[t for t in shlex.split((b/'CMakeFiles/golx.dir/link.txt').read_text()) if not t.startswith('-Wl,--dependency-file=')]
  idx=[i for i,x in enumerate(link) if x.endswith('/src/cli/main.cpp.o')];need(len(idx)==1 and link.count('-o')==1,'unsupported link command')
- exe=out/'golx-unscored';link[link.index('-o')+1]=str(exe);link[idx[0]+1:idx[0]+1]=objects+['-Wl,--wrap='+fn for fn in WRAPS]
+ exe=out/'golx-unscored';link[link.index('-o')+1]=str(exe);link[idx[0]+1:idx[0]+1]=objects+['-Wl,--wrap='+fn for fn in wrap_names]
  subprocess.run(link,cwd=b,check=True);need(sha(ref)==before,'reference binary modified')
  (out/'build.json').write_text(json.dumps(dict(ref=str(ref),sha=before,diagnostic=sha(exe))))
- print('BUILD_OK real CUDA, production original ELF unchanged',before)
+ print('BUILD_OK real CUDA, production original ELF unchanged',before,'observed project launch ABI:',','.join(sorted(launches)))
 def capture(out,case,args,hardware):
  out=Path(out);m=json.loads((out/'build.json').read_text());ref=Path(m['ref']);diag=out/'golx-unscored'
  need(sha(ref)==m['sha'] and sha(diag)==m['diagnostic'],'ELF changed')
