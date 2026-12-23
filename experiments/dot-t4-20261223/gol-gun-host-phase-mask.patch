@@ -1,0 +1,119 @@
+--- a/src/engines/gun_engine.cpp
++++ b/src/engines/gun_engine.cpp
+@@ -212,6 +212,26 @@
+ };
+ 
+ std::vector<std::pair<int64_t, int64_t>> build_halo2_minus_core(const CellSet& c0) {
++    // Compact cores fit with their two-cell halo in one word. Construct
++    // the exact Moore-radius-2 dilation by rows, avoiding 25 hash probes
++    // and insertions per cell. Wide or very tall inputs retain the original path.
++    const int64_t w = c0.max_x - c0.min_x + 1, h = c0.max_y - c0.min_y + 1;
++    if (!c0.empty() && w <= 60 && h <= 1024) {
++        std::vector<uint64_t> rows(static_cast<size_t>(h)+4,0);
++        for (const auto& [x,y]:c0.sorted_cells) {
++            rows[static_cast<size_t>(y-c0.min_y)+2] |= 1ULL << (x-c0.min_x+2);
++        }
++        std::vector<std::pair<int64_t,int64_t>> out;
++        out.reserve(c0.size()*4);
++        for(size_t y=0;y<rows.size();++y) {
++            uint64_t r=0;
++            for(size_t i=y>=2?y-2:0;i<rows.size()&&i<=y+2;++i)r|=rows[i];
++            r=(r|(r<<1)|(r>>1)|(r<<2)|(r>>2))&~rows[y];
++            while(r){const int bit=std::countr_zero(r);r&=r-1;
++                out.emplace_back(c0.min_x+bit-2,c0.min_y+static_cast<int64_t>(y)-2);}
++        }
++        return out;
++    }
+     std::unordered_set<uint64_t> halo;
+     halo.reserve(c0.size() * 25 + 1);
+     for (const auto& [cx, cy] : c0.sorted_cells) {
+@@ -245,6 +265,53 @@
+     return true;
+ }
+ 
++// Reuse fixed core/halo row masks throughout the mathematical verifier.
++// The last missing core row is tested first on subsequent generations.
++struct PreparedCoreCheck {
++    struct Row { int32_t tx,ty; uint32_t y,mask; };
++    std::vector<Row> core,halo;
++    size_t missing=0,core_size=0;
++    static std::vector<Row> pack(const std::vector<std::pair<int64_t,int64_t>>& cells) {
++        std::vector<Row> rows;rows.reserve(cells.size());
++        for(const auto& [x,y]:cells)
++            rows.push_back({static_cast<int32_t>(x>>5),static_cast<int32_t>(y>>5),
++                            static_cast<uint32_t>(y)&31u,1u<<(static_cast<uint32_t>(x)&31u)});
++        auto less=[](const Row& a,const Row& b){
++            if(a.tx!=b.tx)return a.tx<b.tx;
++            if(a.ty!=b.ty)return a.ty<b.ty;
++            return a.y<b.y;
++        };
++        std::sort(rows.begin(),rows.end(),less);
++        size_t n=0;
++        for(const auto r:rows) {
++            if(n&&!less(rows[n-1],r))rows[n-1].mask|=r.mask;
++            else rows[n++]=r;
++        }
++        rows.resize(n);
++        return rows;
++    }
++    PreparedCoreCheck(const CellSet& c0,const std::vector<std::pair<int64_t,int64_t>>& halo2)
++        :core(pack(c0.sorted_cells)),halo(pack(halo2)),core_size(c0.size()) {}
++    bool check(const SparseTileGrid& g) {
++        if(g.population()<core_size)return false;
++        const auto& tiles=g.tiles();
++        const int phase=static_cast<int>(g.generation()&1u);
++        const Row& a=core[missing];
++        int32_t idx=g.find_tile_index(a.tx,a.ty),tx=a.tx,ty=a.ty;
++        if(idx<0 || (tiles[static_cast<uint32_t>(idx)].phase_rows[phase][a.y]&a.mask)!=a.mask)return false;
++        for(size_t i=0;i<core.size();++i) {
++            const auto& r=core[i];
++            if(r.tx!=tx||r.ty!=ty){tx=r.tx;ty=r.ty;idx=g.find_tile_index(tx,ty);}
++            if(idx<0 || (tiles[static_cast<uint32_t>(idx)].phase_rows[phase][r.y]&r.mask)!=r.mask){missing=i;return false;}
++        }
++        for(const auto& r:halo){
++            if(r.tx!=tx||r.ty!=ty){tx=r.tx;ty=r.ty;idx=g.find_tile_index(tx,ty);}
++            if(idx>=0 && (tiles[static_cast<uint32_t>(idx)].phase_rows[phase][r.y]&r.mask)!=0)return false;
++        }
++        return true;
++    }
++};
++
+ struct PureShipInfo {
+     bool valid = false;
+     int period = 0;
+@@ -348,6 +415,7 @@
+     if (c0.empty()) return false;
+ 
+     const std::vector<std::pair<int64_t, int64_t>> halo2_only = build_halo2_minus_core(c0);
++    PreparedCoreCheck prepared(c0,halo2_only);
+     const int search_max_p = (expected_period > 0) ? expected_period : std::max(1, max_period);
+     if (search_max_p <= 0) return false;
+ 
+@@ -366,7 +434,13 @@
+     for (int t = 1; t <= search_max_p; ++t) {
+         sim2.step(1);
+         if (sim2.population() == 0) return false;
+-        const bool has_core = check_grid_core_and_halo(sim2, c0, halo2_only, false);
++        // With a fixed period P, a non-emitting phase cannot be an
++        // ok_1 candidate; its ok_2 predicate matters only as the double
++        // of an already-qualified earlier phase. Keep the unrestricted
++        // verifier unchanged, since it also reads triples of many periods.
++        const bool needed = expected_period == 0 || sim2.population() > c0.size() ||
++                            ((t & 1) == 0 && ok_1[static_cast<size_t>(t/2)]);
++        const bool has_core = needed && prepared.check(sim2);
+         if (has_core) {
+             ok_2_init[static_cast<size_t>(t)] = 1;
+             if (sim2.population() > c0.size()) {
+@@ -393,7 +467,11 @@
+             sim2.step(1);
+             ++cur_t;
+             if (sim2.population() == 0) return false;
+-            if (check_grid_core_and_halo(sim2, c0, halo2_only, false)) {
++            const bool needed = expected_period == 0 ||
++                static_cast<int64_t>(cur_t) == 2LL * expected_period ||
++                static_cast<int64_t>(cur_t) == 3LL * expected_period ||
++                ((cur_t & 1) == 0 && cur_t/2 < expected_period && ok_1[static_cast<size_t>(cur_t/2)]);
++            if (needed && prepared.check(sim2)) {
+                 ok_2[static_cast<size_t>(cur_t)] = 1;
+                 if (expected_period > 0) {
+                     if (static_cast<int64_t>(cur_t) == 2LL * expected_period)
