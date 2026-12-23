@@ -1,0 +1,325 @@
+--- a/src/cuda/gun_cuda.cu
++++ b/src/cuda/gun_cuda.cu
+@@ -6,6 +6,8 @@
+ #include <array>
+ #include <cstdint>
+ #include <cstring>
++#include <cstdlib>
++#include "gun_reflection.hpp"
+ #include <mutex>
+ #include <map>
+ #include <type_traits>
+@@ -210,7 +212,7 @@
+                                          rows + static_cast<size_t>(i) * 64u);
+ }
+ 
+-template <GpuRuleTier Tier, bool Columns = false>
++template <GpuRuleTier Tier, bool Columns = false, bool Fold = false>
+ __global__ void gun_stage_a_kernel(int source_mode,
+                                    uint64_t base_soup_idx,
+                                    uint64_t prng_seed_hash,
+@@ -234,6 +236,52 @@
+     const uint32_t idx = blockIdx.x * 4u + warp_in_blk;
+     if (idx >= count) return;
+ 
++    if constexpr(Fold) {
++        // Prove the actual board symmetry; a source-mode label is not a proof.
++        // Row 31 is fixed, rows 0..30 mirror 62..32, and row 63 is outside
++        // the reflected finite subdomain. The first/last two rows are clear
++        // before each ordinary two-step update. In particular even the round
++        // hitting a border cannot reach unmatched row 63 (B0 is false).
++        if(source_mode!=1) {
++            const uint64_t* src=d_init_rows+size_t(idx)*64;
++            const unsigned m=0xffffffffu;
++            const uint64_t w=src[lane];
++            if(__all_sync(m,w==src[62u-lane] && (lane || !src[63]))) {
++                uint2 cur=u64_to_u2(w);
++                if(!__any_sync(m,w!=0)) {if(!lane)d_hit_flags[idx]=0;return;}
++                if(screen_gen<=0 || max_gen<=0) {if(!lane)d_hit_flags[idx]=1;return;}
++                auto step=[&](uint2 v) {
++                    uint2 n=make_uint2(__shfl_up_sync(m,v.x,1),__shfl_up_sync(m,v.y,1));
++                    uint2 so=make_uint2(__shfl_down_sync(m,v.x,1),__shfl_down_sync(m,v.y,1));
++                    if(lane==0)n=make_uint2(0,0);
++                    if(lane==31)so=n;
++                    return detail::eval_rule_row64_tier<Tier,Columns>(c_gun_plan,s_dyn_regs,128u,tid,n,v,so);
++                };
++                const int horizon=max_gen>screen_gen?max_gen:screen_gen;
++                const int cap=horizon<256?(horizon&~1):256;
++                int gen=0;
++                bool border=__any_sync(m,is_border_64_row(lane,cur,make_uint2(0,0)));
++                while(!border && gen<cap) {
++                    const uint2 prev2=cur,p1=step(cur);
++                    cur=step(p1);gen+=2;
++                    if(!__any_sync(m,(cur.x|cur.y)!=0)) {if(!lane)d_hit_flags[idx]=0;return;}
++                    border=__any_sync(m,is_border_64_row(lane,cur,p1));
++                    if(!border && !__any_sync(m,cur.x!=prev2.x||cur.y!=prev2.y)) {
++                        if(!lane)d_hit_flags[idx]=0;return;
++                    }
++                }
++                if(!border && gen>=horizon){if(!lane)d_hit_flags[idx]=1;return;}
++                uint32_t slot=0;
++                if(!lane){slot=atomicAdd(d_promoted_count,1u);d_promoted_indices[slot]=idx;d_promoted_gen[slot]=gen;}
++                slot=__shfl_sync(m,slot,0);
++                auto* dst=d_promoted_rows+size_t(slot)*64;
++                const uint64_t value=u2_to_u64(cur);
++                dst[lane]=value;if(lane<31)dst[62-lane]=value;if(!lane)dst[63]=0;
++                return;
++            }
++        }
++    }
++
+     // Each lane holds adjacent rows, not the same row of two half-planes.
+     // The internal edge is free: only two adjacent lanes need to communicate.
+     const int row_t = static_cast<int>(2u * lane);
+@@ -377,7 +425,7 @@
+ //   - Promotes ONLY genuine >128x128 expanders to Stage C (256x256)
+ // =============================================================================
+ 
+-template <GpuRuleTier Tier, bool Columns = false>
++template <GpuRuleTier Tier, bool Columns = false, bool Fold = false>
+ __global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
+                                        const uint64_t* __restrict__ d_b_rows,
+                                        const int* __restrict__ d_b_gen,
+@@ -411,6 +459,11 @@
+     const uint32_t lane = tid & 31u;
+     const int y = static_cast<int>(tid);
+ 
++    // An overflow of the eight-entry native matching queue is not a reason to
++    // select a different subset. Replay that input from its original promoted
++    // rows using native whole-board scheduling when such an ambiguity arises.
++    bool allow_fold=Fold;
++  restart_stage_b:
+     if (tid == 0u) {
+         for (int w = 0; w < 4; ++w) {
+             s_plane[0][0][w] = 0u;
+@@ -458,33 +511,52 @@
+         s_plane[b][row_slot][3] = v.w;
+     };
+ 
++    auto row_equal=[](uint4 a,uint4 b){
++        return a.x==b.x&&a.y==b.y&&a.z==b.z&&a.w==b.w;
++    };
++    auto symmetric=[&]() {
++        const bool ok=y==127?!(cur.x|cur.y|cur.z|cur.w):
++                        y>=63 || row_equal(cur,load_row(buf,127-y));
++        return __syncthreads_and(ok)!=0;
++    };
++    bool folded=false;
++    if constexpr(Fold) if(allow_fold)folded=symmetric();
+     while (gen + 2 <= gpu_horizon) {
+         p2 = cur;
+-        {
++        // For reflected boards two warps compute all distinct rows. Store both
++        // copies so peeling, periodic-history and promotion still see the same
++        // full 128x128 field. The unmatched row 127 cannot be born this pair.
++        if(!folded || y<64) {
+             const uint4 rn = load_row(buf, y);
+             const uint4 rs = load_row(buf, y + 2);
+             p1 = detail::eval_rule_row128_tier<Tier, Columns>(c_gun_plan, s_dyn_regs, 128u, tid, rn, p2, rs);
+-            buf ^= 1;
+-            store_row(buf, y + 1, p1);
+-        }
++            store_row(buf^1, y + 1, p1);
++            if constexpr(Fold) if(folded && y<63)store_row(buf^1,127-y,p1);
++        } else if constexpr(Fold) {if(y==127)store_row(buf^1,128,make_uint4(0,0,0,0));}
++        buf ^= 1;
+         __syncthreads();
+-        {
++        if(!folded || y<64) {
+             const uint4 rn = load_row(buf, y);
+             const uint4 rs = load_row(buf, y + 2);
+             cur = detail::eval_rule_row128_tier<Tier, Columns>(c_gun_plan, s_dyn_regs, 128u, tid, rn, p1, rs);
+-            buf ^= 1;
+-            store_row(buf, y + 1, cur);
+-        }
++            store_row(buf^1, y + 1, cur);
++            if constexpr(Fold) if(folded && y<63)store_row(buf^1,127-y,cur);
++        } else if constexpr(Fold) {if(y==127)store_row(buf^1,128,make_uint4(0,0,0,0));}
++        buf ^= 1;
+         gen += 2;
+-        const bool row_nz = (cur.x | cur.y | cur.z | cur.w) != 0u;
+-        const bool row_diff = (cur.x != p2.x) || (cur.y != p2.y) ||
+-                              (cur.z != p2.z) || (cur.w != p2.w);
++        const bool owner=!folded || y<64;
++        const bool row_nz=owner && (cur.x|cur.y|cur.z|cur.w)!=0u;
++        const bool row_diff=owner && !row_equal(cur,p2);
+         const bool check_rim = has_ships && ((gen & 3) == 0);
+-        const bool rim_row = ((cur.x & 0x0FFFFFF0u) != 0u) ||
+-                             ((cur.w & 0x0FFFFFF0u) != 0u) ||
+-                             (((y >= 4 && y <= 27) || (y >= 100 && y <= 123)) && row_nz);
+-        const auto flags = gun_block_flags(row_nz, is_border_128_row(y, cur, p1), row_diff,
+-                                           check_rim && rim_row, s_status);
++        bool yrim=(y>=4&&y<=27)||(y>=100&&y<=123);
++        // Full-row rim intervals are not symmetric about 63.
++        if constexpr(Fold) if(folded){const int my=126-y;yrim=yrim||(my>=4&&my<=27)||(my>=100&&my<=123);}
++        const bool rim_row=owner && (((cur.x&0x0ffffff0u)|(cur.w&0x0ffffff0u))||(yrim&&row_nz));
++        const auto flags=gun_block_flags(row_nz,owner&&is_border_128_row(y,cur,p1),
++                                          row_diff,check_rim&&rim_row,s_status);
++        // gun_block_flags includes a complete block fence publishing the second
++        // generation; no additional per-step barrier is required.
++        if constexpr(Fold) if(folded && !owner)cur=load_row(buf,y+1);
+         if (!(flags & 1u)) { rejected = true; break; }
+         if (flags & 2u) { border = true; break; }
+         if (!skip_p2_once && !(flags & 4u)) { rejected = true; break; }
+@@ -555,6 +627,13 @@
+                 }
+                 __syncthreads();
+ 
++                if constexpr(Fold) {
++                    if(allow_fold && s_nships>8u){
++                        allow_fold=false;
++                        __syncthreads();
++                        goto restart_stage_b;
++                    }
++                }
+                 const uint32_t nships = (s_nships > 8u) ? 8u : s_nships;
+                 if (nships > 0u) {
+                     const uint32_t r4_chk[4] = {cur.x, cur.y, cur.z, cur.w};
+@@ -579,6 +658,7 @@
+                     }
+                     if (any_peeled) {
+                         cur = load_row(buf, y + 1);
++                        if constexpr(Fold) if(allow_fold)folded=symmetric();
+                         last_peel_gen = gen;
+                         skip_p2_once = true;
+                         if (tid == 0u) {
+@@ -1367,10 +1447,19 @@
+         init = rows;
+     }
+     const uint32_t blocks_a = (chunk_n + 3u) / 4u;
+-    gun_stage_a_kernel<Tier, Columns><<<blocks_a, 128, dyn_bytes, ws.stream>>>(
++    bool fold=false;
++    if constexpr(Columns) {
++        const char* opt=std::getenv("GOLX_GUN_REFLECT");
++        fold=opt && std::strcmp(opt,"1")==0 && detail::gun_vertical_invariant(plan.lut_words);
++    }
++    auto launch_a=[&](auto enabled) {
++            gun_stage_a_kernel<Tier, Columns, decltype(enabled)::value><<<blocks_a, 128, dyn_bytes, ws.stream>>>(
+         source_mode, base_soup_idx, prng_seed_hash, width, height, density_pct, init,
+         chunk_n, screen_gen, max_gen,
+         ws.d_hit_flags, ws.d_b_indices, ws.d_b_rows, ws.d_b_gen, ws.d_b_count);
++    };
++    if constexpr(Columns){if(fold)launch_a(std::true_type{});else launch_a(std::false_type{});}
++    else launch_a(std::false_type{});
+     if (cudaGetLastError() != cudaSuccess) return false;
+ 
+     if (cudaMemcpyAsync(&ws.h_counts[0], ws.d_b_count, sizeof(uint32_t), cudaMemcpyDeviceToHost, ws.stream) != cudaSuccess ||
+@@ -1380,9 +1469,13 @@
+ 
+     const uint32_t nb = ws.h_counts[0];
+     if (nb > 0u) {
+-        gun_stage_b_128_kernel<Tier, Columns><<<nb, 128, dyn_bytes, ws.stream>>>(
++        auto launch_b=[&](auto enabled) {
++          gun_stage_b_128_kernel<Tier, Columns, decltype(enabled)::value><<<nb, 128, dyn_bytes, ws.stream>>>(
+             ws.d_b_indices, ws.d_b_rows, ws.d_b_gen, nb, gpu_horizon,
+             ws.d_hit_flags, ws.d_c_indices, ws.d_c_rows, ws.d_c_gen, ws.d_c_count);
++        };
++        if constexpr(Columns){if(fold)launch_b(std::true_type{});else launch_b(std::false_type{});}
++        else launch_b(std::false_type{});
+         if (cudaGetLastError() != cudaSuccess) return false;
+ 
+         if (cudaMemcpyAsync(&ws.h_counts[1], ws.d_c_count, sizeof(uint32_t), cudaMemcpyDeviceToHost, ws.stream) != cudaSuccess ||
+--- /dev/null
++++ b/src/cuda/gun_reflection.hpp
+@@ -0,0 +1,13 @@
++#pragma once
++#include <cstdint>
++namespace golx::cuda::detail {
++// Canonical LUT index is (c,nw,n,ne,w,e,sw,s,se), high to low.
++inline bool gun_vertical_invariant(const uint32_t* words){
++    if(words[0]&1u)return false;
++    for(unsigned u=0;u<512;++u){
++        const unsigned v=(u&0x118u)|((u&7u)<<5)|((u&0xe0u)>>5);
++        if(((words[u>>5]>>(u&31u))^(words[v>>5]>>(v&31u)))&1u)return false;
++    }
++    return true;
++}
++}
+--- /dev/null
++++ b/tests/test_gun_reflection.cpp
+@@ -0,0 +1,85 @@
++#include "../src/cuda/gun_reflection.hpp"
++#include "../src/cuda/column_orbits.hpp"
++#include "golx/core/bit_sim.hpp"
++#include "golx/cuda/gpu_rule_plan.hpp"
++#include "golx/cuda/gun_cuda.hpp"
++#include "golx/cuda/soup_cuda.hpp"
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++#include <random>
++#include <vector>
++using namespace golx;
++static void require(bool b){if(!b)std::abort();}
++template<int N>struct Board{
++    using R=std::array<uint32_t,N/32>;std::array<R,N> rows{};
++    bool operator==(const Board&)const=default;
++    bool reflected()const{
++        if(rows[N-1]!=R{})return false;
++        for(int y=0;y<N/2;y++)if(rows[y]!=rows[N-2-y])return false;
++        return true;
++    }
++    static bool get(const Board& a,int x,int y){return x>=0&&x<N&&y>=0&&y<N&&((a.rows[y][x/32]>>(x%32))&1);}
++    void set(int x,int y){rows[y][x/32]|=1u<<(x%32);}
++    Board full(const RuleSpec& s)const{
++        Board b;
++        for(int y=0;y<N;y++)for(int x=0;x<N;x++){
++            unsigned c=get(*this,x,y);
++            for(int d=0;d<9;d++)if(d!=4)c=c*2+get(*this,x-1+d%3,y-1+d/3);
++            if(s.lut[c])b.set(x,y);
++        }
++        return b;
++    }
++    Board half()const{
++        Board b;const R z{};
++        for(int y=0;y<N/2;y++){
++            auto& n=y?rows[y-1]:z;auto& so=y==N/2-1?n:rows[y+1];
++            cuda::detail::center_orbit_columns<N/32>(n.data(),rows[y].data(),so.data(),b.rows[y].data(),(1u<<(N/32))-1u);
++            if(y<N/2-1)b.rows[N-2-y]=b.rows[y];
++        }
++        return b;
++    }
++};
++template<int N>static void randomized(std::mt19937_64& rng,const RuleSpec& rule,int& pairs,int& checks){
++    for(int i=0;i<180;i++){
++        Board<N>a;
++        for(int j=0;j<N*4;j++){int x=2+rng()%(N-4),y=2+rng()%(N/2-2);a.set(x,y);a.set(x,N-2-y);}
++        require(a.reflected());auto p=a.full(rule),q=p.full(rule);
++        auto pf=a.half(),qf=pf.half();require(p==pf&&q==qf);pairs++;
++        // A native peel can lose the certificate. It may later return.
++        int xx=rng()%N,yy=3+rng()%(N/2-4);
++        a.rows[yy][xx/32]^=1u<<(xx%32);require(!a.reflected());
++        a.rows[N-2-yy][xx/32]^=1u<<(xx%32);require(a.reflected());
++        a.rows[N-1][0]=1;require(!a.reflected());checks+=3;
++    }
++}
++int main(){
++    auto s=parse_rule("B3/S2-i34q");CompiledRule cr(s);const auto plan=cuda::build_gpu_rule_plan(cr);
++    require(cuda::detail::gun_vertical_invariant(plan.lut_words));
++    for(unsigned u=0;u<512;u++){
++        auto p=plan;p.lut_words[u>>5]^=1u<<(u%32);
++        bool equal=u!=0&&((u>>5)&7u)==(u&7u);
++        require(cuda::detail::gun_vertical_invariant(p.lut_words)==equal);
++    }
++    std::mt19937_64 g(9081321);int pairs=0,checks=0;
++    randomized<64>(g,s,pairs,checks);randomized<128>(g,s,pairs,checks);
++    std::printf("vertical reflection: %d two-generation finite-domain trials, %d certificate invalidation/recovery checks, 512 gate perturbations\n",pairs,checks);
++#if defined(GOLX_HAS_CUDA) && !defined(_WIN32)
++    if(cuda::is_cuda_available()){
++        using S=std::array<uint64_t,64>;std::vector<S> inputs(500);
++        for(size_t i=0;i<inputs.size();i++){
++            auto& r=inputs[i];
++            for(int j=0;j<30;j++){int y=(i%3==0?10:20)+int(g()%12),x=12+int(g()%40);r[y]|=1ULL<<x;r[62-y]|=1ULL<<x;}
++            if(i%5==0)r[44]^=8;if(i%19==0)r[63]=16;
++        }
++        auto table=cuda::build_gpu_ship_peel_table(cr);
++        for(int horizon:{37,160,512}){
++            std::vector<uint8_t> a,b;
++            setenv("GOLX_GUN_REFLECT","0",1);require(cuda::screen_guns_reaction_cuda(plan,inputs,horizon,4,128,a,horizon,&table));
++            setenv("GOLX_GUN_REFLECT","1",1);require(cuda::screen_guns_reaction_cuda(plan,inputs,horizon,4,128,b,horizon,&table));
++            require(a==b);
++        }
++        std::puts("GPU: all 1500 source-by-horizon screening bytes match");
++    }
++#endif
++}
