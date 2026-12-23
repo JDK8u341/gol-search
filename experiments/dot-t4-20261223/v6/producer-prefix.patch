@@ -1,0 +1,779 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 09608d3..30c5938 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -79,7 +79,7 @@ set(GOLX_CUDA_SOURCES)
+ if(GOLX_ENABLE_CUDA)
+     if(GOLX_EXPERIMENTAL_RESIDENT24 AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+         set(GOLX_BUILD_RESIDENT24 ON)
+-        list(APPEND GOLX_CUDA_SOURCES src/cuda/resident24/pool24.cu)
++        list(APPEND GOLX_CUDA_SOURCES src/cuda/resident24/pool24.cu src/cuda/resident24/producer_prefix.cu)
+     endif()
+     foreach(cu_file
+             src/cuda/soup_cuda.cu
+@@ -127,7 +127,7 @@ target_link_libraries(golx_lib PUBLIC Threads::Threads)
+ if(GOLX_ENABLE_CUDA AND GOLX_CUDA_SOURCES)
+     target_compile_definitions(golx_lib PUBLIC GOLX_HAS_CUDA=1)
+     if(GOLX_BUILD_RESIDENT24)
+-        set_property(SOURCE src/engines/soup_engine.cpp APPEND PROPERTY COMPILE_DEFINITIONS GOLX_HAS_RESIDENT24=1)
++        set_property(SOURCE src/engines/soup_engine.cpp src/cuda/soup_cuda.cu APPEND PROPERTY COMPILE_DEFINITIONS GOLX_HAS_RESIDENT24=1)
+     endif()
+     if(_golx_win_gnu_driver)
+         find_library(GOLX_CUDART_STATIC_LIB
+diff --git a/include/golx/cuda/soup_cuda.hpp b/include/golx/cuda/soup_cuda.hpp
+index 2edd43c..f07bf1e 100644
+--- a/include/golx/cuda/soup_cuda.hpp
++++ b/include/golx/cuda/soup_cuda.hpp
+@@ -58,6 +58,11 @@ struct alignas(8) GpuSoupCompactHeader {
+     uint32_t peeled_cnt = 0;
+ };
+ 
++// Opaque, immutable optional native continuation. A failed/unavailable reply leaves
++// the ordinary compact header and source planes authoritative for that individual soup.
++struct GpuProducedPrefix { unsigned view_count=0; const void*header=nullptr; const uint32_t*words=nullptr; };
++using GpuPrefixRead=bool(*)(void*,unsigned,const GpuSoupCompactHeader&,GpuProducedPrefix&);
++
+ // Zero-copy view into pinned host memory for parallel multi-threaded CPU consumption.
+ struct GpuSoupChunkView {
+     uint64_t base_soup_idx = 0;
+@@ -87,6 +92,9 @@ struct GpuSoupChunkView {
+ 
+     uint64_t ash_counts[GpuAshStripPlan::kNumShapes]{};
+     uint64_t ship_counts[GpuShipPeelTable::kMaxClasses]{};
++
++    // Appended to retain the existing positional field order.
++    void* prefix_context=nullptr; GpuPrefixRead read_prefix=nullptr;
+ };
+ 
+ struct GpuSoupResultItem {
+@@ -119,6 +127,7 @@ struct GpuSoupBatchConfig {
+     bool enable_stage_b2_256 = true;
+     bool enable_stage_b3_512 = false;
+     bool allow_stage_b_odd_phase = false;
++    bool enable_producer_prefix=false, prefix_allow=false, prefix_peel=false, prefix_wake=false;
+ };
+ 
+ using GpuSoupChunkCallback = std::function<void(
+diff --git a/src/cuda/resident24/producer_prefix.cu b/src/cuda/resident24/producer_prefix.cu
+new file mode 100644
+index 0000000..a47792b
+--- /dev/null
++++ b/src/cuda/resident24/producer_prefix.cu
+@@ -0,0 +1,167 @@
++// Consume published B256 records on a sibling stream while the host still handles
++// the previous view. No source header, plane or ship word is ever modified.
++// A budget yield is not a semantic event: retain the exact ordinary sparse state
++// locally until its first real event or our finite per-job fairness limit.
++#include "producer_prefix.hpp"
++#include "resident_wave.cuh"
++#include "onchip24.cuh"
++#include "wire24.hpp"
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <mutex>
++#include <new>
++#include <vector>
++namespace r24prefix {
++using namespace r24;
++using golx::cuda::GpuSoupCompactHeader;using golx::cuda::GpuExportedShip;using golx::cuda::GpuProducedPrefix;
++using golx::cuda::GPU_SOUP_PROMOTE_CPU_256;
++struct Record {Wire packet;uint32_t index;int input_gen;uint32_t original_tracks;};
++struct Counts{uint32_t next,words,accepted,oversize,beyond,rounds;};
++struct Scratch{BatchState g;Execution e;};
++struct SeedSM{u32 planes[121];short loc[169];};
++struct Shared {union{SeedSM seed;u32 off[C24+1];};u32 raw,offset,length;Pause p;};
++constexpr u32 nope=~u32(0);
++__device__ __forceinline__ u32 row24(const uint64_t*data,int x,int y,int lo,int hi){
++ if(y<lo||y>hi||x<0||x>10)return 0;const auto*q=data+4*(y-lo);
++ const int bit=x*24,w=bit>>6,k=bit&63;uint64_t v=q[w]>>k;
++ if(k>40&&w<3)v|=q[w+1]<<(64-k);
++ return (u32(v)&0xffffffu)<<4;
++}
++__device__ __forceinline__ int getseed(BatchState &g,SeedSM&s,int x,int y){
++ const int pos=(y+1)*13+x+1;
++ if(s.loc[pos])return s.loc[pos]-1;
++ const int id=g.nt++;s.loc[pos]=short(id+1);auto&a=g.t[id];
++ a.x=x;a.y=y;a.pop=0;a.nz=0;a.dirty=255;a.rim=0;a.prev_nz=a.active=a.queued=false;
++ for(int k=0;k<8;k++){int xx=x+dx(k)+1,yy=y+dy(k)+1,n=(unsigned(xx)<13&&unsigned(yy)<13)?s.loc[yy*13+xx]-1:-1;
++  a.nbr[k]=n;if(n>=0){g.t[n].nbr[7-k]=id;if(g.t[n].pop)a.nz|=u8(1u<<k);}}
++ return id;
++}
++__device__ __forceinline__ void decode(Scratch&slot,SeedSM&s,const GpuSoupCompactHeader&h,const uint64_t*payload,
++ const GpuExportedShip*ships,int max_gen,Settings cfg){
++ int t=threadIdx.x,l=t&31,w=t>>5;auto&g=slot.g;auto&e=slot.e;
++ int nr=h.max_y-h.min_y+1;const uint64_t*ev=payload+size_t(h.payload_off)*4,*od=ev+size_t(nr)*4;
++ for(int i=t;i<169;i+=blockDim.x)s.loc[i]=0;
++ for(int id=w;id<121;id+=blockDim.x/32){
++  int x=id%11,y=id/11;
++  u32 a=l<24?row24(ev,x,24*y+l,h.min_y,h.max_y):0,b=l<24?row24(od,x,24*y+l,h.min_y,h.max_y):0;
++  u32 p=__popc(a),v=rim(a|b,l+4);bool prev=__any_sync(0xffffffffu,b!=0);
++  for(int step=16;step;step>>=1){p+=__shfl_down_sync(0xffffffffu,p,step);v|=__shfl_down_sync(0xffffffffu,v,step);}
++  if(!l)s.planes[id]=p|(u32(prev)<<10)|(v<<16);
++ }
++ __syncthreads();
++ if(!t){g.nt=g.na=g.nn=g.ne=0;g.live=0;g.last_odd=g.overflow=false;g.last_b4=true;
++  for(int id=0;id<121;id++){u32 z=s.planes[id];if(!(z&2047))continue;
++   int i=getseed(g,s,id%11,id/11);g.t[i].prev_nz=bool(z&1024);g.t[i].rim=u8(z>>16);g.set_pop(i,u16(z&1023));g.mark(i,false);}
++  const int original=g.na;
++  for(int j=0;j<original;j++){auto&a=g.t[g.active[j]];unsigned m=a.rim;
++   while(m){int k=__ffs(m)-1;m&=m-1;g.mark(getseed(g,s,a.x+dx(k),a.y+dy(k)),false);}}
++  e.c=Control{};e.c.at=h.gen;e.c.limit=max_gen;e.c.peel=max(128,h.gen);e.c.check=max(160,h.gen+24);
++  e.c.force=4096;while(e.c.force<=h.gen)e.c.force*=2;
++  e.c.ray=0;e.c.allow=cfg.allow;e.c.peel_enabled=true;e.c.device_peel=cfg.peel;e.ntracks=int(h.peeled_cnt);
++ }
++ __syncthreads();
++ for(int i=w;i<g.nt;i+=blockDim.x/32){auto&a=g.t[i];int x=a.x,y=a.y;
++  a.row[l]=(l>=4&&l<28)?row24(ev,x,y*24+l-4,h.min_y,h.max_y):0;
++  if(l<24)a.prev[l]=row24(od,x,y*24+l,h.min_y,h.max_y);
++ }
++ for(unsigned i=t;i<h.peeled_cnt;i+=blockDim.x){auto p=ships[h.peeled_off+i];e.tracks[i]=Track(p.x0,p.y0,p.dx,p.dy,p.gen_peeled);}
++ __syncthreads();
++}
++__device__ __forceinline__ u32 reserve(Counts*c,u32 words,u32 cap){
++ u32 before=atomicAdd(&c->words,0u);
++ while(before<=cap&&words<=cap-before){u32 now=atomicCAS(&c->words,before,before+words);if(now==before)return before;before=now;}
++ return nope;
++}
++__global__ void direct_prefix(Scratch*local,Record*rec,u32*arena,u32 arena_n,Counts*ctr,
++ const u32*nheaders,const u32*npayload,u32 header_cap,const GpuSoupCompactHeader*hdr,const uint64_t*rawBoard,
++ const GpuExportedShip*rawTracks,u32 ship_cap,int max_gen,Settings cfg){
++ __shared__ Shared sh;const int t=threadIdx.x;auto&slot=local[blockIdx.x];auto&g=slot.g;auto&e=slot.e;
++ const unsigned nj=min(*nheaders,header_cap);
++ for(;;){
++  if(!t)sh.raw=atomicAdd(&ctr->next,1u);__syncthreads();u32 ix=sh.raw;if(ix>=nj)return;
++  auto h=hdr[ix];auto&rr=rec[ix];
++  if(!t){rr.packet.nwords=0;rr.index=h.local_idx;rr.input_gen=h.gen;rr.original_tracks=h.peeled_cnt;}
++  const int nr=h.max_y-h.min_y+1;
++  if(h.flags!=GPU_SOUP_PROMOTE_CPU_256||h.min_y<0||h.max_y>=256||nr<=0||h.gen<0||h.gen>=(1<<29)||
++     h.gen>=max_gen||h.payload_off>*npayload||2u*unsigned(nr)>*npayload-h.payload_off||h.peeled_cnt>T24||
++     h.peeled_off>ship_cap||h.peeled_cnt>ship_cap-h.peeled_off){__syncthreads();continue;}
++  decode(slot,sh.seed,h,rawBoard,rawTracks,max_gen,cfg);
++  onchip_span<false>(g,e,cfg.wave_cap,&sh.p,nullptr,cfg.wake);
++  __syncthreads();
++  if(sh.p.why==Gate::capacity||g.overflow){if(!t)atomicAdd(&ctr->oversize,1u);__syncthreads();continue;}
++  const int added=e.ntracks-int(h.peeled_cnt);
++  for(int i=t;i<g.nt;i+=blockDim.x)sh.off[i]=len(different(g.t[i],nullptr));
++  __syncthreads();
++  if(!t){u32 sum=0;for(int i=0;i<g.nt;i++){u32 k=sh.off[i];sh.off[i]=sum;sum+=k;}sh.off[g.nt]=sum;
++   sh.length=g.na+added*trackw+g.nt+1+sum;sh.offset=reserve(ctr,sh.length,arena_n);
++   if(sh.offset!=nope){Wire&z=rr.packet;z.reset=1;z.slot=int(ix);z.offset=sh.offset;z.nwords=sh.length;z.nt=g.nt;z.na=g.na;z.ntracks=added;z.ctl=e.c;
++    z.live=g.live;z.last_b4=g.last_b4;z.last_odd=g.last_odd;z.post=sh.p.post;z.why=sh.p.why;z.rounds=sh.p.rounds;
++    atomicAdd(&ctr->accepted,1u);atomicAdd(&ctr->rounds,u32(z.rounds));if(z.rounds>256)atomicAdd(&ctr->beyond,1u);
++   }else atomicAdd(&ctr->oversize,1u);}
++  __syncthreads();
++  if(sh.offset!=nope){u32*out=arena+sh.offset,*of=out+g.na+added*trackw,*body=of+g.nt+1;
++   for(int i=t;i<g.na;i+=blockDim.x)out[i]=g.active[i];
++   for(int i=t;i<added;i+=blockDim.x)memcpy(out+g.na+i*trackw,e.tracks+h.peeled_cnt+i,sizeof(Track));
++   for(int i=t;i<=g.nt;i+=blockDim.x)of[i]=sh.off[i];
++   for(int i=t;i<g.nt;i+=blockDim.x)if(sh.off[i]!=sh.off[i+1])emit(body+sh.off[i],g.t[i],different(g.t[i],nullptr));}
++  __syncthreads();
++ }
++}
++struct Lane{
++ Settings cfg;int cap,blocks=0;u32 words=0;bool ok=true,started=false,fetched=false,log=false;std::mutex read;
++ cudaStream_t stream=nullptr;cudaEvent_t source=nullptr,ready=nullptr;
++ Scratch*slots=nullptr;Record *drec=nullptr,*hrec=nullptr;u32 *dwords=nullptr,*hwords=nullptr;Counts*dc=nullptr,*hc=nullptr;
++ unsigned nrec=0;unsigned long long batches=0,jobs=0,rounds=0,beyond=0,refused=0,ready_before=0,fetches=0;double waiting_ms=0;
++ explicit Lane(int c,Settings s):cfg(s),cap(c){log=std::getenv("GOLX_RESIDENT_STATS")!=nullptr;}
++ bool ck(cudaError_t e){if(e!=cudaSuccess)ok=false;return ok;}
++ bool init(){
++  int dev=0,sm=0,least=0,greatest=0;if(!ck(cudaGetDevice(&dev))||!ck(cudaDeviceGetAttribute(&sm,cudaDevAttrMultiProcessorCount,dev))||
++   !ck(cudaDeviceGetStreamPriorityRange(&least,&greatest))||!ck(cudaStreamCreateWithPriority(&stream,cudaStreamNonBlocking,least))||
++   !ck(cudaEventCreateWithFlags(&source,cudaEventDisableTiming))||!ck(cudaEventCreateWithFlags(&ready,cudaEventDisableTiming|cudaEventBlockingSync)))return false;
++  // Memory, output and work caps are independent of seed/rule parameters. On capacity each unseen row follows its intact original path.
++  blocks=std::min(cap,std::max(1,sm*2));words=std::min<u32>(4u<<20,std::max<u32>(32u<<10,u32(cap)*256));
++  return ck(cudaMalloc(&slots,size_t(blocks)*sizeof(Scratch)))&&ck(cudaMalloc(&drec,size_t(cap)*sizeof(Record)))&&ck(cudaMalloc(&dwords,size_t(words)*4))&&ck(cudaMalloc(&dc,sizeof(Counts)))&&
++         ck(cudaMallocHost(&hrec,size_t(cap)*sizeof(Record)))&&ck(cudaMallocHost(&hwords,size_t(words)*4))&&ck(cudaMallocHost(&hc,sizeof(Counts)));
++ }
++ void close_batch(){if(started&&stream)ck(cudaStreamSynchronize(stream));started=false;fetched=false;}
++ ~Lane(){close_batch();if(log&&batches)fprintf(stderr,"GOLX_PRODUCER_PREFIX batches=%llu accepted=%llu waves=%llu beyond256=%llu refused=%llu ready_before_request=%llu/%llu first_reply_wait_ms=%.3f\n",batches,jobs,rounds,beyond,refused,ready_before,fetches,waiting_ms);
++  if(slots)cudaFree(slots);if(drec)cudaFree(drec);if(dwords)cudaFree(dwords);if(dc)cudaFree(dc);
++  if(hrec)cudaFreeHost(hrec);if(hwords)cudaFreeHost(hwords);if(hc)cudaFreeHost(hc);
++  if(source)cudaEventDestroy(source);if(ready)cudaEventDestroy(ready);if(stream)cudaStreamDestroy(stream);}
++ bool start(cudaStream_t from,const u32*nh,const u32*np,const GpuSoupCompactHeader*hdr,const uint64_t*raw,
++  const GpuExportedShip*tr,u32 trcap,int maxgen){
++  close_batch();if(!ok)return false;started=true;++batches;
++  if(!ck(cudaEventRecord(source,from))||!ck(cudaStreamWaitEvent(stream,source,0))||!ck(cudaMemsetAsync(dc,0,sizeof(Counts),stream)))return false;
++  direct_prefix<<<blocks,Block24,0,stream>>>(slots,drec,dwords,words,dc,nh,np,cap,hdr,raw,tr,trcap,maxgen,cfg);
++  return ck(cudaGetLastError())&&ck(cudaMemcpyAsync(hc,dc,sizeof(Counts),cudaMemcpyDeviceToHost,stream))&&ck(cudaEventRecord(ready,stream));
++ }
++ bool fetch(unsigned raw_count){
++  if(!started||!ok||raw_count>unsigned(cap))return false;
++  const auto before=std::chrono::steady_clock::now();
++  if(log){++fetches;const auto ready_now=cudaEventQuery(ready);ready_before+=ready_now==cudaSuccess;
++    if(ready_now!=cudaSuccess&&ready_now!=cudaErrorNotReady)return ck(ready_now);}
++  if(!ck(cudaEventSynchronize(ready)))return false;
++  if(log)waiting_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-before).count();
++  if(hc->words>words||hc->accepted>raw_count){ok=false;return false;}nrec=raw_count;
++  if(nrec&&!ck(cudaMemcpyAsync(hrec,drec,size_t(nrec)*sizeof(Record),cudaMemcpyDeviceToHost,stream)))return false;
++  if(hc->words&&!ck(cudaMemcpyAsync(hwords,dwords,size_t(hc->words)*4,cudaMemcpyDeviceToHost,stream)))return false;
++  if(!ck(cudaStreamSynchronize(stream)))return false;jobs+=hc->accepted;rounds+=hc->rounds;beyond+=hc->beyond;refused+=hc->oversize;fetched=true;return true;
++ }
++};
++void* create(int cap,Settings cfg){if(cap<=0||cfg.wave_cap<=0)return nullptr;auto*p=new(std::nothrow)Lane(cap,cfg);if(p&&!p->init()){delete p;/* An optional allocation failure is not a producer-kernel launch error. */ (void)cudaGetLastError();return nullptr;}return p;}
++void destroy(void*v){delete static_cast<Lane*>(v);}
++bool begin(void*v,cudaStream_t s,const u32*n,const u32*np,const GpuSoupCompactHeader*h,const uint64_t*b,const GpuExportedShip*t,unsigned tc,int mg){
++ return v&&static_cast<Lane*>(v)->start(s,n,np,h,b,t,tc,mg);}
++void end(void*v){if(v)static_cast<Lane*>(v)->close_batch();}
++bool result(void*v,unsigned i,const GpuSoupCompactHeader&h,GpuProducedPrefix&out){
++ if(!v)return false;auto&q=*static_cast<Lane*>(v);std::lock_guard<std::mutex> lock(q.read);
++ if(!q.fetched&&!q.fetch(out.view_count))return false;if(i>=q.nrec)return false;
++ const auto&r=q.hrec[i];const auto&z=r.packet;if(z.nwords<=0||r.index!=h.local_idx||r.input_gen!=h.gen||r.original_tracks!=h.peeled_cnt||
++   z.offset<0||u32(z.offset)>q.hc->words||u32(z.nwords)>q.hc->words-u32(z.offset)||
++   z.rounds<0||z.rounds>q.cfg.wave_cap||int64_t(h.gen)+int64_t(z.rounds)*4!=z.ctl.at||z.why==Gate::capacity)return false;
++ out.header=&z;out.words=q.hwords+z.offset;return true;
++}
++}
+diff --git a/src/cuda/resident24/producer_prefix.hpp b/src/cuda/resident24/producer_prefix.hpp
+new file mode 100644
+index 0000000..5ce141d
+--- /dev/null
++++ b/src/cuda/resident24/producer_prefix.hpp
+@@ -0,0 +1,15 @@
++// Internal opt-in interface: compact B256 outputs are immutable for the entire source view.
++#pragma once
++#include "golx/cuda/soup_cuda.hpp"
++#include <cuda_runtime.h>
++namespace r24prefix {
++struct Settings { bool allow,peel,wake; int wave_cap=1024; };
++void* create(int header_capacity,Settings);
++void destroy(void*);
++bool begin(void*,cudaStream_t producer,const uint32_t* nheaders,const uint32_t* npayload,
++           const golx::cuda::GpuSoupCompactHeader*,const uint64_t*,const golx::cuda::GpuExportedShip*,
++           unsigned ship_cap,int max_gen);
++bool result(void*,unsigned raw_index,const golx::cuda::GpuSoupCompactHeader&,
++            golx::cuda::GpuProducedPrefix&);
++void end(void*);
++}
+diff --git a/src/cuda/soup_cuda.cu b/src/cuda/soup_cuda.cu
+index 179843a..8c39001 100644
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -13,6 +13,9 @@
+ #include "golx/common/hashsoup.hpp"
+ #include "gpu_kernels_common.cuh"
+ #include "stream_parking.cuh"
++#ifdef GOLX_HAS_RESIDENT24
++#include "resident24/producer_prefix.hpp"
++#endif
+ #include "soup_vertical_life.cuh"
+ #include "soup_tile_wake.hpp"
+ #include "ash_translation.hpp"
+@@ -3191,6 +3194,10 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+ // -----------------------------------------------------------------------------
+ 
+ struct StreamSlot {
++#ifdef GOLX_HAS_RESIDENT24
++    // Borrowed from the current invocation. Never outlives or crosses its source view.
++    void* prefix_lane=nullptr;bool prefix_launched=false;
++#endif
+     detail::CudaStreamParking parking;
+     cudaStream_t stream = nullptr;
+     uint64_t* d_init_64 = nullptr;
+@@ -3572,6 +3579,15 @@ bool launch_soup_tier(StreamSlot& sl,
+                 sl.d_peeled_out, peeled_cap);
+             if (cudaGetLastError() != cudaSuccess) return false;
+ 
++#ifdef GOLX_HAS_RESIDENT24
++            if constexpr (Tier==GpuRuleTier::B3S23Fast) {
++                // Event is recorded after B256, BEFORE the independent 512 producer.
++                // The sibling never writes either original plane or ordinary result counters.
++                sl.prefix_launched=sl.prefix_lane && r24prefix::begin(sl.prefix_lane,sl.stream,
++                    &sl.d_counts->n_b2_items,&sl.d_counts->n_b2_u256,sl.d_b2_headers,
++                    reinterpret_cast<const uint64_t*>(sl.d_b2_payload),sl.d_peeled_out,peeled_cap,max_gen);
++            }
++#endif
+             if (enable_stage_b3 && b3_cap > 0u) {
+                 const uint32_t b3_blocks = std::min<uint32_t>(b3_cap, kMaxB3WorkBlocks);
+                 stage_b3_512_kernel<Tier><<<b3_blocks, 128, dyn_bytes, sl.stream>>>(
+@@ -3590,6 +3606,9 @@ GpuSoupChunkView make_chunk_view(const StreamSlot& sl, uint64_t base_idx, uint32
+     const BatchCounters& c = *sl.h_counts;
+     GpuSoupChunkView v{};
+     v.base_soup_idx = base_idx;
++#ifdef GOLX_HAS_RESIDENT24
++    if(sl.prefix_launched){v.prefix_context=sl.prefix_lane;v.read_prefix=&r24prefix::result;}
++#endif
+     v.n_a_items = c.n_a_items;
+     v.a_headers = sl.h_a_headers;
+     v.a_payload = sl.h_a_payload;
+@@ -3872,6 +3891,14 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
+         }
+     } sync_guard{ws};
+ 
++#ifdef GOLX_HAS_RESIDENT24
++    struct PrefixScope {PipelineWorkspace& ws; ~PrefixScope(){
++        for(auto& q:ws.slots){r24prefix::destroy(q.prefix_lane);q.prefix_launched=false;q.prefix_lane=nullptr;}}} prefix_scope{ws};
++    if(cfg.enable_producer_prefix && plan.tier==GpuRuleTier::B3S23Fast && cfg.enable_stage_b2_256 && cfg.max_gen>0) {
++        r24prefix::Settings s{cfg.prefix_allow,cfg.prefix_peel,cfg.prefix_wake,1024};
++        for(auto& q:ws.slots)q.prefix_lane=r24prefix::create(ws.cap_b2,s);
++    }
++#endif
+     const auto device_plan = detail::make_device_plan(plan);
+     if (cudaMemcpyToSymbol(c_soup_plan, &device_plan, sizeof(device_plan)) != cudaSuccess) {
+         return false;
+@@ -3942,6 +3969,11 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
+ 
+     auto launch_batch = [&](int s, uint64_t base_idx, uint32_t cnt) -> bool {
+         StreamSlot& sl = ws.slots[s];
++#ifdef GOLX_HAS_RESIDENT24
++        // The previous consumer may have elected CPU recovery or never requested a
++        // prefix. Do not reuse even such a source until its sibling has stopped reading.
++        r24prefix::end(sl.prefix_lane);sl.prefix_launched=false;
++#endif
+         if (cudaMemsetAsync(sl.d_counts, 0, sizeof(BatchCounters), sl.stream) != cudaSuccess) {
+             return false;
+         }
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index 66ddc12..3fcfe86 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -22,6 +22,7 @@
+ #include <cstring>
+ #include <limits>
+ #include <mutex>
++#include <numeric>
+ #include <stdexcept>
+ #include <memory>
+ #include <string_view>
+@@ -6576,6 +6577,7 @@ struct WorkerContext {
+     size_t resident_pending = 0;
+     std::vector<size_t> resident_free;
+     size_t resident_partial_yields=0, resident_reused_slots=0;
++    uint64_t producer_applied=0,producer_waves=0,producer_crossed=0;
+     std::vector<r24::BatchArg> r24batch;
+ 
+     static void export_r24(ResidentJob&j) {
+@@ -6600,6 +6602,33 @@ struct WorkerContext {
+         g.next_ray_gen=c.ray;g.next_peel_gen=c.peel;g.next_check_gen=c.check;g.unconditional_next=c.force;
+     }
+ 
++    // Only publish after the complete independent packet has passed bounds and
++    // tile-mask validation. j.g remains the authoritative original otherwise.
++    static bool import_produced_prefix(ResidentJob& j,const cuda::GpuSoupChunkView& v,
++                                      uint32_t raw,const cuda::GpuSoupCompactHeader& h,bool& after,r24::Gate& reason){
++        if(!v.read_prefix||!v.prefix_context)return false;
++        cuda::GpuProducedPrefix p{};p.view_count=v.n_b2_items;
++        if(!v.read_prefix(v.prefix_context,raw,h,p)||!p.header||!p.words)return false;
++        const auto&z=*static_cast<const r24::Wire*>(p.header);
++        if(z.why==r24::Gate::capacity || unsigned(z.why)>unsigned(r24::Gate::tail) || z.slot!=int(raw) || z.reset!=1 ||
++           z.nwords<=0 || z.nwords>r24::maxwords || z.rounds>1024 || int64_t(h.gen)+4ll*z.rounds!=z.ctl.at ||
++           z.rounds<0 || z.ntracks<0 || size_t(z.ntracks)+j.g.peeled_gliders.size()>r24::T24)return false;
++        if(!j.r)j.r=std::make_unique<r24::BatchState>();
++        // This packet is a full sparse image relative to default tiles, not a delta
++        // against an arbitrary prior resident slot. Never expose decoded scratch on failure.
++        j.r->nt=0;r24::Control c{};r24::BatchArg a{};a.state=j.r.get();a.ctl=&c;a.ntracks=int(j.g.peeled_gliders.size());
++        a.appended=j.returned_tracks.data();if(!r24::accept(a,z,p.words))return false;
++        // The native reset clears the count, not unused ring entries. These must
++        // remain byte-exact even when a short new soup inherits a previously used slot.
++        if(c.count<0||c.count!=a.rounds||c.at>c.limit || h.peeled_cnt!=j.g.peeled_gliders.size())return false;
++        for(int i=0;i<j.r->nt;i++)for(int k=0;k<8;k++){const int n=j.r->t[i].nbr[k];
++            if(n< -1||n>=j.r->nt||(n>=0&&j.r->t[n].nbr[7-k]!=i))return false;}
++        for(int k=std::min(c.count,32);k<32;++k)c.hist[k]=j.g.pop_hist[k];
++        j.ctrl=c;import_r24(j,a.rounds);
++        for(int i=0;i<a.added;i++){const auto&t=j.returned_tracks[i];
++            j.g.peeled_gliders.push_back({t.x,t.y,int8_t(t.dx),int8_t(t.dy),t.at,t.m9,t.m25});}
++        after=a.post;reason=a.why;return true;
++    }
+     struct R24Spare {
+         WorkerContext& w;
+         r24::BatchArg* jobs;int n,cursor=0;
+@@ -7234,6 +7263,13 @@ struct WorkerContext {
+                                 auto&j=r24jobs[slot];j.fresh=true;
+                                 j.g.load_256x256(src_cur,src_prev,h.min_y,h.max_y,h.gen,soup_idx);
+                                 attach_gpu_peeled_gliders_24(j.g,view,h);
++                                bool post=false;r24::Gate reason=r24::Gate::capacity;
++                                if(import_produced_prefix(j,view,uint32_t(idx-n_a-n_b),h,post,reason)){
++                                    ++producer_applied;producer_waves+=j.ctrl.count;producer_crossed+=j.ctrl.count>256;
++                                    // A finite fairness yield has no post obligations; true
++                                    // pre/post events are handed to the original native owner.
++                                    if(reason!=r24::Gate::run)run_stage_b_grid24_body<true>(j.g,post);
++                                }
+                                 if(r_count==size_t(r_size) && resident_free.empty()){
+                                     drain_resident24(r_count,r_size,refill);
+                                     if(refill && !r24failed){
+@@ -7478,6 +7514,13 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+             workers.back()->defer_unknown_ash = use_gpu_ash_screen;
+         }
+         bcfg.allow_stage_b_odd_phase = workers[0]->use_tile24;
++#ifdef GOLX_HAS_RESIDENT24
++        auto enabled=[](const char*k){const char*v=std::getenv(k);return v&&std::atoi(v)>0;};
++        bcfg.enable_producer_prefix=workers[0]->use_avx512&&rule.kind==RuleKind::B3S23&&
++            enabled("GOLX_GPU_RESIDENT24")&&enabled("GOLX_GPU_PRODUCER_PREFIX");
++        bcfg.prefix_allow=cfg.allow_glider_peeling;bcfg.prefix_peel=enabled("GOLX_GPU_RESIDENT24_PEEL");
++        bcfg.prefix_wake=enabled("GOLX_GPU_RESIDENT24_WAKE");
++#endif
+ 
+         uint32_t ash_code_ids[cuda::GpuAshStripPlan::kNumShapes];
+         for (int s = 0; s < cuda::GpuAshStripPlan::kNumShapes; ++s) {
+@@ -7705,6 +7748,15 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+                         enqueue(view.b3_headers, view.n_b3_items, cuda::GPU_SOUP_PROMOTE_CPU_512);
+                         if (front == 0) order.clear();
+                     }
++                    if(view.read_prefix && view.n_b2_items){
++                        // Other independent CPU work can overlap the sibling. Preserve
++                        // the existing relative order within both classes and each
++                        // individual soup's complete original event order.
++                        if(order.empty()){order.resize(total_items);std::iota(order.begin(),order.end(),0u);}
++                        const size_t lo=size_t(view.n_a_items)+view.n_b_items,hi=lo+view.n_b2_items;
++                        std::stable_partition(order.begin(),order.end(),[&](uint32_t i){
++                            return i<lo||i>=hi||view.b2_headers[i-lo].flags!=cuda::GPU_SOUP_PROMOTE_CPU_256;});
++                    }
+                     {
+                         std::lock_guard<std::mutex> lk(mtx);
+                         cur_view = &view;
+@@ -7752,6 +7804,11 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+         if (gpu_ok) {
+             for (const auto& wptr : workers) {
+                 const WorkerContext& ctx = *wptr;
++#ifdef GOLX_HAS_RESIDENT24
++                if(ctx.producer_applied && std::getenv("GOLX_RESIDENT_STATS"))
++                    std::fprintf(stderr,"GOLX_FORWARD_APPLIED jobs=%llu waves=%llu beyond256=%llu\n",
++                      (unsigned long long)ctx.producer_applied,(unsigned long long)ctx.producer_waves,(unsigned long long)ctx.producer_crossed);
++#endif
+                 if (ctx.forest_attempts && std::getenv("GOLX_SOUP_FOREST_STATS"))
+                     std::fprintf(stderr, "GOLX_FOREST accepted=%llu attempts=%llu\n",
+                         (unsigned long long)ctx.forest_accepts,(unsigned long long)ctx.forest_attempts);
+diff --git a/tests/resident24_forward/README.md b/tests/resident24_forward/README.md
+new file mode 100644
+index 0000000..1af9e71
+--- /dev/null
++++ b/tests/resident24_forward/README.md
+@@ -0,0 +1,23 @@
++# B256 producer continuation: correctness gates (not benchmarks)
++
++`GOLX_GPU_PRODUCER_PREFIX=1` opts the original sparse native B3/S23 resident owner into consuming B256 promotions from a sibling CUDA stream. It does not change the original input, timer or stopping rules. A work cap permits fairness; the immediate ordinary CPU/pooled path recovers from a missing, over-capacity, failed or invalid reply. The direct path is never implied just by compiling this source.
++
++## Physical Colab T4 gate
++
++Regenerate the 38 real B256 handoffs from the unchanged G1 invocation *inside the test runtime* using the previously qualified `resident24_batch` capture. Do not transfer the fixture or treat a CPU run as a device run. From a fresh corrected V5 CMake Release build with Linux CUDA SM75, invoke:
++
++```sh
++python3 candidate/tests/resident24_forward/check.py candidate matching-build scratch/forward scratch/handoff.gz nvcc
++```
++
++The first executable compares each actual completed device packet with independent native AVX four-generation evaluation. Comparison includes exact first event, original pre/post ownership, generation, even/odd and stale ghosts, ordered active list and reciprocal links, original untouched ring slots and appended two-phase tracks. It tests caps 1/2/256/1024 plus both glider allowance modes, native-only peel handoff, 64 shifted two-phase fixtures and initial/after-wave tail conditions. On the 38 original handoffs the expected 1024-round result is 8,864 four-generation waves, 38 genuine first events, 15 crossing 256, and 112 newly appended tracks. Actual counts are printed and real per-row correctness is checked. The source is immutable (headers, both planes, original ships).
++
++The second executable uses the production host adapter and actual CUDA pool with two CPU workers and samples on/off. For each setting it replays: no companion, normal, drop after acquiring a physical reply, and physically bounded output causing both genuine successful acceptance and refusal. All original census and sample bytes must match the no-companion control. The independent input `none` disables resident compute entirely. Hardcoded expected counts appear only in test code. `--compile-only` checks linking, not hardware; `--cpu` computes the original AVX expectations only.
++
++An optional local transport cross-check prepares these same wire packets with the native AVX oracle and then runs the actual production host consumer, both sample modes and faults. It is not GPU evidence:
++
++```sh
++python3 candidate/tests/resident24_forward/check_cpu_transport.py candidate cpu-build/libgolx_lib.a scratch/cpu-transport scratch/handoff.gz
++```
++
++Only after physical correctness qualifies: remove `GOLX_RESIDENT_STATS` and QA variables and compare full cold end-to-end engine and wall on an uninstrumented release against same-binary off and immutable V5; preserve alternate seeds and complete outputs. In a separate unscored run, enable `GOLX_RESIDENT_STATS=1` to establish positive *host* acceptance and use device tracing to measure actual producer, ordinary wire and B128/B256/B512 overlap/contention; isolated prefix duration is not a speedup.
+diff --git a/tests/resident24_forward/check.py b/tests/resident24_forward/check.py
+new file mode 100644
+index 0000000..2b791d8
+--- /dev/null
++++ b/tests/resident24_forward/check.py
+@@ -0,0 +1,64 @@
++"""Full original source replay and direct physical producer check. The input capture is regenerated at the GPU; this script does not transfer it.
++Usage: python check.py TREE MATCHING_BUILD OUT handoff.gz nvcc [--cpu | --compile-only]
++"""
++from pathlib import Path
++import gzip,os,re,shlex,subprocess,sys
++here=Path(__file__).resolve().parent
++tree,b,out,record=map(lambda a:Path(a).resolve(),sys.argv[1:5]);nvcc=sys.argv[5]
++out.mkdir(exist_ok=True,parents=True);raw=record.read_bytes();f=out/'input.bin';f.write_bytes(gzip.decompress(raw) if raw[:2]==b'\x1f\x8b' else raw)
++flags=(b/'CMakeFiles/golx_lib.dir/flags.make').read_text()
++cfg=sum((shlex.split(m[1]) if(m:=re.search('^'+key+r' = ?(.*)$',flags,re.M)) else [] for key in ('CXX_DEFINES','CXX_INCLUDES','CXX_FLAGS')),[])
++link0=shlex.split((b/'CMakeFiles/golx.dir/link.txt').read_text());link0=[v for v in link0 if not v.startswith('-Wl,--dependency-file=')]
++from shutil import which
++kit=Path(which(nvcc) or nvcc).resolve().parent.parent
++kitflags=['-L'+str(kit/'lib64'),'-L'+str(kit/'lib'),'-L'+str(kit/'targets/x86_64-linux/lib'),'-Wl,-rpath,'+str(kit/'lib'),'-Wl,-rpath,'+str(kit/'lib64'),'-lcudart','-pthread','-ldl']
++r=tree/'src/cuda/resident24';cpp=tree/'src/engines/soup_engine.cpp'
++extra=['-DGOLX_HAS_CUDA=1','-DGOLX_HAS_RESIDENT24=1','-I'+str(r),'-I'+str(tree/'src/engines'),'-I'+str(tree/'include'),'-I'+str(here)]
++def cc(src,dst):subprocess.run([link0[0],*extra,*cfg,'-ffunction-sections','-fdata-sections','-c',src,'-o',dst],cwd=b,check=True)
++def cu(src,dst):subprocess.run([nvcc,'-O3','-std=c++17','-arch=sm_75',*extra,'-c',src,'-o',dst],check=True)
++def link(obj,name):
++ l=link0[:];i=next(i for i,x in enumerate(l) if 'src/cli/main.cpp.o' in x);l[i:i+1]=[str(v) for v in obj];l[l.index('-o')+1]=str(out/name)
++ subprocess.run([*l,'-Wl,--gc-sections',*kitflags],cwd=b,check=True)
++direct,provider,pool,expected,oc,host,main=[out/(x+'.o') for x in ['direct','provider','pool','expected','oc','host','main']]
++cu(r/'producer_prefix.cu',direct);cu(here/'qa_provider.cu',provider);cu(r/'pool24.cu',pool)
++cc(here/'native_expected.cpp',expected);cc(here/'oracle.cpp',oc)
++# Actual production host + prepared physical messages. First mode never uses a prefix.
++replay=(tree/'tests/resident24_batch/replay.cpp').read_text()
++replay='#include "qa_provider.hpp"\n'+replay
++needle='        cb(v);';assert replay.count(needle)==1
++replay=replay.replace(needle,'''        void* prefix=nullptr;const char* mode=std::getenv("GOLX_QA_FORWARD");
++        if(mode && std::strcmp(mode,"none")){
++          prefix=fqa::make(v.b2_headers,v.n_b2_items,data.data(),unsigned(data.size()/4),
++                  ships.data(),unsigned(ships.size()),25000,false,true,1024,mode);
++          v.prefix_context=prefix;v.read_prefix=&fqa::read;
++        }
++        cb(v);
++        if(prefix)fqa::release(prefix);v.prefix_context=nullptr;v.read_prefix=nullptr;''')
++# Original pool functions run on real T4 in the production transport comparison.
++src=out/'replay.cpp';src.write_text(replay);cc(cpp,host);cc(src,main)
++link([oc,expected,provider,direct,pool],'actual-prefix');link([main,host,provider,direct,pool],'actual-pipeline')
++if '--compile-only' in sys.argv[6:]:print('Linked both complete CUDA/AVX oracles');sys.exit(0)
++cmd=[out/'actual-prefix',f]+(['--cpu'] if '--cpu' in sys.argv[6:] else [])
++res=subprocess.run(cmd,text=True,capture_output=True);(out/'direct.log').write_text(res.stdout+res.stderr)
++for ln in res.stderr.splitlines():
++ if ln.startswith(('FORWARD_ORACLE','FORWARD_SOURCE')):print(ln,flush=True)
++if res.returncode:print(res.stderr[-3000:],flush=True);sys.exit(res.returncode)
++if '--cpu' in sys.argv[6:]:sys.exit(0)
++for samples in ['0','1']:
++ gold=None
++ for mode in ['none','normal','lost','cap']:
++  env=dict(os.environ,GOLX_QA_FORWARD=mode,GOLX_GPU_RESIDENT24='0' if mode=='none' else '192',
++    GOLX_GPU_RESIDENT24_PEEL='1',GOLX_GPU_RESIDENT24_REFILL='1',GOLX_GPU_RESIDENT24_CARRY='1',
++    GOLX_GPU_RESIDENT24_ASSIST='1',GOLX_GPU_RESIDENT24_WAKE='1',GOLX_RESIDENT_STATS='1',GOLX_ORACLE_ALL_SAMPLES=samples)
++  q=subprocess.run([out/'actual-pipeline',f,'2'],env=env,text=True,capture_output=True);(out/(samples+'-'+mode+'.log')).write_text(q.stderr)
++  if q.returncode:print(q.stderr[-2400:],flush=True);sys.exit(q.returncode)
++  if gold is None:gold=q.stdout
++  else:assert q.stdout==gold,(samples,mode,'entire original census/sample output')
++  obs=[tuple(map(int,z)) for z in re.findall(r'FORWARD_SOURCE accepted=(\d+) acquired_lost=(\d+) refused=(\d+) beyond256=(\d+) original_immutable=(\d+)',q.stderr)]
++  applied=[tuple(map(int,z)) for z in re.findall(r'GOLX_FORWARD_APPLIED jobs=(\d+) waves=(\d+) beyond256=(\d+)',q.stderr)]
++  if mode!='none':assert len(obs)==1 and obs[0][4]==1,(mode,obs)
++  if mode in ('normal','cap'):assert sum(z[0] for z in applied)==obs[0][0]>0 and sum(z[2] for z in applied)>0,(mode,obs,applied)
++  if mode=='lost':assert obs[0][1]==38 and not applied,(mode,obs,applied)
++  if mode=='normal':assert obs[0][0]==38 and sum(z[1] for z in applied)==8864,(mode,obs,applied)
++  if mode=='cap':assert obs[0][0]+obs[0][2]==38 and obs[0][2]>0,(mode,obs)
++  print('TRANSPORT',samples,mode,obs,applied,'full original output identical',flush=True)
+diff --git a/tests/resident24_forward/check_cpu_transport.py b/tests/resident24_forward/check_cpu_transport.py
+new file mode 100644
+index 0000000..f70839b
+--- /dev/null
++++ b/tests/resident24_forward/check_cpu_transport.py
+@@ -0,0 +1,32 @@
++"""Replay actual source/host consumption and fallback using an AVX-oracle-created wire packet. Never a hardware result."""
++from pathlib import Path
++import argparse,os,subprocess,sys,gzip,re
++a=argparse.ArgumentParser();a.add_argument('tree',type=Path);a.add_argument('cpu_static_lib',type=Path);a.add_argument('out',type=Path);a.add_argument('capture',type=Path);t=a.parse_args()
++root=t.tree.resolve();o=t.out.resolve();o.mkdir(parents=True,exist_ok=True);h=root/'tests/resident24_forward';old=root/'tests/resident24_batch';r=root/'src/cuda/resident24'
++raw=t.capture.read_bytes();p=o/'capture.bin';p.write_bytes(gzip.decompress(raw) if raw[:2]==b'\x1f\x8b' else raw)
++opts=['c++','-O3','-DNDEBUG','-std=c++20','-ffunction-sections','-fdata-sections','-DGOLX_HAS_CUDA=1','-DGOLX_HAS_RESIDENT24=1','-I'+str(h),'-I'+str(r),'-I'+str(root/'include'),'-I'+str(root/'src/engines')]
++src=(old/'replay.cpp').read_text();src='#include "qa_provider.hpp"\n'+src
++src=src.replace('        cb(v);','''        auto mode=std::getenv("GOLX_QA_FORWARD");void*prov=nullptr;
++        if(mode&&std::strcmp(mode,"none")){prov=fqa::make(v.b2_headers,v.n_b2_items,data.data(),data.size()/4,ships.data(),ships.size(),25000,false,true,1024,mode);v.prefix_context=prov;v.read_prefix=&fqa::read;}
++        cb(v);if(prov)fqa::release(prov);v.prefix_context=nullptr;v.read_prefix=nullptr;''');(o/'replay.cpp').write_text(src)
++objs=[]
++from concurrent.futures import ThreadPoolExecutor
++def one(z):
++ name,f,more=z;obj=o/(name+'.o')
++ subprocess.run([*opts,*more,'-c',f,'-o',obj],check=True);return obj
++with ThreadPoolExecutor(max_workers=2) as ex:objs=list(ex.map(one,[('ref',h/'native_expected.cpp',['-Drun_soup_search=reference_unused_search']),('app',o/'replay.cpp',[]),('pool',old/'pool_mock.cpp',[]),('provider',h/'qa_provider_cpu.cpp',[]),('engine',root/'src/engines/soup_engine.cpp',[])]))
++exe=o/'test';subprocess.run(['c++','-Wl,--gc-sections',*objs,t.cpu_static_lib.resolve(),'-pthread','-o',exe],check=True)
++for samples in ('0','1'):
++ gold=None
++ for mode in ('none','normal','lost','cap'):
++  env=dict(os.environ,GOLX_QA_FORWARD=mode,GOLX_GPU_RESIDENT24='0' if mode=='none' else '192',GOLX_GPU_RESIDENT24_PEEL='1',GOLX_GPU_RESIDENT24_REFILL='1',GOLX_GPU_RESIDENT24_CARRY='1',GOLX_GPU_RESIDENT24_ASSIST='1',GOLX_GPU_RESIDENT24_WAKE='1',GOLX_RESIDENT_STATS='1',GOLX_ORACLE_ALL_SAMPLES=samples)
++  x=subprocess.run([exe,p,'2'],text=True,capture_output=True,env=env);(o/(samples+'-'+mode+'.log')).write_text(x.stderr)
++  if x.returncode:print(x.stderr[-3000:]);sys.exit(x.returncode)
++  if gold is None:gold=x.stdout
++  else:assert gold==x.stdout,(samples,mode)
++  counts=re.findall(r'FORWARD_CPU_TRANSPORT accepted=(\d+) dropped=(\d+) refused=(\d+) over256=(\d+)',x.stderr)
++  applied=[tuple(map(int,z)) for z in re.findall(r'GOLX_FORWARD_APPLIED jobs=(\d+) waves=(\d+) beyond256=(\d+)',x.stderr)]
++  if mode=='normal':assert sum(z[0] for z in applied)==38 and sum(z[1] for z in applied)==8864,(mode,counts,applied)
++  if mode=='lost':assert counts and int(counts[0][1])==38 and not applied
++  if mode=='cap':assert counts and sum(z[0] for z in applied)==int(counts[0][0])>0 and int(counts[0][2])>0
++  print(samples,mode,counts,applied,'same complete normalized output',flush=True)
+diff --git a/tests/resident24_forward/native_expected.cpp b/tests/resident24_forward/native_expected.cpp
+new file mode 100644
+index 0000000..a6f7891
+--- /dev/null
++++ b/tests/resident24_forward/native_expected.cpp
+@@ -0,0 +1,28 @@
++#define GOLX_HAS_CUDA 1
++#define GOLX_HAS_RESIDENT24 1
++#include "soup_engine.cpp"
++#include "native_expected.hpp"
++using namespace golx;
++struct NativeTile{const uint32_t*row,*prev;int x,y;uint16_t pop;uint8_t nz;};
++struct NativeTiles{FastSparseGrid24&g;NativeTile operator[](int k)const{auto&m=g.tiles[k];return{m.row,m.r1+4,m.tx,m.ty,m.pop,m.nbr_nz_mask};}};
++struct NativeView{NativeTiles t;const uint32_t*active;int nt,na;int64_t live;bool overflow;};
++static NativeView as_view(FastSparseGrid24&g){return{{g},g.active_tiles.data(),int(g.tiles.size()),int(g.active_tiles.size()),g.live_pop,false};}
++struct AVXErase{FastSparseGrid24&g;void operator()(NativeView&v,int ai,int id){auto&m=g.tiles[id];g.set_tile_pop(id,0);m.active=m.queued=m.r1_nz=false;m.rim_wm=0;m.dirty_mask=255;
++ memset(m.row,0,128);memset(m.r1,0,128);for(int d=0;d<8;d++)if(m.nbr[d]>=0)g.tiles[m.nbr[d]].dirty_mask|=uint8_t(1u<<(7-d));
++ g.active_tiles[ai]=g.active_tiles.back();g.active_tiles.pop_back();v.na=g.active_tiles.size();v.live=g.live_pop;}};
++extern "C" int native_avx_prefix(int idx,int gen,int y0,int y1,const unsigned long long*rows,const r24::Track* tracks,int ntracks,int maxwaves,int maxgen,bool allow,bool peel,PrefixResult*out){
++ static SoupConfig cfg;static auto spec=parse_rule("B3/S23");static CompiledRule comp(spec);static WorkerContext w(cfg,spec,comp,comp.cpu(),0);static FastSparseGrid24 g;
++ using namespace r24; if(!w.use_avx512||!w.cpu.avx512vpopcntdq)abort();g.load_256x256((const uint64_t*)rows,((const uint64_t*)rows)+4*(y1-y0+1),y0,y1,gen,idx);
++ for(int i=0;i<ntracks;i++){auto&t=tracks[i];g.peeled_gliders.push_back({t.x,t.y,int8_t(t.dx),int8_t(t.dy),t.at,0,0});}
++ auto&c=out->ctl;c={};c.at=gen;c.limit=maxgen;c.ray=0;c.peel=std::max(128,gen);c.check=std::max(160,gen+24);c.force=4096;while(c.force<=gen)c.force*=2;c.peel_enabled=true;c.device_peel=peel;c.allow=allow;for(int k=0;k<32;k++)c.hist[k]=k*918273+1234;
++ out->ntracks=ntracks;out->post=false;out->nwaves=out->why=0;memcpy(out->tr,tracks,ntracks*sizeof(Track));
++ for(int i=0;i<maxwaves;i++){auto v=as_view(g);Gate why=pre(v,c);if(why!=Gate::run){out->why=int(why);break;}
++  w.step4_grid24_avx512(g);g.active_tiles.swap(g.next_active_tiles);g.gen+=4;g.has_prev_odd=true;c.at+=4;c.hist[c.count++&31]=g.live_pop;out->nwaves++;
++  auto q=as_view(g);why=post(q,c,out->tr,out->ntracks);if(why==Gate::possible_peel){AVXErase er{g};if(device_peel(q,c,out->tr,out->ntracks,96,er))why=Gate::run;}
++  if(why!=Gate::run){out->why=int(why);out->post=true;break;}
++ }
++ auto&r=out->s;r.overflow=false;r.nt=g.tiles.size();r.na=g.active_tiles.size();r.ne=r.nn=0;r.live=g.live_pop;r.last_b4=g.last_b4;r.last_odd=g.last_stab_odd;
++ for(int i=0;i<r.nt;++i){const auto&a=g.tiles[i];auto&v=r.t[i];v.x=a.tx;v.y=a.ty;v.pop=a.pop;v.nz=a.nbr_nz_mask;v.rim=a.rim_wm;v.dirty=a.dirty_mask;v.active=a.active;v.queued=a.queued;v.prev_nz=a.r1_nz;
++  std::copy_n(a.nbr,8,v.nbr);std::copy_n(a.row,32,v.row);std::copy_n(a.r1+4,24,v.prev);}
++ std::copy(g.active_tiles.begin(),g.active_tiles.end(),r.active);return out->nwaves;
++}
+diff --git a/tests/resident24_forward/native_expected.hpp b/tests/resident24_forward/native_expected.hpp
+new file mode 100644
+index 0000000..3975d51
+--- /dev/null
++++ b/tests/resident24_forward/native_expected.hpp
+@@ -0,0 +1,4 @@
++#pragma once
++#include "wire24.hpp"
++struct PrefixResult {r24::Control ctl;bool post=false;int ntracks=0,nwaves=0,why=0; r24::Track tr[96];r24::State<384> s;};
++extern "C" int native_avx_prefix(int idx,int gen,int y0,int y1,const unsigned long long* rows,const r24::Track* tracks,int ntracks,int maxwaves,int maxgen,bool allow,bool peel,PrefixResult*);
+diff --git a/tests/resident24_forward/oracle.cpp b/tests/resident24_forward/oracle.cpp
+new file mode 100644
+index 0000000..76843d9
+--- /dev/null
++++ b/tests/resident24_forward/oracle.cpp
+@@ -0,0 +1,56 @@
++#include "qa_provider.hpp"
++#include "native_expected.hpp"
++#include <fstream>
++#include <cstring>
++#include <vector>
++#include <cstdio>
++#include <memory>
++#include <stdexcept>
++#include <array>
++#include <algorithm>
++#include <map>
++using namespace golx::cuda;using namespace r24;
++using Plane=std::array<std::array<uint64_t,4>,256>;
++struct Set{std::vector<GpuSoupCompactHeader> hdr;std::vector<uint64_t> rows;std::vector<GpuExportedShip>ship;
++ void add(int idx,int gen,int lo,int hi,const uint64_t*p,const std::vector<GpuExportedShip>&s){
++  GpuSoupCompactHeader h{};h.local_idx=idx;h.gen=gen;h.flags=GPU_SOUP_PROMOTE_CPU_256;h.min_y=lo;h.max_y=hi;h.payload_off=rows.size()/4;h.peeled_off=ship.size();h.peeled_cnt=s.size();
++  if(hi>=lo)rows.insert(rows.end(),p,p+8ull*(hi-lo+1));ship.insert(ship.end(),s.begin(),s.end());hdr.push_back(h);}
++ void load(const char*f){std::ifstream in(f,std::ios::binary);char m[8];if(!in.read(m,8)||memcmp(m,"GLB2CA01",8))throw std::runtime_error("capture file");
++  for(int a[6];in.read((char*)a,24);){if(a[5]<1||a[5]>256||a[5]!=a[3]-a[2]+1||a[4]<0||a[4]>2048)throw std::runtime_error("bad record");
++   std::vector<uint64_t>v(8ull*a[5]);in.read((char*)v.data(),v.size()*8);std::vector<GpuExportedShip>t;
++   for(int j=0;j<a[4];j++){int t0[7];in.read((char*)t0,28);t.push_back({int16_t(t0[0]),int16_t(t0[1]),int8_t(t0[2]),int8_t(t0[3]),uint8_t(t0[4]),uint8_t(t0[5]),t0[6]});}if(!in)throw std::runtime_error("truncated");
++   add(a[0],a[1],a[2],a[3],v.data(),t);}}
++};
++static void must(bool v,const char* msg){if(!v)throw std::runtime_error(msg);}
++static void put(Plane&v,int x,int y){if(unsigned(x)<256&&unsigned(y)<256)v[y][x/64]|=uint64_t(1)<<(x&63);}
++static bool at(const Plane&v,int x,int y){return unsigned(x)<256&&unsigned(y)<256&&((v[y][x/64]>>(x&63))&1);}
++static Plane advance(const Plane&v){Plane o{};for(int y=0;y<256;y++)for(int x=0;x<256;x++){int c=0;for(int b=-1;b<=1;b++)for(int a=-1;a<=1;a++)if((a||b)&&at(v,x+a,y+b))++c;
++ if(c==3||(c==2&&at(v,x,y)))put(o,x,y);}return o;}
++static Set seams(){Set s;int id=100000;for(int x:{0,22,30,62,118,126,238,247})for(int y:{0,23,127,240})for(int drop:{0,1}){
++ Plane before{};put(before,x,y);put(before,x+1,y);put(before,x,y+1);if(!drop)put(before,x+1,y+1);
++ put(before,x+10,y+4);put(before,x+11,y+4);put(before,x+12,y+4);
++ auto cur=advance(before);std::array<Plane,2> p{cur,before};s.add(id++,256,0,255,p[0][0].data(),{});}return s;}
++static bool equal_tile(const Tile&a,const Tile&b){return a.x==b.x&&a.y==b.y&&a.pop==b.pop&&a.nz==b.nz&&a.dirty==b.dirty&&a.rim==b.rim&&a.active==b.active&&a.queued==b.queued&&a.prev_nz==b.prev_nz&&!memcmp(a.nbr,b.nbr,32)&&!memcmp(a.row,b.row,128)&&!memcmp(a.prev,b.prev,96);}
++static void run(const char*name,Set&input,int bound,int maxgen,bool onlycpu,bool check_early=false,bool allow=false,bool peel=true){
++ auto exp=std::make_unique<PrefixResult>();auto out=std::make_unique<BatchState>();void*provider=nullptr;int rounds=0,added=0,over=0,ended=0,odd=0,mask=0;std::map<int,int>why;
++ if(!onlycpu)provider=fqa::make(input.hdr.data(),input.hdr.size(),input.rows.data(),input.rows.size()/4,input.ship.data(),input.ship.size(),maxgen,allow,peel,bound,"normal");
++ for(unsigned i=0;i<input.hdr.size();i++){auto&h=input.hdr[i];std::vector<Track> tr;for(unsigned k=0;k<h.peeled_cnt;k++){auto&t=input.ship[h.peeled_off+k];tr.emplace_back(t.x0,t.y0,t.dx,t.dy,t.gen_peeled);}
++  native_avx_prefix(h.local_idx,h.gen,h.min_y,h.max_y,(const unsigned long long*)(input.rows.data()+size_t(h.payload_off)*4),tr.data(),tr.size(),bound,maxgen,allow,peel,exp.get());
++  rounds+=exp->nwaves;odd+=exp->s.last_odd;over+=exp->nwaves>256;added+=exp->ntracks-int(tr.size());ended+=exp->why!=int(Gate::run);mask|=1<<exp->why;
++  if(onlycpu)continue;
++  GpuProducedPrefix p{};p.view_count=input.hdr.size();must(fqa::read(provider,i,h,p),"missing admissible device prefix");
++  const auto&z=*static_cast<const Wire*>(p.header);out->nt=0;Control ctrl{};std::array<Track,96> tail{};BatchArg a{};a.state=out.get();a.ctl=&ctrl;a.appended=tail.data();a.ntracks=tr.size();
++  must(accept(a,z,p.words),"invalid full checkpoint");const auto&s=exp->s;
++  must(z.slot==int(i)&&a.rounds==exp->nwaves&&a.why==Gate(exp->why)&&ctrl.at==exp->ctl.at&&ctrl.count==exp->ctl.count&&ctrl.ray==exp->ctl.ray&&ctrl.force==exp->ctl.force&&ctrl.peel==exp->ctl.peel&&ctrl.check==exp->ctl.check,"wrong first decision");
++  must(ctrl.limit==exp->ctl.limit&&ctrl.allow==exp->ctl.allow&&ctrl.peel_enabled==exp->ctl.peel_enabled&&ctrl.device_peel==exp->ctl.device_peel,"control modes");
++  must(a.post==exp->post,"pre/post ownership");
++  for(int k=std::min(ctrl.count,32);k<32;k++)ctrl.hist[k]=k*918273+1234;
++  must(!memcmp(ctrl.hist,exp->ctl.hist,sizeof ctrl.hist),"phase ring");must(exp->ntracks==int(tr.size())+a.added&&!memcmp(tail.data(),exp->tr+tr.size(),a.added*sizeof(Track)),"full trajectory");
++  must(out->nt==s.nt&&out->na==s.na&&out->live==s.live&&out->last_b4==s.last_b4&&out->last_odd==s.last_odd&&!memcmp(out->active,s.active,2*s.na),"native ordered queue");
++  for(int j=0;j<s.nt;j++)must(equal_tile(out->t[j],s.t[j]),"both phases / dirty ghosts / directory");
++ }
++ if(provider)fqa::release(provider);fprintf(stderr,"FORWARD_ORACLE %s cases=%zu waves=%d first_gates=%d beyond256=%d appended=%d last_odd=%d gate_mask=%d hardware=%d\n",name,input.hdr.size(),rounds,ended,over,added,odd,mask,!onlycpu);
++ if(check_early)must(over&&added&&ended==int(input.hdr.size()),"missing genuinely autonomous first event/track/budget-cross");
++}
++int main(int argc,char**argv){if(argc<2)return 2;bool onlycpu=argc>2&&!strcmp(argv[2],"--cpu");Set original;original.load(argv[1]);auto toy=seams();
++ for(int cap:{1,2,256,1024})run("compiled-real-B256",original,cap,25000,onlycpu,cap==1024);run("allow-glider-peeling",original,1024,25000,onlycpu,false,true,true);run("native-peel-handoff",original,1024,25000,onlycpu,false,false,false);run("seams",toy,16,2512,onlycpu);run("initial-tail",toy,16,258,onlycpu);run("after-wave-tail",toy,16,262,onlycpu);}
+diff --git a/tests/resident24_forward/qa_provider.cu b/tests/resident24_forward/qa_provider.cu
+new file mode 100644
+index 0000000..10058e4
+--- /dev/null
++++ b/tests/resident24_forward/qa_provider.cu
+@@ -0,0 +1,40 @@
++// All raw inputs are procedurally regenerated in the active test runtime.
++#include "qa_provider.hpp"
++#include "producer_prefix.hpp"
++#include "wire24.hpp"
++#include <vector>
++#include <memory>
++#include <cstring>
++#include <cassert>
++#include <stdexcept>
++#include <cstdio>
++#include <atomic>
++#include <mutex>
++namespace fqa{
++static void ck(cudaError_t x){if(x!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(x));}
++struct Tx{
++ const GpuSoupCompactHeader*hh;const uint64_t*hb;const GpuExportedShip*ht;unsigned nh,np,nt;
++ GpuSoupCompactHeader*dh=nullptr;uint64_t*db=nullptr;GpuExportedShip*dt=nullptr;unsigned*n=nullptr;
++ void*lane=nullptr;cudaStream_t source=nullptr;bool lost=false;std::atomic<int>got{0},drop{0},reject{0},over{0};
++ Tx(const GpuSoupCompactHeader*h,unsigned a,const uint64_t*b,unsigned c,const GpuExportedShip*t,unsigned k):hh(h),hb(b),ht(t),nh(a),np(c),nt(k){}
++ ~Tx(){r24prefix::destroy(lane);if(source)cudaStreamDestroy(source);if(n)cudaFree(n);if(dh)cudaFree(dh);if(db)cudaFree(db);if(dt)cudaFree(dt);}
++ template<class T>void upload(T*&d,const T*h,size_t n){ck(cudaMalloc(&d,std::max<size_t>(n,1)*sizeof(T)));if(n)ck(cudaMemcpyAsync(d,h,n*sizeof(T),cudaMemcpyHostToDevice,source));}
++ void init(int maxgen,bool allow,bool peel,int bound,const char*mode){lost=!strcmp(mode,"lost");
++  ck(cudaStreamCreateWithFlags(&source,cudaStreamNonBlocking));upload(dh,hh,nh);upload(db,hb,4ull*np);upload(dt,ht,nt);
++  unsigned sizes[2]={nh,np};upload(n,sizes,2);ck(cudaStreamSynchronize(source));
++  bool tight=!strcmp(mode,"cap");lane=r24prefix::create(tight?nh:std::max(1024u,nh),{allow,peel,true,bound});if(!lane)throw std::runtime_error("no actual CUDA prefix lane");
++  if(!r24prefix::begin(lane,source,n,n+1,dh,db,dt,nt,maxgen))throw std::runtime_error("no actual CUDA prefix begin");}
++ template<class T>bool unchanged(const T*d,const T*h,size_t n){std::vector<T>v(n);if(n)ck(cudaMemcpy(v.data(),d,n*sizeof(T),cudaMemcpyDeviceToHost));return !n||!memcmp(v.data(),h,sizeof(T)*n);}
++};
++void* make(const GpuSoupCompactHeader*h,unsigned n,const uint64_t*b,unsigned np,const GpuExportedShip*t,unsigned nt,int m,bool a,bool p,int bound,const char*mode){
++ auto q=std::make_unique<Tx>(h,n,b,np,t,nt);q->init(m,a,p,bound,mode);return q.release();}
++bool read(void*v,unsigned i,const GpuSoupCompactHeader&h,GpuProducedPrefix&out){
++ auto&q=*static_cast<Tx*>(v);bool genuine=r24prefix::result(q.lane,i,h,out);if(!genuine){++q.reject;return false;}
++ const auto&z=*static_cast<const r24::Wire*>(out.header);q.over.fetch_add(z.rounds>256);
++ if(q.lost){++q.drop;out.header=nullptr;out.words=nullptr;return false;}++q.got;return true;}
++bool immutable(void*v){auto&q=*static_cast<Tx*>(v);r24prefix::end(q.lane);
++ return q.unchanged(q.dh,q.hh,q.nh)&&q.unchanged(q.db,q.hb,4ull*q.np)&&q.unchanged(q.dt,q.ht,q.nt);}
++void release(void*v){if(!v)return;auto*q=static_cast<Tx*>(v);bool same=immutable(q);
++ fprintf(stderr,"FORWARD_SOURCE accepted=%d acquired_lost=%d refused=%d beyond256=%d original_immutable=%d\n",q->got.load(),q->drop.load(),q->reject.load(),q->over.load(),int(same));
++ if(!same)std::abort();delete q;}
++}
+diff --git a/tests/resident24_forward/qa_provider.hpp b/tests/resident24_forward/qa_provider.hpp
+new file mode 100644
+index 0000000..55a5b72
+--- /dev/null
++++ b/tests/resident24_forward/qa_provider.hpp
+@@ -0,0 +1,9 @@
++#pragma once
++#include "golx/cuda/soup_cuda.hpp"
++namespace fqa {
++using namespace golx::cuda;
++void* make(const GpuSoupCompactHeader*,unsigned,const uint64_t*,unsigned,const GpuExportedShip*,unsigned,int maxgen,bool allow,bool peel,int bound,const char*mode);
++bool read(void*,unsigned,const GpuSoupCompactHeader&,GpuProducedPrefix&);
++bool immutable(void*);
++void release(void*);
++}
+diff --git a/tests/resident24_forward/qa_provider_cpu.cpp b/tests/resident24_forward/qa_provider_cpu.cpp
+new file mode 100644
+index 0000000..6a56c9f
+--- /dev/null
++++ b/tests/resident24_forward/qa_provider_cpu.cpp
+@@ -0,0 +1,31 @@
++// Portable transport/host validation ONLY. Does not provide GPU evidence. Compute
++// each original first gate with the real project's AVX512 engine, then encode the
++// result independently with the existing host codec. Raw source is never modified.
++#include "qa_provider.hpp"
++#include "native_expected.hpp"
++#include <vector>
++#include <array>
++#include <cstring>
++#include <cstdio>
++#include <mutex>
++#include <memory>
++namespace fqa {
++struct Item {r24::Wire w;std::vector<r24::u32> data;};
++struct Host {std::vector<Item> list;bool lost=false;unsigned seen=0,dropped=0,missed=0,over=0;std::mutex lock;};
++void* make(const GpuSoupCompactHeader*h,unsigned n,const uint64_t*b,unsigned,const GpuExportedShip*ship,unsigned,int maxgen,bool allow,bool peel,int bound,const char*mode){
++ using namespace r24;auto x=std::make_unique<Host>();x->lost=!strcmp(mode,"lost");bool cap=!strcmp(mode,"cap");size_t used=0;
++ auto r=std::make_unique<PrefixResult>();x->list.resize(n);
++ for(unsigned i=0;i<n;i++){auto&in=h[i];std::vector<Track> tr;for(unsigned j=0;j<in.peeled_cnt;j++){const auto&t=ship[in.peeled_off+j];tr.emplace_back(t.x0,t.y0,t.dx,t.dy,t.gen_peeled);}
++  native_avx_prefix(in.local_idx,in.gen,in.min_y,in.max_y,(const unsigned long long*)(b+4ull*in.payload_off),tr.data(),tr.size(),bound,maxgen,allow,peel,r.get());
++  auto&row=x->list[i];row.data.resize(maxwords);auto&c=r->ctl;for(int j=std::min(c.count,32);j<32;j++)c.hist[j]=0;
++  BatchArg a{};a.slot=int(i);a.reset=true;a.state=&r->s;a.ctl=&c;a.tracks=r->tr+tr.size();a.ntracks=r->ntracks-tr.size();
++  int k=pack_input(a,nullptr,row.w,row.data.data());if(k<=0)std::abort();row.data.resize(k);
++  row.w.why=Gate(r->why);row.w.post=r->post;row.w.rounds=r->nwaves;
++  if(cap&&used+row.data.size()>32768)row.data.clear();else used+=row.data.size();
++ }return x.release();}
++bool read(void*v,unsigned i,const GpuSoupCompactHeader&,GpuProducedPrefix&out){auto&h=*static_cast<Host*>(v);std::lock_guard<std::mutex> l(h.lock);
++ if(i>=h.list.size()||h.list[i].data.empty()){h.missed++;return false;}auto&r=h.list[i];h.over+=r.w.rounds>256;
++ if(h.lost){h.dropped++;return false;}h.seen++;out.header=&r.w;out.words=r.data.data();return true;}
++bool immutable(void*){return true;}
++void release(void*v){auto*q=static_cast<Host*>(v);fprintf(stderr,"FORWARD_CPU_TRANSPORT accepted=%u dropped=%u refused=%u over256=%u\n",q->seen,q->dropped,q->missed,q->over);delete q;}
++}
