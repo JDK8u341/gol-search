@@ -1,0 +1,104 @@
+diff --git a/src/cuda/ash_translation.hpp b/src/cuda/ash_translation.hpp
+new file mode 100644
+index 0000000..ebc8ed7
+--- /dev/null
++++ b/src/cuda/ash_translation.hpp
+@@ -0,0 +1,17 @@
++#pragma once
++#include <cstdint>
++#if defined(__CUDACC__)
++#define GOLX_ASH_HD __host__ __device__ __forceinline__
++#else
++#define GOLX_ASH_HD inline
++#endif
++namespace golx::cuda::detail {
++// Compare in a common frame, without rotating a spaceship or wrapping its
++// live cells from a different row. Call only with both tight boxes equal.
++GOLX_ASH_HD uint64_t translated_row64(const uint64_t* original, int target_y, int dx, int dy) {
++    const int sy = target_y - dy;
++    if (sy < 0 || sy >= 64 || dx < -63 || dx > 63) return 0;
++    return dx < 0 ? (original[sy] >> -dx) : (original[sy] << dx);
++}
++}  // namespace golx::cuda::detail
++#undef GOLX_ASH_HD
+diff --git a/src/cuda/soup_cuda.cu b/src/cuda/soup_cuda.cu
+index 8c429a9..954d573 100644
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -14,6 +14,7 @@
+ #include "gpu_kernels_common.cuh"
+ #include "soup_vertical_life.cuh"
+ #include "soup_tile_wake.hpp"
++#include "ash_translation.hpp"
+ #include "period_history.hpp"
+ 
+ namespace golx::cuda {
+@@ -4153,6 +4154,7 @@ __global__ void ash_screen_64_kernel(const uint64_t* __restrict__ d_s1_rows,
+         const uint2* src = reinterpret_cast<const uint2*>(d_s1_rows + static_cast<size_t>(idx) * 64u);
+         uint2 cur_t = src[lane];
+         uint2 cur_b = src[lane + 32u];
++        int orig_x = -1, orig_y = -1;  // computed only if a plausible return occurs
+ 
+         uint2* hist = d_lin_hist + static_cast<size_t>(meta.orig_idx) * 512u;
+         AshLinCoarse& coarse = d_lin_coarse[meta.orig_idx];
+@@ -4200,7 +4202,29 @@ __global__ void ash_screen_64_kernel(const uint64_t* __restrict__ d_s1_rows,
+             const uint32_t bh = static_cast<uint32_t>(by1 - by0 + 1);
+ 
+             if (pop == meta.gen0_pop && bw == meta.gen0_w && bh == meta.gen0_h) {
+-                break;  // Possible periodic match -> CPU verifies exact apgcode
++                // A matching population and box alone are not a recurrence.
++                // An actual return, including one translated by (dx,dy),
++                // still takes the original CPU path for canonical labeling.
++                if (orig_x < 0) {
++                    const uint2 a = src[lane], b = src[lane + 32u];
++                    const uint32_t low = a.x | b.x, high = a.y | b.y;
++                    orig_x = low ? __ffs(static_cast<int>(low)) - 1 :
++                        high ? 31 + __ffs(static_cast<int>(high)) : 64;
++                    #pragma unroll
++                    for (int k = 16; k; k >>= 1) orig_x = min(orig_x, __shfl_xor_sync(mask, orig_x, k));
++                    const uint32_t at = __ballot_sync(mask, (a.x | a.y) != 0u);
++                    const uint32_t ab = __ballot_sync(mask, (b.x | b.y) != 0u);
++                    orig_y = at ? __ffs(static_cast<int>(at)) - 1 : 31 + __ffs(static_cast<int>(ab));
++                }
++                const int dx = bx0 - orig_x, dy = by0 - orig_y;
++                const uint64_t* original = d_s1_rows + static_cast<size_t>(idx) * 64u;
++                const uint64_t a = static_cast<uint64_t>(cur_t.x) | (static_cast<uint64_t>(cur_t.y) << 32);
++                const uint64_t b = static_cast<uint64_t>(cur_b.x) | (static_cast<uint64_t>(cur_b.y) << 32);
++                const bool same = a == detail::translated_row64(original, lane, dx, dy) &&
++                    b == detail::translated_row64(original, lane + 32, dx, dy);
++                if (__all_sync(mask, same)) break;
++                // Otherwise continue with all of the usual linear-growth,
++                // time limit and boundary-promotion checks below.
+             }
+ 
+             if (detect_linear) {
+diff --git a/tests/test_ash_translation.cpp b/tests/test_ash_translation.cpp
+new file mode 100644
+index 0000000..1089514
+--- /dev/null
++++ b/tests/test_ash_translation.cpp
+@@ -0,0 +1,24 @@
++#include "../src/cuda/ash_translation.hpp"
++#include <array>
++#include <cstdint>
++#include <random>
++
++int main() {
++    using golx::cuda::detail::translated_row64;
++    std::mt19937_64 rng(62);
++    std::array<uint64_t,64> original{};
++    for (auto& r : original) r = rng();
++    for (int dy = -63; dy <= 63; ++dy) for (int dx = -63; dx <= 63; ++dx) {
++        for (int y = 0; y < 64; ++y) {
++            uint64_t want = 0;
++            const int sy = y - dy;
++            if (sy >= 0 && sy < 64) {
++                for (int x = 0; x < 64; ++x) {
++                    const int sx = x - dx;
++                    if (sx >= 0 && sx < 64 && ((original[sy] >> sx) & 1u)) want |= uint64_t(1) << x;
++                }
++            }
++            if (translated_row64(original.data(), y, dx, dy) != want) return 1;
++        }
++    }
++}
