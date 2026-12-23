@@ -1,0 +1,13 @@
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index 73af6a7..7b317a0 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -7225,7 +7225,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+         bcfg.ash_strip = ash_plan;
+         bcfg.ship_table = (gpu_ships.num_entries > 0u) ? &gpu_ships : nullptr;
+         bcfg.enable_stage_b2_256 = true;
+-        bcfg.enable_stage_b3_512 = (cfg.max_gen <= 2048);
++        bcfg.enable_stage_b3_512 = (cfg.max_gen <= 2048) || (plan.tier == cuda::GpuRuleTier::B3S23Fast);
+ 
+         const int n_threads = std::max(1, cfg.threads);
+         const bool use_gpu_ash_screen =

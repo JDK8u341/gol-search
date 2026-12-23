@@ -1,0 +1,268 @@
+diff --git a/src/engines/packed_soup_components.hpp b/src/engines/packed_soup_components.hpp
+new file mode 100644
+index 0000000..23a256a
+--- /dev/null
++++ b/src/engines/packed_soup_components.hpp
+@@ -0,0 +1,116 @@
++#pragma once
++
++#include <algorithm>
++#include <bit>
++#include <cstdint>
++#include <vector>
++
++#include "golx/common/types.hpp"
++
++namespace golx::detail {
++
++// GPU terminal grids already have row-major words and no outstanding phase.
++// Classify their radius-two components directly instead of constructing 48x48
++// simulation tiles, four temporary tile maps, and a second copy of the field.
++class PackedSoupComponents {
++    struct Front { int pos; uint64_t bits; };
++    std::vector<uint64_t> remaining_, component_;
++    std::vector<int> touched_;
++    std::vector<Front> queue_;
++    Pattern2D pattern_;
++
++public:
++    template <int Words, class Emit>
++    void for_each(const uint64_t* rows, int min_y, int max_y, Emit emit) {
++        static_assert(Words == 4 || Words == 8);
++        constexpr int width = 64 * Words;
++        if (max_y < min_y) return;
++        const int height = max_y - min_y + 1;
++        remaining_.assign(rows, rows + static_cast<size_t>(height) * Words);
++        component_.assign(remaining_.size(), 0);
++
++        auto enqueue = [&](int pos, uint64_t mask) {
++            const uint64_t hit = remaining_[pos] & mask;
++            if (!hit) return;
++            remaining_[pos] ^= hit;
++            if (!component_[pos]) touched_.push_back(pos);
++            component_[pos] |= hit;
++            queue_.push_back({pos, hit});
++        };
++        auto consume = [&](int pos, uint64_t seed) {
++            touched_.clear();
++            queue_.clear();
++            enqueue(pos, seed);
++            for (size_t i = 0; i < queue_.size(); ++i) {
++                // Read a copy before enqueueing: the vector may grow.
++                const auto [p, b] = queue_[i];
++                const int y = p / Words, w = p % Words;
++                const uint64_t in_word = b | (b << 1) | (b >> 1) | (b << 2) | (b >> 2);
++                const uint64_t prev = (b << 62) | (b << 63);
++                const uint64_t next = (b >> 62) | (b >> 63);
++                const int lo = std::max(0, y - 2), hi = std::min(height - 1, y + 2);
++                for (int yy = lo; yy <= hi; ++yy) {
++                    const int q = yy * Words + w;
++                    enqueue(q, in_word);
++                    if (prev && w) enqueue(q - 1, prev);
++                    if (next && w + 1 < Words) enqueue(q + 1, next);
++                }
++            }
++            int x0 = width, y0 = height, x1 = -1, y1 = -1;
++            for (int p : touched_) {
++                const uint64_t b = component_[p];
++                const int base = 64 * (p % Words), y = p / Words;
++                x0 = std::min(x0, base + std::countr_zero(b));
++                x1 = std::max(x1, base + 63 - std::countl_zero(b));
++                y0 = std::min(y0, y);
++                y1 = std::max(y1, y);
++            }
++            const int w = x1 - x0 + 1, h = y1 - y0 + 1;
++            if (w <= 8 && h <= 8) {
++                uint64_t bb = 0;
++                for (int p : touched_) {
++                    const int shift = 64 * (p % Words) - x0;
++                    const uint64_t bits = component_[p];
++                    const uint64_t aligned = shift < 0 ? bits >> -shift : bits << shift;
++                    bb |= aligned << (8 * (p / Words - y0));
++                    component_[p] = 0;
++                }
++                emit(x0, min_y + y0, w, h, bb, static_cast<const Pattern2D*>(nullptr));
++            } else {
++                pattern_.width = w; pattern_.height = h;
++                pattern_.cells.clear(); pattern_.lh_states.clear();
++                std::sort(touched_.begin(), touched_.end());
++                for (int p : touched_) {
++                    const int base = 64 * (p % Words) - x0, y = p / Words - y0;
++                    uint64_t b = component_[p];
++                    while (b) {
++                        pattern_.cells.emplace_back(base + std::countr_zero(b), y);
++                        b &= b - 1;
++                    }
++                    component_[p] = 0;
++                }
++                emit(x0, min_y + y0, w, h, 0, &pattern_);
++            }
++        };
++
++        // Keep the exact old seed order (48x48 input tile, then row, then
++        // column). This also preserves insertion order in the ash caches.
++        for (int ty = min_y / 48; ty <= max_y / 48; ++ty) {
++            for (int tx = 0; tx * 48 < width; ++tx) {
++                const int x0 = tx * 48, x1 = std::min(width, x0 + 48) - 1;
++                for (int y = std::max(min_y, ty * 48); y <= std::min(max_y, ty * 48 + 47); ++y) {
++                    for (int w = x0 / 64; w <= x1 / 64; ++w) {
++                        uint64_t mask = ~uint64_t(0);
++                        if (w == x0 / 64) mask &= ~uint64_t(0) << (x0 & 63);
++                        if (w == x1 / 64) mask &= ~uint64_t(0) >> (63 - (x1 & 63));
++                        const int pos = (y - min_y) * Words + w;
++                        while (uint64_t pending = remaining_[pos] & mask)
++                            consume(pos, pending & (uint64_t(0) - pending));
++                    }
++                }
++            }
++        }
++    }
++};
++
++}  // namespace golx::detail
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index 73af6a7..a8e157a 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -1,6 +1,7 @@
+ // Modified for Gol Desktop: opt-in progress counters.
+ #include "golx/progress.hpp"
+ #include "golx/engines/soup_engine.hpp"
++#include "packed_soup_components.hpp"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -3110,6 +3111,7 @@ struct WorkerContext {
+         bool empty = false;
+         uint8_t is_active = 1;
+     };
++    detail::PackedSoupComponents packed_components;
+     std::vector<RemTile48> rem_tiles_buf;
+     std::vector<RemTile24> rem_tiles24_buf;
+     std::vector<int32_t> rem_buckets_buf;
+@@ -3641,6 +3643,16 @@ struct WorkerContext {
+         }
+     }
+ 
++    template <int Words>
++    void classify_packed_components(const uint64_t* rows, int y0, int y1, uint64_t idx, bool verified_p2) {
++        const bool sample = idx < actual_samples;
++        packed_components.for_each<Words>(rows, y0, y1,
++            [&](int, int, int width, int height, uint64_t bb, const Pattern2D* p) {
++                if (p) classify_or_defer_pat(*p, idx, sample, verified_p2);
++                else classify_or_defer_bb64(bb, width, height, idx, sample, verified_p2);
++            });
++    }
++
+     void extract_ash_256x256(const uint64_t* compact_rows,
+                              int min_y,
+                              int max_y,
+@@ -3708,9 +3720,8 @@ struct WorkerContext {
+             return;
+         }
+ 
+-        scratch_grid48.load_256x256(compact_rows, nullptr, min_y, max_y, 0, soup_idx);
+-        extract_fast_comps_48(scratch_grid48);
+-        finish_stage_b_grid(scratch_grid48, true, verified_p2_stable);
++        classify_packed_components<4>(compact_rows + static_cast<size_t>(real_y0 - min_y) * 4u,
++                                      real_y0, real_y1, soup_idx, verified_p2_stable);
+     }
+ 
+     void extract_ash_512x512(const uint64_t* compact_rows,
+@@ -3777,9 +3788,8 @@ struct WorkerContext {
+             return;
+         }
+ 
+-        scratch_grid48.load_512x512(compact_rows, nullptr, min_y, max_y, 0, soup_idx);
+-        extract_fast_comps_48(scratch_grid48);
+-        finish_stage_b_grid(scratch_grid48, true, verified_p2_stable);
++        classify_packed_components<8>(compact_rows + static_cast<size_t>(real_y0 - min_y) * 8u,
++                                      real_y0, real_y1, soup_idx, verified_p2_stable);
+     }
+ 
+ 
+diff --git a/tests/test_packed_soup_components.cpp b/tests/test_packed_soup_components.cpp
+new file mode 100644
+index 0000000..2bbb119
+--- /dev/null
++++ b/tests/test_packed_soup_components.cpp
+@@ -0,0 +1,79 @@
++#include "../src/engines/packed_soup_components.hpp"
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <random>
++#include <utility>
++#include <vector>
++
++namespace {
++struct Object {
++    int x, y, w, h;
++    std::vector<std::pair<int,int>> cells;
++    bool operator==(const Object&) const = default;
++};
++
++template <int Words>
++bool fixture(std::mt19937& rand, int n) {
++    constexpr int width = Words * 64;
++    const int min_y = n == 0 ? 0 : rand() % 51;
++    const int height = n == 0 ? width : std::min(width - min_y, 25 + int(rand() % 160));
++    const int max_y = min_y + height - 1;
++    std::vector<uint64_t> rows(height * Words);
++    std::vector<uint8_t> pixels(width * height), seen(width * height);
++    auto add = [&](int x, int y) {
++        if (x < 0 || x >= width || y < min_y || y > max_y) return;
++        pixels[(y-min_y)*width+x]=1;
++        rows[(y-min_y)*Words + x/64] |= uint64_t(1) << (x%64);
++    };
++    for (int i=0;i<(n%7)*300;++i) add(rand()%width,min_y+rand()%height);
++    for (int x=0;x<width;x+=2) { add(x,min_y+3); add(x+1,min_y+5); }
++    for (int x=48;x<width;x+=48) { add(x-1,min_y+9); add(x+1,min_y+11); }
++    for (int x=64;x<width;x+=64) { add(x-1,min_y+17); add(x+1,min_y+19); }
++    for (int i=0;i<30;++i) { add(62+2*i,min_y+15+2*i); add(100+3*i,min_y+20+3*i); }
++    add(0,min_y); add(width-1,max_y);
++
++    std::vector<Object> got, want;
++    golx::detail::PackedSoupComponents extractor;
++    extractor.for_each<Words>(rows.data(),min_y,max_y,[&](int x,int y,int w,int h,uint64_t bb,const golx::Pattern2D* p){
++        Object o{x,y,w,h,{}};
++        if (p) {
++            if (p->width!=w || p->height!=h || (w<=8&&h<=8)) { o.x=-1; }
++            o.cells=p->cells;
++        } else {
++            if (w>8||h>8) { o.x=-1; }
++            while(bb) {int k=std::countr_zero(bb); o.cells.emplace_back(k%8,k/8); bb&=bb-1;}
++        }
++        got.push_back(std::move(o));
++    });
++    // Naive independent reference with the former tile/row/column seed order.
++    std::vector<int> queue;
++    for(int ty=min_y/48;ty<=max_y/48;ty++)for(int tx=0;tx*48<width;tx++){
++        for(int y=std::max(min_y,ty*48);y<=std::min(max_y,ty*48+47);y++)for(int x=tx*48;x<std::min(width,tx*48+48);x++){
++            int a=(y-min_y)*width+x;
++            if(!pixels[a]||seen[a])continue;
++            queue.assign(1,a);seen[a]=1;
++            int x0=x,x1=x,y0=y,y1=y;
++            for(size_t j=0;j<queue.size();j++){int q=queue[j], u=q%width,v=q/width+min_y;
++                x0=std::min(x0,u);x1=std::max(x1,u);y0=std::min(y0,v);y1=std::max(y1,v);
++                for(int dy=-2;dy<=2;dy++)for(int dx=-2;dx<=2;dx++){int xx=u+dx,yy=v+dy;
++                    if(xx<0||xx>=width||yy<min_y||yy>max_y)continue;int b=(yy-min_y)*width+xx;
++                    if(pixels[b]&&!seen[b]){seen[b]=1;queue.push_back(b);}
++                }
++            }
++            std::sort(queue.begin(),queue.end());Object o{x0,y0,x1-x0+1,y1-y0+1,{}};
++            for(int b:queue)o.cells.emplace_back(b%width-x0,b/width+min_y-y0);
++            want.push_back(std::move(o));
++        }
++    }
++    return got==want;
++}
++}  // namespace
++int main() {
++    std::mt19937 rng(0x32534f55u);
++    for (int i=0;i<100;++i) if (!fixture<4>(rng,i)||!fixture<8>(rng,i)) {
++        std::fprintf(stderr, "packed radius-two extraction differs from reference at fixture %d\n",i);
++        return 1;
++    }
++}
