@@ -1,3 +1,4 @@
+#include <random>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -204,6 +205,20 @@ void test_life_simd_boards() {
     };
     if (cpu.avx2 && cpu.bmi2) exercise(detail::life_avx2);
     if (detail::supports_avx512_kernels(cpu)) exercise(detail::life_avx512);
+}
+
+void test_fused_sparse_tile_commit() {
+    if (!golx::detail::supports_avx512_kernels(golx::detect_cpu_features())) return;
+using A=std::array<uint32_t,32>;std::mt19937_64 rng(59499);
+for(int i=0;i<22000;++i){
+A w,c,e,prev,out,sav; for(A* a:{&w,&c,&e,&prev})for(auto& x:*a)x=rng();
+auto top=rng()&0x3ffffffffULL, bot=rng()&0x3ffffffffULL;golx::detail::life_avx512.tile32(w.data(),c.data(),e.data(),top,bot,out.data());
+if(i%3==0)prev=out;
+if(i%3==1){prev=out;prev[(i/3)%32]^=1u<<(i%32);}
+sav=prev;auto got=golx::detail::life_tile32_commit_avx512(w.data(),c.data(),e.data(),top,bot,prev.data());
+unsigned any=0,pop=0;for(int y=0;y<32;++y){any|=out[y]^sav[y];pop+=std::popcount(out[y]);}
+auto n=out[0]^sav[0],s=out[31]^sav[31];unsigned flags=(n&1)|((n!=0)<<1)|((n>>31)<<2)|((any&1)<<3)|((any>>31)<<4)|((s&1)<<5)|((s!=0)<<6)|((s>>31)<<7);
+unsigned expected=any?((pop<<9)|256|flags):0;CHECK(prev==out);CHECK(got==expected);}
 }
 
 void test_sparse_grid_against_dense_lut() {
@@ -555,6 +570,7 @@ int main() {
     test_sparse_component_seams();
     test_life_simd_boards();
     test_sparse_grid_against_dense_lut();
+    test_fused_sparse_tile_commit();
     test_wechsler_strips();
     test_bitmap_cycles_against_sparse_grid();
     test_apgcode_and_fast_cache();

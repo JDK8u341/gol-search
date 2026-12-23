@@ -849,6 +849,14 @@ void test_gun_verification_and_search() {
         CHECK(rec.ships_per_cycle == 1);
         CHECK(rec.core_pop == 36);
         CHECK(rec.apgcode.rfind("yl30_", 0) == 0);
+        GunRecord fixed;
+        CHECK(verify_gun_pattern(parse_rle(gosper_rle), life, cr_life, fixed, 30, 512));
+        CHECK(fixed.verified);
+        CHECK(fixed.apgcode == rec.apgcode);
+        CHECK(fixed.rle == rec.rle);
+        CHECK(fixed.gun_period == rec.gun_period);
+        CHECK(fixed.ship_period == rec.ship_period);
+        CHECK(fixed.ship_dx == rec.ship_dx && fixed.ship_dy == rec.ship_dy);
     }
 
     const std::string simkin_rle =
@@ -863,6 +871,14 @@ void test_gun_verification_and_search() {
         CHECK(rec.ship_period == 4);
         CHECK(rec.ships_per_cycle == 1);
         CHECK(rec.apgcode.rfind("yl120_", 0) == 0);
+        GunRecord fixed;
+        CHECK(verify_gun_pattern(parse_rle(simkin_rle), life, cr_life, fixed, 120, 512));
+        CHECK(fixed.verified);
+        CHECK(fixed.apgcode == rec.apgcode);
+        CHECK(fixed.rle == rec.rle);
+        CHECK(fixed.gun_period == rec.gun_period);
+        CHECK(fixed.ship_period == rec.ship_period);
+        CHECK(fixed.ship_dx == rec.ship_dx && fixed.ship_dy == rec.ship_dy);
     }
 
     // Negative checks

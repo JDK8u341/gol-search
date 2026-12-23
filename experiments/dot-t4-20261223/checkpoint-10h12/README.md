@@ -1,0 +1,6 @@
+# Intermediate T4 optimization checkpoint — 2026-12-23
+
+Not a final target pass. This branch materializes the exact 22 changed source/test files used in the all-six Colab T4 comparison against 43ba342, verified with SHA256 per file. The original codex/gpu-throughput branch remains untouched. The warmup + five timed pairs use full sizes, two host threads, CUDA SM75, Release, and `GOLX_GPU_FIXED_PROBE=1 GOLX_GPU_FIXED_WIDE=1`; engine timing includes cold initialization. The raw 60 timed samples, build configuration and reason/seed hashes are included here. All outputs matched; the target gate exited 1. Speedups (engine): G1 1.04×, G2 3.34×, G3 12.27×, G4 5.00×, G5 13.80×, G6 10.54×; geometric mean 5.608×. Only G3 and G6 met their per-case targets. Experimental files elsewhere in this branch are not necessarily enabled, accepted, or part of the scored candidate.
+
+Build: `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGOLX_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 && cmake --build build -j2`.
+Run original `scripts/compare_revisions.py` against a same-card old build with full workloads and flags above; see its --help for exact arguments. Source verification: compare files against file-sha256.json.

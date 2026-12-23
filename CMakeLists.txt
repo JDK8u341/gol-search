@@ -141,7 +141,7 @@ endif()
 enable_testing()
 
 set(GOLX_REGISTERED_TESTS)
-foreach(test_name test_rules test_core_solver test_engines test_cuda_and_gun)
+foreach(test_name test_rules test_core_solver test_engines test_cuda_and_gun test_gpu_gun_checkpoints)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${test_name}.cpp")
         add_executable(${test_name} "tests/${test_name}.cpp")
         target_link_libraries(${test_name} PRIVATE golx_lib Threads::Threads)

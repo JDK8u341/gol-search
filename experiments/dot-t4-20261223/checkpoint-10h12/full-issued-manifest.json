@@ -1,0 +1,13 @@
+{
+  "baseline": "43ba3424e6068da274bbb5109c30456d09a62c42",
+  "start": "e031d0f23114fcdbef3be4c3688f6b23d2ba2c39",
+  "source_patch_sha256": "040362117d553ee129cd64a7f9a7b0552b9b508addd50b729fab799c1907d80a",
+  "gpu_flags": {
+    "GOLX_GPU_FIXED_PROBE": "1",
+    "GOLX_GPU_FIXED_WIDE": "1"
+  },
+  "device": "Tesla T4, 580.82.07, 15360 MiB",
+  "config": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2025 NVIDIA Corporation\nBuilt on Wed_Aug_20_01:58:59_PM_PDT_2025\nCuda compilation tools, release 13.0, V13.0.88\nBuild cuda_13.0.r13.0/compiler.36424714_0",
+  "compiler": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+  "tests": "CUDA G4-6 reason/ordered inputs independently replayed; all-six --require-speedups checked separately"
+}

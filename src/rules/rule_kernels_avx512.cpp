@@ -235,6 +235,38 @@ using Orbits = OrbitSimd<LifeOps>;
 const FixedKernels life_avx512{
     Life::board<64>, Life::board<128>, Life::tile, Orbits::board<64>, Orbits::board<128>, Orbits::tile};
 
+uint32_t life_tile32_commit_avx512(const uint32_t* west, const uint32_t* center,
+                                   const uint32_t* east, uint64_t top,
+                                   uint64_t bottom, uint32_t* next) {
+    alignas(64) uint32_t tmp[32];
+    Life::tile(west, center, east, top, bottom, tmp);
+    const __m512i a = _mm512_load_si512(tmp);
+    const __m512i b = _mm512_load_si512(tmp + 16);
+    const __m512i lo = _mm512_xor_si512(a, _mm512_loadu_si512(next));
+    const __m512i hi = _mm512_xor_si512(b, _mm512_loadu_si512(next + 16));
+    const __m512i changed = _mm512_or_si512(lo, hi);
+    if (!_mm512_test_epi32_mask(changed, changed)) return 0;
+    const auto north = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm512_castsi512_si128(lo)));
+    const auto south = static_cast<uint32_t>(_mm_extract_epi32(_mm512_extracti32x4_epi32(hi, 3), 3));
+    uint32_t wake = (north & 1u) | (uint32_t(north != 0) << 1) | ((north >> 31) << 2) |
+        (uint32_t(_mm512_test_epi32_mask(changed, _mm512_set1_epi32(1)) != 0) << 3) |
+        (uint32_t(_mm512_movepi32_mask(changed) != 0) << 4) | ((south & 1u) << 5) |
+        (uint32_t(south != 0) << 6) | ((south >> 31) << 7);
+    // AVX512BW is guaranteed by this dispatch; VPOPCNTDQ is not.
+    const __m128i table = _mm_setr_epi8(0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4);
+    const __m512i lut = _mm512_broadcast_i32x4(table), low4 = _mm512_set1_epi8(15);
+    auto nibbles = [lut,low4](__m512i x) {
+        return _mm512_add_epi8(_mm512_shuffle_epi8(lut, _mm512_and_si512(x,low4)),
+                     _mm512_shuffle_epi8(lut,_mm512_and_si512(_mm512_srli_epi16(x,4),low4)));
+    };
+    const __m512i bytes = _mm512_add_epi8(nibbles(a),nibbles(b));
+    const auto pop = static_cast<uint32_t>(_mm512_reduce_add_epi64(
+                         _mm512_sad_epu8(bytes, _mm512_setzero_si512())));
+    _mm512_storeu_si512(next, a);
+    _mm512_storeu_si512(next + 16, b);
+    return wake | 0x100u | (pop << 9);
+}
+
 void step_8x64_avx512_impl(const KernelPlan& plan, const uint64_t* in_soa_rows_64x8,
                            uint64_t* out_soa_rows_64x8) {
     alignas(64) __m512i in_padded[66];

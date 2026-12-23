@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <map>
+#include <type_traits>
 #include <vector>
 
 #include "golx/cuda/soup_cuda.hpp"
@@ -182,12 +184,35 @@ __device__ __forceinline__ bool row_ship_blocked(int y, const uint32_t row[W_WOR
 // Zero dynamic shmem for B3S23Fast/TotalisticBS; horizontal-first B3/S23!
 // =============================================================================
 
+// Exactly four warps participate. Fold all conditions behind one block
+// barrier; this also publishes the second generation's shared-plane stores.
+// Every subsequent iteration crosses another barrier before s_flags is reused.
+__device__ __forceinline__ unsigned gun_block_flags(bool alive, bool border, bool diff,
+                                                     bool rim, unsigned* s_flags) {
+    constexpr unsigned full = 0xffffffffu;
+    unsigned flags = static_cast<unsigned>(__any_sync(full, alive));
+    flags |= static_cast<unsigned>(__any_sync(full, border)) << 1;
+    flags |= static_cast<unsigned>(__any_sync(full, diff)) << 2;
+    flags |= static_cast<unsigned>(__any_sync(full, rim)) << 3;
+    if ((threadIdx.x & 31u) == 0u) s_flags[threadIdx.x >> 5] = flags;
+    __syncthreads();
+    return s_flags[0] | s_flags[1] | s_flags[2] | s_flags[3];
+}
+
+// Hash generation and warp-level evolution have very different register and
+// lane requirements. Use the unchanged shared seed routine once per thread.
+__global__ void gun_generate_rows(const uint8_t* prefix, uint32_t prefix_len,
+                                  uint64_t first, detail::GpuSoupSymSpec symmetry,
+                                  uint32_t count, uint64_t* rows) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count)
+        detail::hashsoup_to_64x64_device(prefix, prefix_len, first + i, symmetry,
+                                         rows + static_cast<size_t>(i) * 64u);
+}
+
 template <GpuRuleTier Tier>
 __global__ void gun_stage_a_kernel(int source_mode,
                                    uint64_t base_soup_idx,
-                                   const uint8_t* __restrict__ d_prefix,
-                                   uint32_t prefix_len,
-                                   detail::GpuSoupSymSpec sym_spec,
                                    uint64_t prng_seed_hash,
                                    int width,
                                    int height,
@@ -202,9 +227,6 @@ __global__ void gun_stage_a_kernel(int source_mode,
                                    int* __restrict__ d_promoted_gen,
                                    uint32_t* __restrict__ d_promoted_count) {
     extern __shared__ uint32_t s_dyn_regs[];
-    __shared__ uint32_t s_seed_rows[4][32];
-    __shared__ int s_seed_w[4];
-    __shared__ int s_seed_h[4];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp_in_blk = tid >> 5;
@@ -212,48 +234,21 @@ __global__ void gun_stage_a_kernel(int source_mode,
     const uint32_t idx = blockIdx.x * 4u + warp_in_blk;
     if (idx >= count) return;
 
+    // Each lane holds adjacent rows, not the same row of two half-planes.
+    // The internal edge is free: only two adjacent lanes need to communicate.
+    const int row_t = static_cast<int>(2u * lane);
+    const int row_b = row_t + 1;
     uint2 cur_t = make_uint2(0u, 0u);
     uint2 cur_b = make_uint2(0u, 0u);
 
-    if (source_mode == 2) {
+    if (source_mode != 1) {
         const uint64_t* src = d_init_rows + static_cast<size_t>(idx) * 64u;
-        cur_t = u64_to_u2(src[lane]);
-        cur_b = u64_to_u2(src[lane + 32u]);
-    } else if (source_mode == 1) {
-        const uint64_t sidx = base_soup_idx + static_cast<uint64_t>(idx);
-        cur_t = u64_to_u2(gun_prng_row_device(sidx, prng_seed_hash, width, height, density_pct, static_cast<int>(lane)));
-        cur_b = u64_to_u2(gun_prng_row_device(sidx, prng_seed_hash, width, height, density_pct, static_cast<int>(lane + 32u)));
+        cur_t = u64_to_u2(src[row_t]);
+        cur_b = u64_to_u2(src[row_b]);
     } else {
-        if (lane == 0u) {
-            uint32_t local_rows[32];
-            int sw = 16;
-            int sh = 16;
-            detail::hashsoup_to_seed_device(d_prefix, prefix_len,
-                                            base_soup_idx + static_cast<uint64_t>(idx),
-                                            sym_spec, local_rows, sw, sh);
-            for (int y = 0; y < 32; ++y) {
-                s_seed_rows[warp_in_blk][y] = local_rows[y];
-            }
-            s_seed_w[warp_in_blk] = sw;
-            s_seed_h[warp_in_blk] = sh;
-        }
-        __syncwarp();
-        const int w = (s_seed_w[warp_in_blk] < 0) ? 0 : ((s_seed_w[warp_in_blk] > 32) ? 32 : s_seed_w[warp_in_blk]);
-        const int h = (s_seed_h[warp_in_blk] < 0) ? 0 : ((s_seed_h[warp_in_blk] > 32) ? 32 : s_seed_h[warp_in_blk]);
-        const int ox = (64 - w) / 2;
-        const int oy = (64 - h) / 2;
-        const uint64_t wmask = (w == 32) ? 0xFFFFFFFFULL : ((w == 0) ? 0ULL : ((1ULL << w) - 1ULL));
-
-        const int yt = static_cast<int>(lane);
-        if (yt >= oy && yt < oy + h) {
-            const uint64_t r = (static_cast<uint64_t>(s_seed_rows[warp_in_blk][yt - oy]) & wmask) << ox;
-            cur_t = u64_to_u2(r);
-        }
-        const int yb = static_cast<int>(lane + 32u);
-        if (yb >= oy && yb < oy + h) {
-            const uint64_t r = (static_cast<uint64_t>(s_seed_rows[warp_in_blk][yb - oy]) & wmask) << ox;
-            cur_b = u64_to_u2(r);
-        }
+        const uint64_t sidx = base_soup_idx + static_cast<uint64_t>(idx);
+        cur_t = u64_to_u2(gun_prng_row_device(sidx, prng_seed_hash, width, height, density_pct, row_t));
+        cur_b = u64_to_u2(gun_prng_row_device(sidx, prng_seed_hash, width, height, density_pct, row_b));
     }
 
     const unsigned mask = 0xFFFFFFFFu;
@@ -270,8 +265,8 @@ __global__ void gun_stage_a_kernel(int source_mode,
 
     const bool init_border = __any_sync(
         mask,
-        is_border_64_row(static_cast<int>(lane), cur_t, make_uint2(0u, 0u)) ||
-        is_border_64_row(static_cast<int>(lane + 32u), cur_b, make_uint2(0u, 0u)));
+        is_border_64_row(row_t, cur_t, make_uint2(0u, 0u)) ||
+        is_border_64_row(row_b, cur_b, make_uint2(0u, 0u)));
     if (init_border) {
         uint32_t slot = 0u;
         if (lane == 0u) {
@@ -281,8 +276,8 @@ __global__ void gun_stage_a_kernel(int source_mode,
         }
         slot = __shfl_sync(mask, slot, 0);
         uint64_t* dst = d_promoted_rows + static_cast<size_t>(slot) * 64u;
-        dst[lane] = u2_to_u64(cur_t);
-        dst[lane + 32u] = u2_to_u64(cur_b);
+        dst[row_t] = u2_to_u64(cur_t);
+        dst[row_b] = u2_to_u64(cur_b);
         return;
     }
 
@@ -292,68 +287,21 @@ __global__ void gun_stage_a_kernel(int source_mode,
             detail::row64_hshc(in_t, hst, hct);
             detail::row64_hshc(in_b, hsb, hcb);
 
-            const uint32_t up_hstx = __shfl_up_sync(mask, hst.x, 1);
-            const uint32_t up_hsty = __shfl_up_sync(mask, hst.y, 1);
-            const uint32_t dn_hstx = __shfl_down_sync(mask, hst.x, 1);
-            const uint32_t dn_hsty = __shfl_down_sync(mask, hst.y, 1);
-            const uint32_t up_hctx = __shfl_up_sync(mask, hct.x, 1);
-            const uint32_t up_hcty = __shfl_up_sync(mask, hct.y, 1);
-            const uint32_t dn_hctx = __shfl_down_sync(mask, hct.x, 1);
-            const uint32_t dn_hcty = __shfl_down_sync(mask, hct.y, 1);
-
-            const uint32_t up_hsbx = __shfl_up_sync(mask, hsb.x, 1);
-            const uint32_t up_hsby = __shfl_up_sync(mask, hsb.y, 1);
-            const uint32_t dn_hsbx = __shfl_down_sync(mask, hsb.x, 1);
-            const uint32_t dn_hsby = __shfl_down_sync(mask, hsb.y, 1);
-            const uint32_t up_hcbx = __shfl_up_sync(mask, hcb.x, 1);
-            const uint32_t up_hcby = __shfl_up_sync(mask, hcb.y, 1);
-            const uint32_t dn_hcbx = __shfl_down_sync(mask, hcb.x, 1);
-            const uint32_t dn_hcby = __shfl_down_sync(mask, hcb.y, 1);
-
-            const uint32_t b0_hsx = __shfl_sync(mask, hsb.x, 0);
-            const uint32_t b0_hsy = __shfl_sync(mask, hsb.y, 0);
-            const uint32_t b0_hcx = __shfl_sync(mask, hcb.x, 0);
-            const uint32_t b0_hcy = __shfl_sync(mask, hcb.y, 0);
-            const uint32_t t31_hsx = __shfl_sync(mask, hst.x, 31);
-            const uint32_t t31_hsy = __shfl_sync(mask, hst.y, 31);
-            const uint32_t t31_hcx = __shfl_sync(mask, hct.x, 31);
-            const uint32_t t31_hcy = __shfl_sync(mask, hct.y, 31);
-
-            const uint2 thsn = (lane == 0u) ? make_uint2(0u, 0u) : make_uint2(up_hstx, up_hsty);
-            const uint2 thcn = (lane == 0u) ? make_uint2(0u, 0u) : make_uint2(up_hctx, up_hcty);
-            const uint2 thss = (lane == 31u) ? make_uint2(b0_hsx, b0_hsy) : make_uint2(dn_hstx, dn_hsty);
-            const uint2 thcs = (lane == 31u) ? make_uint2(b0_hcx, b0_hcy) : make_uint2(dn_hctx, dn_hcty);
-
-            const uint2 bhsn = (lane == 0u) ? make_uint2(t31_hsx, t31_hsy) : make_uint2(up_hsbx, up_hsby);
-            const uint2 bhcn = (lane == 0u) ? make_uint2(t31_hcx, t31_hcy) : make_uint2(up_hcbx, up_hcby);
-            const uint2 bhss = (lane == 31u) ? make_uint2(0u, 0u) : make_uint2(dn_hsbx, dn_hsby);
-            const uint2 bhcs = (lane == 31u) ? make_uint2(0u, 0u) : make_uint2(dn_hcbx, dn_hcby);
-
-            out_t = detail::eval_b3s23_row64_from_hshc(in_t, thsn, hst, thss, thcn, hct, thcs);
-            out_b = detail::eval_b3s23_row64_from_hshc(in_b, bhsn, hsb, bhss, bhcn, hcb, bhcs);
+            uint2 ns = make_uint2(__shfl_up_sync(mask, hsb.x, 1), __shfl_up_sync(mask, hsb.y, 1));
+            uint2 nc = make_uint2(__shfl_up_sync(mask, hcb.x, 1), __shfl_up_sync(mask, hcb.y, 1));
+            uint2 ss = make_uint2(__shfl_down_sync(mask, hst.x, 1), __shfl_down_sync(mask, hst.y, 1));
+            uint2 sc = make_uint2(__shfl_down_sync(mask, hct.x, 1), __shfl_down_sync(mask, hct.y, 1));
+            if (lane == 0u) ns = nc = make_uint2(0u, 0u);
+            if (lane == 31u) ss = sc = make_uint2(0u, 0u);
+            out_t = detail::eval_b3s23_row64_from_hshc(in_t, ns, hst, hsb, nc, hct, hcb);
+            out_b = detail::eval_b3s23_row64_from_hshc(in_b, hst, hsb, ss, hct, hcb, sc);
         } else {
-            const uint32_t up_tx = __shfl_up_sync(mask, in_t.x, 1);
-            const uint32_t up_ty = __shfl_up_sync(mask, in_t.y, 1);
-            const uint32_t dn_tx = __shfl_down_sync(mask, in_t.x, 1);
-            const uint32_t dn_ty = __shfl_down_sync(mask, in_t.y, 1);
-
-            const uint32_t up_bx = __shfl_up_sync(mask, in_b.x, 1);
-            const uint32_t up_by = __shfl_up_sync(mask, in_b.y, 1);
-            const uint32_t dn_bx = __shfl_down_sync(mask, in_b.x, 1);
-            const uint32_t dn_by = __shfl_down_sync(mask, in_b.y, 1);
-
-            const uint32_t b0x = __shfl_sync(mask, in_b.x, 0);
-            const uint32_t b0y = __shfl_sync(mask, in_b.y, 0);
-            const uint32_t t31x = __shfl_sync(mask, in_t.x, 31);
-            const uint32_t t31y = __shfl_sync(mask, in_t.y, 31);
-
-            const uint2 tn = (lane == 0u) ? make_uint2(0u, 0u) : make_uint2(up_tx, up_ty);
-            const uint2 ts = (lane == 31u) ? make_uint2(b0x, b0y) : make_uint2(dn_tx, dn_ty);
-            const uint2 bn = (lane == 0u) ? make_uint2(t31x, t31y) : make_uint2(up_bx, up_by);
-            const uint2 bs = (lane == 31u) ? make_uint2(0u, 0u) : make_uint2(dn_bx, dn_by);
-
-            out_t = detail::eval_rule_row64_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, tn, in_t, ts);
-            out_b = detail::eval_rule_row64_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, bn, in_b, bs);
+            uint2 n = make_uint2(__shfl_up_sync(mask, in_b.x, 1), __shfl_up_sync(mask, in_b.y, 1));
+            uint2 s = make_uint2(__shfl_down_sync(mask, in_t.x, 1), __shfl_down_sync(mask, in_t.y, 1));
+            if (lane == 0u) n = make_uint2(0u, 0u);
+            if (lane == 31u) s = make_uint2(0u, 0u);
+            out_t = detail::eval_rule_row64_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, n, in_t, in_b);
+            out_b = detail::eval_rule_row64_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, in_t, in_b, s);
         }
     };
 
@@ -382,8 +330,8 @@ __global__ void gun_stage_a_kernel(int source_mode,
         }
 
         const bool lane_border =
-            is_border_64_row(static_cast<int>(lane), cur_t, prv_t) ||
-            is_border_64_row(static_cast<int>(lane + 32u), cur_b, prv_b);
+            is_border_64_row(row_t, cur_t, prv_t) ||
+            is_border_64_row(row_b, cur_b, prv_b);
         if (__any_sync(mask, lane_border)) {
             border = true;
             break;
@@ -416,14 +364,14 @@ __global__ void gun_stage_a_kernel(int source_mode,
     }
     slot = __shfl_sync(mask, slot, 0);
     uint64_t* dst = d_promoted_rows + static_cast<size_t>(slot) * 64u;
-    dst[lane] = u2_to_u64(cur_t);
-    dst[lane + 32u] = u2_to_u64(cur_b);
+    dst[row_t] = u2_to_u64(cur_t);
+    dst[row_b] = u2_to_u64(cur_b);
 }
 
 // =============================================================================
 // Stage B Kernel: 128x128 Full-Horizon + Sound Rim Ship Peeling (128 threads/blk)
 // Handles 90%+ of all promoted candidates without ever expanding to 256x256!
-//   - Double-buffered s_plane[2][130][4] (~4.16 KiB static shmem!)
+//   - Double-buffered s_plane[2][130][5] (one padding word for conflict-free row loads)
 //   - Sound Rim Ship Peeling in outer 32-cell rim every 4 gens
 //   - Exact 128-bit grid-hash periodicity check for p <= 64 (64-slot ring)
 //   - Promotes ONLY genuine >128x128 expanders to Stage C (256x256)
@@ -441,11 +389,12 @@ __global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
                                        int* __restrict__ d_c_gen,
                                        uint32_t* __restrict__ d_c_count) {
     extern __shared__ uint32_t s_dyn_regs[];
-    __shared__ uint32_t s_plane[2][130][4];
+    __shared__ uint32_t s_plane[2][130][5];
     __shared__ uint64_t s_w0[4];
     __shared__ uint64_t s_w1[4];
     // Both warps must still be able to read s_w0 when one finishes voting.
     __shared__ uint32_t s_matches[2];
+    __shared__ unsigned s_status[4];
     __shared__ uint64_t s_h0[64];
     __shared__ uint64_t s_h1[64];
     __shared__ MatchedRimShip s_ships[8];
@@ -526,41 +475,23 @@ __global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
             buf ^= 1;
             store_row(buf, y + 1, cur);
         }
-        __syncthreads();
         gen += 2;
-
         const bool row_nz = (cur.x | cur.y | cur.z | cur.w) != 0u;
-        if (!__syncthreads_or(row_nz)) {
-            rejected = true;
-            break;
-        }
+        const bool row_diff = (cur.x != p2.x) || (cur.y != p2.y) ||
+                              (cur.z != p2.z) || (cur.w != p2.w);
+        const bool check_rim = has_ships && ((gen & 3) == 0);
+        const bool rim_row = ((cur.x & 0x0FFFFFF0u) != 0u) ||
+                             ((cur.w & 0x0FFFFFF0u) != 0u) ||
+                             (((y >= 4 && y <= 27) || (y >= 100 && y <= 123)) && row_nz);
+        const auto flags = gun_block_flags(row_nz, is_border_128_row(y, cur, p1), row_diff,
+                                           check_rim && rim_row, s_status);
+        if (!(flags & 1u)) { rejected = true; break; }
+        if (flags & 2u) { border = true; break; }
+        if (!skip_p2_once && !(flags & 4u)) { rejected = true; break; }
+        skip_p2_once = false;
 
-        const bool row_border = is_border_128_row(y, cur, p1);
-        if (__syncthreads_or(row_border)) {
-            border = true;
-            break;
-        }
-
-        if (!skip_p2_once) {
-            const bool row_diff = (cur.x != p2.x) || (cur.y != p2.y) || (cur.z != p2.z) || (cur.w != p2.w);
-            if (!__syncthreads_or(row_diff)) {
-                rejected = true;
-                break;
-            }
-        } else {
-            skip_p2_once = false;
-        }
-
-        // Sound Rim Ship Peeling inside 128x128 every 4 gens when live cells enter outer band:
-        //   cols [4..27] (word 0 & 0x0FFFFFF0) or [100..123] (word 3 & 0x0FFFFFF0) or rows [4..27] / [100..123]
-        if (has_ships && ((gen & 3) == 0)) {
-            const bool rim_row =
-                ((cur.x & 0x0FFFFFF0u) != 0u) ||
-                ((cur.w & 0x0FFFFFF0u) != 0u) ||
-                ((y >= 4 && y <= 27) && row_nz) ||
-                ((y >= 100 && y <= 123) && row_nz);
-
-            if (__syncthreads_or(rim_row)) {
+        if (check_rim) {
+            if (flags & 8u) {
                 const int d5_buf = buf ^ 1;
                 const uint32_t r4[4] = {cur.x, cur.y, cur.z, cur.w};
                 detail::dilate5_row<4>(r4, s_plane[d5_buf][y + 1]);
@@ -594,7 +525,7 @@ __global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
                             int sx0 = 0, sy0 = 0;
                             uint8_t sw = 0, sh = 0;
                             uint32_t srows[6]{};
-                            const int eidx = detail::try_match_isolated_ship6<128, 4>(
+                            const int eidx = detail::try_match_isolated_ship6<128, 4, 5>(
                                 s_plane[buf], c_gun_ships, sx, y, sx0, sy0, sw, sh, srows);
                             if (eidx >= 0) {
                                 const GpuShipEntry& se = c_gun_ships.entries[eidx];
@@ -766,6 +697,7 @@ __global__ void gun_stage_c_256_kernel(const uint32_t* __restrict__ d_c_indices,
     __shared__ uint64_t s_w1[4];
     // Both warps must still be able to read s_w0 when one finishes voting.
     __shared__ uint32_t s_matches[2];
+    __shared__ unsigned s_status[4];
     __shared__ uint64_t s_h0[64];
     __shared__ uint64_t s_h1[64];
     __shared__ MatchedRimShip s_ships[8];
@@ -851,7 +783,6 @@ __global__ void gun_stage_c_256_kernel(const uint32_t* __restrict__ d_c_indices,
 
         step_pair_256(buf, p1_0, p1_1, cur0, cur1);
         buf ^= 1;
-        __syncthreads();
         gen += 2;
 
         uint32_t nz = 0u;
@@ -865,42 +796,25 @@ __global__ void gun_stage_c_256_kernel(const uint32_t* __restrict__ d_c_indices,
             diff |= (cur0[w] ^ p2_0[w]) | (cur1[w] ^ p2_1[w]);
         }
 
-        if (!__syncthreads_or(nz != 0u)) {
-            rejected = true;
-            break;
-        }
-
         const bool lb =
             (((cur0[0] | p1_0[0] | cur1[0] | p1_1[0]) & 0x00000003u) != 0u) ||
             (((cur0[7] | p1_0[7] | cur1[7] | p1_1[7]) & 0xC0000000u) != 0u) ||
             (y0 <= 1 && b0_or != 0u) || (y1 <= 1 && b1_or != 0u) ||
             (y0 >= 254 && b0_or != 0u) || (y1 >= 254 && b1_or != 0u);
-        if (__syncthreads_or(lb)) {
-            border = true;
-            break;
-        }
+        const bool check_rim = has_ships && ((gen & 3) == 0);
+        const bool rim_row =
+            (((cur0[0] | cur1[0]) & 0xFFFFFFF0u) != 0u) ||
+            ((cur0[1] | cur1[1]) != 0u) || ((cur0[6] | cur1[6]) != 0u) ||
+            (((cur0[7] | cur1[7]) & 0x0FFFFFFFu) != 0u) ||
+            ((y0 >= 4 && y0 <= 63) && nz != 0u) || ((y1 >= 192 && y1 <= 251) && nz != 0u);
+        const auto flags = gun_block_flags(nz != 0u, lb, diff != 0u, check_rim && rim_row, s_status);
+        if (!(flags & 1u)) { rejected = true; break; }
+        if (flags & 2u) { border = true; break; }
+        if (!skip_p2_once && !(flags & 4u)) { rejected = true; break; }
+        skip_p2_once = false;
 
-        if (!skip_p2_once) {
-            if (!__syncthreads_or(diff != 0u)) {
-                rejected = true;
-                break;
-            }
-        } else {
-            skip_p2_once = false;
-        }
-
-        // Wide 64-cell Sound Rim Ship Peeling every 4 gens:
-        //   cols [4..63] (words 0, 1) or [192..251] (words 6, 7), or rows [4..63] / [192..251]
-        if (has_ships && ((gen & 3) == 0)) {
-            const bool rim_row =
-                (((cur0[0] | cur1[0]) & 0xFFFFFFF0u) != 0u) ||
-                ((cur0[1] | cur1[1]) != 0u) ||
-                ((cur0[6] | cur1[6]) != 0u) ||
-                (((cur0[7] | cur1[7]) & 0x0FFFFFFFu) != 0u) ||
-                ((y0 >= 4 && y0 <= 63) && (nz != 0u)) ||
-                ((y1 >= 192 && y1 <= 251) && (nz != 0u));
-
-            if (__syncthreads_or(rim_row)) {
+        if (check_rim) {
+            if (flags & 8u) {
                 const int d5_buf = buf ^ 1;
                 detail::dilate5_row<8>(cur0, s_plane[d5_buf][y0 + 1]);
                 detail::dilate5_row<8>(cur1, s_plane[d5_buf][y1 + 1]);
@@ -1084,6 +998,164 @@ __global__ void gun_stage_c_256_kernel(const uint32_t* __restrict__ d_c_indices,
 // Persistent Workspace Pool (Zero cudaMalloc/cudaFree per chunk!)
 // =============================================================================
 
+// For the expensive CPU verification path, batch exact first checkpoints.
+// No candidate decision is made here. If the state ever approaches the
+// finite window edges, the verifier repeats its original unbounded evolution.
+template <GpuRuleTier Tier>
+__global__ void exact_checkpoint_kernel(const detail::DeviceRulePlan* plan,
+                                        const uint64_t* seeds, int steps,
+                                        CudaGunCheckpoint* output) {
+    __shared__ uint32_t plane[2][258][9];
+    __shared__ uint32_t counts[2][4];
+    const int tid=threadIdx.x, y0=2*tid, y1=y0+1, lane=tid&31, warp=tid>>5;
+    const size_t id=blockIdx.x;
+    auto& out=output[id];
+    uint32_t a[8]{}, b[8]{};
+    if (y0>=96 && y0<160) {
+        const uint64_t x=seeds[id*64+y0-96], y=seeds[id*64+y1-96];
+        a[3]=static_cast<uint32_t>(x); a[4]=static_cast<uint32_t>(x>>32);
+        b[3]=static_cast<uint32_t>(y); b[4]=static_cast<uint32_t>(y>>32);
+    }
+    if (tid<8)
+        plane[0][0][tid]=plane[0][257][tid]=plane[1][0][tid]=plane[1][257][tid]=0u;
+    uint32_t initial_pop=0;
+    #pragma unroll
+    for (int w=0;w<8;++w) {
+        plane[0][y0+1][w]=a[w]; plane[0][y1+1][w]=b[w];
+        initial_pop+=__popc(a[w])+__popc(b[w]);
+    }
+    #pragma unroll
+    for (int off=16;off;off>>=1) initial_pop+=__shfl_down_sync(0xffffffffu,initial_pop,off);
+    if (!lane) counts[0][warp]=initial_pop;
+    for (int g=steps+1+tid;g<=256;g+=128) out.population[g]=0;
+    __syncthreads();
+    if (!tid) out.population[0]=counts[0][0]+counts[0][1]+counts[0][2]+counts[0][3];
+    bool touched=false;
+    for (int g=1;g<=steps;++g) {
+        const int dst=g&1, src=dst^1;
+        uint32_t c[8],d[8];
+        detail::eval_rule_row256_tier<Tier>(*plan, nullptr, 128u, tid,
+                                            plane[src][y0], a, b, c);
+        detail::eval_rule_row256_tier<Tier>(*plan, nullptr, 128u, tid,
+                                            a, b, plane[src][y1+2], d);
+        uint32_t pop=0;
+        #pragma unroll
+        for (int w=0;w<8;++w) {
+            a[w]=c[w]; b[w]=d[w];
+            plane[dst][y0+1][w]=a[w]; plane[dst][y1+1][w]=b[w];
+            pop+=__popc(a[w])+__popc(b[w]);
+        }
+        // Keep a one-cell extra margin; conservative fallback is always exact.
+        touched |= ((tid==0 || tid==127) && pop!=0) ||
+                   (((a[0]|b[0])&3u)!=0) || (((a[7]|b[7])&0xc0000000u)!=0);
+        #pragma unroll
+        for (int off=16;off;off>>=1) pop+=__shfl_down_sync(0xffffffffu,pop,off);
+        if (!lane) counts[dst][warp]=pop;
+        __syncthreads();
+        if (!tid) out.population[g]=counts[dst][0]+counts[dst][1]+counts[dst][2]+counts[dst][3];
+    }
+    #pragma unroll
+    for (int w=0;w<8;++w) {out.rows[y0][w]=a[w];out.rows[y1][w]=b[w];}
+    const int any=__syncthreads_or(touched);
+    if (!tid) out.valid=!any;
+}
+
+// Reject only if *every* unbounded phase is known to fail the CPU's
+// fixed-core predicate. Exact equality on the radius-two dilation means all
+// original cells survive and no cell in the exclusion halo is live. The
+// "outside" bit supplies the required strictly larger population.
+template <GpuRuleTier Tier>
+__global__ void fixed_probe_kernel(const detail::DeviceRulePlan* plan,
+                                   const CudaFixedGunCore* seeds,int min_p,int max_p,uint8_t* status) {
+    __shared__ uint4 plane[2][132];
+    __shared__ uint32_t flags[2][4];
+    const int tid=threadIdx.x,lane=tid&31,warp=tid>>5,id=blockIdx.x;
+    const uint4 zero=make_uint4(0,0,0,0);
+    if (tid<2) for (int ph=0;ph<2;++ph) { plane[ph][tid]=zero;plane[ph][130+tid]=zero; }
+    const uint4 core=reinterpret_cast<const uint4*>(seeds+id)[tid];
+    uint4 cur=core;
+    plane[0][2+tid]=cur; __syncthreads();
+    uint32_t col[4]{};
+    for (int y=tid;y<tid+5;++y) {
+        const auto r=plane[0][y]; col[0]|=r.x;col[1]|=r.y;col[2]|=r.z;col[3]|=r.w;
+    }
+    uint32_t mask[4];
+    #pragma unroll
+    for(int w=0;w<4;++w) {
+        const auto c=col[w],l=w?col[w-1]:0u,r=w+1<4?col[w+1]:0u;
+        mask[w]=c|(c<<1)|(c<<2)|(c>>1)|(c>>2)|(l>>31)|(l>>30)|(r<<31)|(r<<30);
+    }
+    const bool seed_edge=(tid<2||tid>=126)&&(cur.x|cur.y|cur.z|cur.w) ||
+                         (cur.x&3u)||(cur.w&0xc0000000u);
+    if (__syncthreads_or(seed_edge)) { if(!tid)status[id]=2; return; }
+    for (int t=1;t<=max_p;++t) {
+        const int p=t&1;
+        auto z=detail::eval_rule_row128_tier<Tier>(*plan,nullptr,128u,tid,
+                     plane[p^1][tid+1],cur,plane[p^1][tid+3]);
+        const uint32_t diff=((z.x^core.x)&mask[0])|((z.y^core.y)&mask[1])|
+                            ((z.z^core.z)&mask[2])|((z.w^core.w)&mask[3]);
+        const uint32_t extra=(z.x&~mask[0])|(z.y&~mask[1])|(z.z&~mask[2])|(z.w&~mask[3]);
+        const bool edge=((tid<2||tid>=126)&&(z.x|z.y|z.z|z.w))||(z.x&3u)||(z.w&0xc0000000u);
+        const auto d=__any_sync(0xffffffffu,diff!=0), ex=__any_sync(0xffffffffu,extra!=0),
+                   ed=__any_sync(0xffffffffu,edge),live=__any_sync(0xffffffffu,(z.x|z.y|z.z|z.w)!=0);
+        if (!lane) flags[p][warp]=(d?1u:0u)|(ex?2u:0u)|(ed?4u:0u)|(live?8u:0u);
+        cur=z;plane[p][tid+2]=cur;__syncthreads();
+        const auto f=flags[p][0]|flags[p][1]|flags[p][2]|flags[p][3];
+        if ((f&4u) || (t>=min_p && (f&3u)==2u)) {
+            if(!tid) status[id]=(f&4u)?2u:1u; return;
+        }
+        if (!(f&8u)) break;
+    }
+    if (!tid) status[id]=0;
+}
+
+// Only promoted cores that were too wide or touched the 128-square border
+// use this second tier. The 2-cell guard makes every returned negative
+// independent of the dead padding outside this square.
+template<GpuRuleTier Tier>
+__global__ void wide_fixed_probe_kernel(const detail::DeviceRulePlan* plan,
+                                        const CudaWideFixedGunCore* seeds,int lo,int hi,uint8_t* status) {
+    __shared__ uint32_t plane[2][260][9]; // odd stride avoids row bank aliasing
+    __shared__ uint32_t flags[2][8];
+    const int y=threadIdx.x, lane=y&31, warp=y>>5, id=blockIdx.x;
+    if(y<8) for (int p=0;p<2;++p)
+        plane[p][0][y]=plane[p][1][y]=plane[p][258][y]=plane[p][259][y]=0u;
+    uint32_t core[8],cur[8],mask[8],cols[8],seedpop=0;
+    #pragma unroll
+    for(int w=0;w<8;++w) {cur[w]=core[w]=seeds[id].rows[y][w];plane[0][y+2][w]=core[w];seedpop|=core[w];}
+    __syncthreads();
+    #pragma unroll
+    for(int w=0;w<8;++w) cols[w]=plane[0][y][w]|plane[0][y+1][w]|cur[w]|plane[0][y+3][w]|plane[0][y+4][w];
+    #pragma unroll
+    for(int w=0;w<8;++w) {
+        const auto c=cols[w],l=w?cols[w-1]:0u,r=w<7?cols[w+1]:0u;
+        mask[w]=c|(c<<1)|(c<<2)|(c>>1)|(c>>2)|(l>>31)|(l>>30)|(r<<31)|(r<<30);
+    }
+    if(__syncthreads_or(((y<2||y>253)&&seedpop)||(cur[0]&3u)||(cur[7]&0xc0000000u))) {
+        if(!y)status[id]=2;return;
+    }
+    for(int t=1;t<=hi;++t) {
+        const int p=t&1;
+        uint32_t z[8];detail::eval_rule_row256_tier<Tier>(*plan,nullptr,256u,y,
+                                   plane[p^1][y+1],cur,plane[p^1][y+3],z);
+        uint32_t diff=0,extra=0,alive=0;
+        #pragma unroll
+        for(int w=0;w<8;++w) {diff|=(z[w]^core[w])&mask[w];extra|=z[w]&~mask[w];
+            alive|=z[w];cur[w]=z[w];plane[p][y+2][w]=z[w];}
+        const bool edge=((y<2||y>253)&&alive)||(z[0]&3u)||(z[7]&0xc0000000u);
+        const int a=__any_sync(0xffffffffu,diff!=0),b=__any_sync(0xffffffffu,extra!=0),
+                  c=__any_sync(0xffffffffu,edge),d=__any_sync(0xffffffffu,alive!=0);
+        if(!lane)flags[p][warp]=(a?1u:0u)|(b?2u:0u)|(c?4u:0u)|(d?8u:0u);
+        __syncthreads();
+        uint32_t f=0;
+        #pragma unroll
+        for(int k=0;k<8;++k)f|=flags[p][k];
+        if((f&4u)||(t>=lo&&(f&3u)==2u)){if(!y)status[id]=(f&4u)?2u:1u;return;}
+        if(!(f&8u))break;
+    }
+    if(!y)status[id]=0;
+}
+
 struct GunCudaWorkspace {
     cudaStream_t stream = nullptr;
     uint8_t* d_prefix = nullptr;
@@ -1243,9 +1315,10 @@ GunPool& gun_pool() {
 struct GunWorkspaceLease {
     GunCudaWorkspace* ws = nullptr;
     bool is_cached = false;
-    GunWorkspaceLease() { ws = gun_pool().acquire(is_cached); }
+    GunPool* owner;
+    explicit GunWorkspaceLease(GunPool& pool=gun_pool()) : owner(&pool) { ws=pool.acquire(is_cached); }
     ~GunWorkspaceLease() {
-        if (ws) gun_pool().release(ws, is_cached);
+        if (ws) owner->release(ws, is_cached);
     }
     GunWorkspaceLease(const GunWorkspaceLease&) = delete;
     GunWorkspaceLease& operator=(const GunWorkspaceLease&) = delete;
@@ -1281,10 +1354,21 @@ bool dispatch_gun_stages(GunCudaWorkspace& ws,
         return false;
     }
 
+    // Stage C input storage is not used until B writes it, after A has
+    // finished on this stream. It has 2048 bytes per candidate; the input
+    // rows require only 512. Reuse the allocation rather than pinning host
+    // memory or growing the footprint for directly generated soups.
+    const uint64_t* init = ws.d_init_rows;
+    if (source_mode == 0) {
+        auto* rows = reinterpret_cast<uint64_t*>(ws.d_c_rows);
+        gun_generate_rows<<<(chunk_n + 127u) / 128u, 128u, 0, ws.stream>>>(
+            ws.d_prefix, prefix_len, base_soup_idx, sym_spec, chunk_n, rows);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        init = rows;
+    }
     const uint32_t blocks_a = (chunk_n + 3u) / 4u;
     gun_stage_a_kernel<Tier><<<blocks_a, 128, dyn_bytes, ws.stream>>>(
-        source_mode, base_soup_idx, ws.d_prefix, prefix_len, sym_spec,
-        prng_seed_hash, width, height, density_pct, ws.d_init_rows,
+        source_mode, base_soup_idx, prng_seed_hash, width, height, density_pct, init,
         chunk_n, screen_gen, max_gen,
         ws.d_hit_flags, ws.d_b_indices, ws.d_b_rows, ws.d_b_gen, ws.d_b_count);
     if (cudaGetLastError() != cudaSuccess) return false;
@@ -1375,6 +1459,97 @@ bool upload_gun_constants(cudaStream_t stream,
 }
 
 }  // namespace
+
+bool exact_gun_checkpoint_cuda(const GpuRulePlan& plan,
+                               const std::vector<std::array<uint64_t,64>>& seeds,
+                               int steps, std::vector<CudaGunCheckpoint>& out) {
+    out.clear();
+    if (seeds.empty() || steps<=0 || steps>256 ||
+        seeds.size()>(128u<<20)/sizeof(CudaGunCheckpoint) || (plan.lut_words[0]&1u)) return false;
+    const auto dp=detail::make_device_plan(plan);
+    if (dp.tier!=GpuRuleTier::B3S23Fast && dp.tier!=GpuRuleTier::IntPatch) return false;
+    GunWorkspaceLease lease;
+    auto& ws=*lease.ws;
+    // Borrow dead staging memory after completion of all three screening kernels.
+    // Keep the rule plan private to this kernel/lease instead of altering a
+    // constant symbol while another CPU worker could be using the GPU.
+    constexpr size_t header=(sizeof(detail::DeviceRulePlan)+511)/512;
+    if (!ws.ensure(std::max<size_t>(header+1, std::min<size_t>(512,seeds.size())*5),1,0)) return false;
+    const size_t batch=std::min(ws.chunk_cap-header,ws.chunk_cap*128*sizeof(uint4)/sizeof(CudaGunCheckpoint));
+    if (!batch) return false;
+    auto* dplan=reinterpret_cast<detail::DeviceRulePlan*>(ws.d_b_rows);
+    uint64_t* din=ws.d_b_rows+header*64;
+    auto* dout=reinterpret_cast<CudaGunCheckpoint*>(ws.d_c_rows);
+    if (cudaMemcpyAsync(dplan,&dp,sizeof(dp),cudaMemcpyHostToDevice,ws.stream)!=cudaSuccess) return false;
+    out.resize(seeds.size());
+    for (size_t off=0;off<seeds.size();off+=batch) {
+        const size_t n=std::min(batch,seeds.size()-off);
+        if (cudaMemcpyAsync(din,seeds[off].data(),n*64*sizeof(uint64_t),cudaMemcpyHostToDevice,ws.stream)!=cudaSuccess) return false;
+        if (dp.tier==GpuRuleTier::B3S23Fast)
+            exact_checkpoint_kernel<GpuRuleTier::B3S23Fast><<<n,128,0,ws.stream>>>(dplan,din,steps,dout);
+        else
+            exact_checkpoint_kernel<GpuRuleTier::IntPatch><<<n,128,0,ws.stream>>>(dplan,din,steps,dout);
+        if (cudaGetLastError()!=cudaSuccess ||
+            cudaMemcpyAsync(out.data()+off,dout,n*sizeof(*dout),cudaMemcpyDeviceToHost,ws.stream)!=cudaSuccess ||
+            cudaStreamSynchronize(ws.stream)!=cudaSuccess) return false;
+    }
+    return true;
+}
+
+int gun_probe_device() {
+    int dev=-1;
+    return cudaGetDevice(&dev)==cudaSuccess ? dev : -1;
+}
+
+template<typename Core>
+static bool dispatch_fixed_core(const GpuRulePlan& plan,const std::vector<Core>& cores,
+                            int min_p,int max_p,std::vector<uint8_t>& result) {
+    result.clear();
+    if (min_p<1 || max_p<min_p || max_p>1024 || (plan.lut_words[0]&1u)) return false;
+    const auto dp=detail::make_device_plan(plan);
+    if (dp.tier!=GpuRuleTier::B3S23Fast && dp.tier!=GpuRuleTier::IntPatch) return false;
+    if (cores.empty()) return true;
+    // Screening and verification can overlap. Never evict the main screen
+    // workspace just to check a compact core, and keep devices separate.
+    const int dev=gun_probe_device();
+    if (dev<0) return false;
+    static std::map<int,GunPool> pools;
+    static std::mutex pools_mu;
+    GunPool* pool;
+    { std::lock_guard<std::mutex> lock(pools_mu); pool=&pools.try_emplace(dev).first->second; }
+    GunWorkspaceLease lease(*pool);
+    auto& ws=*lease.ws;
+    constexpr size_t batch_limit = (sizeof(Core) == sizeof(CudaFixedGunCore)) ? 1024 : 256;
+    const size_t block_n = std::min(cores.size(),batch_limit);
+    constexpr auto plan_n=(sizeof(detail::DeviceRulePlan)+511)/512;
+    if(!ws.ensure(std::max(plan_n,block_n*(sizeof(Core)/(128*sizeof(uint4)))),1,0))return false;
+    auto* dplan=reinterpret_cast<detail::DeviceRulePlan*>(ws.d_b_rows);
+    auto* din=reinterpret_cast<Core*>(ws.d_c_rows);
+    static_assert(sizeof(CudaFixedGunCore)==128*sizeof(uint4) && sizeof(CudaWideFixedGunCore)==4*sizeof(CudaFixedGunCore));
+    if(cudaMemcpyAsync(dplan,&dp,sizeof(dp),cudaMemcpyHostToDevice,ws.stream)!=cudaSuccess)return false;
+    result.resize(cores.size());
+    for(size_t off=0;off<cores.size();off+=block_n) {
+        const size_t n=std::min(block_n,cores.size()-off);
+        if(cudaMemcpyAsync(din,cores.data()+off,n*sizeof(*din),cudaMemcpyHostToDevice,ws.stream)!=cudaSuccess)return false;
+        if constexpr(std::is_same_v<Core,CudaFixedGunCore>) {
+            if(dp.tier==GpuRuleTier::B3S23Fast)fixed_probe_kernel<GpuRuleTier::B3S23Fast><<<n,128,0,ws.stream>>>(dplan,din,min_p,max_p,ws.d_hit_flags);
+            else fixed_probe_kernel<GpuRuleTier::IntPatch><<<n,128,0,ws.stream>>>(dplan,din,min_p,max_p,ws.d_hit_flags);
+        } else {
+            if(dp.tier==GpuRuleTier::B3S23Fast)wide_fixed_probe_kernel<GpuRuleTier::B3S23Fast><<<n,256,0,ws.stream>>>(dplan,din,min_p,max_p,ws.d_hit_flags);
+            else wide_fixed_probe_kernel<GpuRuleTier::IntPatch><<<n,256,0,ws.stream>>>(dplan,din,min_p,max_p,ws.d_hit_flags);
+        }
+        if(cudaGetLastError()!=cudaSuccess || cudaMemcpyAsync(result.data()+off,ws.d_hit_flags,n,cudaMemcpyDeviceToHost,ws.stream)!=cudaSuccess ||
+           cudaStreamSynchronize(ws.stream)!=cudaSuccess)return false;
+    }
+    return true;
+}
+
+bool possible_gun_core_cuda(const GpuRulePlan& p,const std::vector<CudaFixedGunCore>& c,int lo,int hi,std::vector<uint8_t>& o) {
+    return dispatch_fixed_core(p,c,lo,hi,o);
+}
+bool possible_wide_gun_core_cuda(const GpuRulePlan& p,const std::vector<CudaWideFixedGunCore>& c,int lo,int hi,std::vector<uint8_t>& o) {
+    return dispatch_fixed_core(p,c,lo,hi,o);
+}
 
 bool screen_guns_soup_cuda(const GpuRulePlan& plan,
                            const CudaGunSoupRequest& req,
@@ -1474,6 +1649,13 @@ bool screen_guns_soup_cuda(const GpuRulePlan& plan,
     }
 
     return true;
+}
+
+void prepare_gun_reaction_stream() {
+    // Use the calling thread's selected CUDA device. ensure(0,0,0) creates
+    // just the same stream the actual screen would otherwise create later.
+    GunWorkspaceLease lease;
+    (void)lease.ws->ensure(0,0,0);
 }
 
 bool screen_guns_reaction_cuda_ptr(const GpuRulePlan& plan,

@@ -102,6 +102,139 @@ void consider_strips(const uint8_t* strips, int width, int count, std::string& b
     }
 }
 
+// Both directions of a strip have the same internal gaps. Only the
+// leading gap is encoded; the trailing one is dropped. Measure all eight
+// orientations first, then expand only those tied for the shortest text.
+struct StripPlan64 {
+    const uint64_t* columns;  // perpendicular to each five-row strip
+    uint64_t occupied[13];
+    int extent, width, count, length[2];
+    bool backwards;
+};
+
+inline int gap_length64(int n) {
+    if (n < 4) return n != 0;
+    if (n < 40) return 2;
+    return n < 43 ? 3 : 4;
+}
+
+StripPlan64 measure_strips64(const uint64_t* rows, const uint64_t* columns,
+                              int width, int extent, bool backwards) {
+    StripPlan64 plan{};
+    plan.columns = columns;
+    plan.backwards = backwards;
+    plan.extent = extent;
+    plan.width = width;
+    plan.count = (extent + 4) / 5;
+    plan.length[0] = plan.length[1] = plan.count - 1;  // 'z' separators
+    for (int v = 0; v < plan.count; ++v) {
+        const int bottom = backwards ? extent - 5 * v : std::min(extent, 5 * v + 5);
+        const int top = backwards ? std::max(0, bottom - 5) : 5 * v;
+        uint64_t m = 0;
+        for (int y = top; y < bottom; ++y) m |= rows[y];
+        plan.occupied[v] = m;
+        if (!m) continue;
+        const int lo = std::countr_zero(m), hi = 63 - std::countl_zero(m);
+        // Each occupied column costs one character. Every internal zero
+        // run costs one more; lengths 4, 40, 43 cost one extra each.
+        const uint64_t gap = (m << 1) & ~m & ((uint64_t(1) << hi) - 1);
+        const uint64_t z = ~m, z2 = z & (z >> 1), z4 = z2 & (z2 >> 2);
+        int shared = std::popcount(m) + std::popcount(gap) + std::popcount(gap & z4);
+        if (width > 40 && gap) {
+            const uint64_t z8 = z4 & (z4 >> 4), z16 = z8 & (z8 >> 8), z32 = z16 & (z16 >> 16);
+            const uint64_t z40 = z32 & (z8 >> 32), z43 = z40 & (z2 >> 40) & (z >> 42);
+            shared += std::popcount(gap & z40) + std::popcount(gap & z43);
+        }
+        plan.length[0] += shared + gap_length64(lo);
+        plan.length[1] += shared + gap_length64(width - hi - 1);
+    }
+    return plan;
+}
+
+inline char* append_gap64(char* out, int n) {
+    if (n >= 40) {
+        *out++ = 'y'; *out++ = 'z'; n -= 39;
+    }
+    if (n > 3) {
+        *out++ = 'y'; *out++ = kBase36Chars[n - 4];
+    } else if (n) {
+        *out++ = " 0wx"[n];
+    }
+    return out;
+}
+
+constexpr auto reverse5_table() {
+    std::array<uint8_t, 32> a{};
+    for (int i = 0; i < 32; ++i) {
+        for (int k = 0; k < 5; ++k) a[i] |= ((i >> k) & 1) << (4 - k);
+    }
+    return a;
+}
+constexpr auto kReverse5 = reverse5_table();
+
+template <bool Reverse>
+void emit_strips64(const StripPlan64& plan, std::string& best) {
+    char text[13 * (64 + 1)];
+    char* out = text;
+    for (int v = 0; v < plan.count; ++v) {
+        if (v) *out++ = 'z';
+        uint64_t m = plan.occupied[v];
+        int last = Reverse ? plan.width : -1;
+        const int shift = plan.backwards ? plan.extent - 5 * (v + 1) : 5 * v;
+        const int drop = std::max(0, shift), pad = std::max(0, -shift);
+        while (m) {
+            const int x = Reverse ? 63 - std::countl_zero(m) : std::countr_zero(m);
+            out = append_gap64(out, Reverse ? last - x - 1 : x - last - 1);
+            const unsigned symbol = static_cast<unsigned>((plan.columns[x] >> drop) << pad) & 31u;
+            *out++ = kBase36Chars[plan.backwards ? kReverse5[symbol] : symbol];
+            if constexpr (Reverse) m ^= uint64_t(1) << x;
+            else m &= m - 1;
+            last = x;
+        }
+    }
+    const auto n = static_cast<size_t>(out - text);
+    if (n < best.size() || (n == best.size() && std::memcmp(text, best.data(), n) < 0) ||
+        best == "#") best.assign(text, n);
+}
+
+// rows and columns are two transposed views of the same normalized board.
+// A strip's occupied columns are just five rows ORed together. The symbol
+// at x is a five-bit extraction from columns[x]. No byte scatter or 4x
+// orientation buffer is necessary for a compact, fully isotropic object.
+void shortest_strips64(const uint64_t* rows, const uint64_t* cols, int w, int h,
+                       std::string& best) {
+    const StripPlan64 sets[]{measure_strips64(rows, cols, w, h, false),
+                             measure_strips64(rows, cols, w, h, true),
+                             measure_strips64(cols, rows, h, w, false),
+                             measure_strips64(cols, rows, h, w, true)};
+    int best_size = best == "#" ? 13 * (64 + 1) : static_cast<int>(best.size());
+    for (const auto& s : sets) best_size = std::min({best_size, s.length[0], s.length[1]});
+    for (const auto& s : sets) {
+        if (s.length[0] == best_size) emit_strips64<false>(s, best);
+        if (s.length[1] == best_size) emit_strips64<true>(s, best);
+    }
+}
+
+void encode_board64(const uint64_t board[64], std::string& best) {
+    int lo = 0, hi = 63;
+    while (lo <= hi && !board[lo]) ++lo;
+    if (lo > hi) {
+        if (best == "#" || best.size() > 1 || best[0] > '0') best = "0";
+        return;
+    }
+    while (!board[hi]) --hi;
+    uint64_t used = 0;
+    for (int y = lo; y <= hi; ++y) used |= board[y];
+    const auto left = std::countr_zero(used);
+    const int w = 64 - std::countl_zero(used) - left, h = hi - lo + 1;
+    uint64_t rows[64], cols[64]{};
+    for (int y = 0; y < h; ++y) {
+        const uint64_t r = rows[y] = board[y + lo] >> left;
+        for (uint64_t m = r; m; m &= m - 1) cols[std::countr_zero(m)] |= uint64_t(1) << y;
+    }
+    shortest_strips64(rows, cols, w, h, best);
+}
+
 // Most isolated components fit in one tile. Cache both coordinate
 // contributions, independent of the rule and of the allowed transforms.
 struct CoordinateHashes {
@@ -252,6 +385,16 @@ std::optional<std::string> short_cycle(const Pattern2D& obj, const CompiledRule&
     for (int t = 1; t <= std::min(limit, max_steps); ++t) {
         rule.step_64x64(boards[t - 1], boards[t]);
         if (std::memcmp(boards[t], boards[0], sizeof(boards[0])) == 0) {
+            if (allowed_d8_mask(rule.spec().sym) == 0xff) {
+                std::string best = "#";
+                for (int phase = 0; phase < t; ++phase) encode_board64(boards[phase], best);
+                if (t == 1) {
+                    uint32_t pop = 0;
+                    for (uint64_t r : boards[0]) pop += std::popcount(r);
+                    return "xs" + std::to_string(pop) + "_" + best;
+                }
+                return periodic_code(t, false, best);
+            }
             Pattern2D p;
             p.cells.reserve(obj.cells.size());
             std::string best = "#";
@@ -304,6 +447,18 @@ std::string encode_wechsler(const Pattern2D& pat, const RuleSymmetry& sym) {
 
     const int w = static_cast<int>(width), h = static_cast<int>(height);
     const int nx = (w + 4) / 5, ny = (h + 4) / 5;
+    const auto mask = allowed_d8_mask(sym);
+    if (w <= 64 && h <= 64 && mask == 0xff) {
+        uint64_t rows[64]{}, cols[64]{};
+        for (auto [px, py] : pat.cells) {
+            const int x = px - min_x, y = py - min_y;
+            rows[y] |= uint64_t(1) << x;
+            cols[x] |= uint64_t(1) << y;
+        }
+        std::string best = "#";
+        shortest_strips64(rows, cols, w, h, best);
+        return best;
+    }
     const int size = 2 * (w * ny + h * nx);
     uint8_t small[4 * 64 * 13];
     std::vector<uint8_t> large;
@@ -322,7 +477,6 @@ std::string encode_wechsler(const Pattern2D& pat, const RuleSymmetry& sym) {
         right[(rx / 5) * h + y] |= 1u << (rx % 5);
     }
 
-    const uint8_t mask = allowed_d8_mask(sym);
     std::string best = "#";
     if (mask & (1u << 0)) consider_strips<false>(top, w, ny, best);
     if (mask & (1u << 1)) consider_strips<true>(top, w, ny, best);

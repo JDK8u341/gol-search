@@ -9,12 +9,16 @@
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
+#include <coroutine>
+#include <exception>
 #include <future>
 #include <limits>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -212,6 +216,26 @@ struct CellSet {
 };
 
 std::vector<std::pair<int64_t, int64_t>> build_halo2_minus_core(const CellSet& c0) {
+    // Compact cores fit with their two-cell halo in one word. Construct
+    // the exact Moore-radius-2 dilation by rows, avoiding 25 hash probes
+    // and insertions per cell. Wide or very tall inputs retain the original path.
+    const int64_t w = c0.max_x - c0.min_x + 1, h = c0.max_y - c0.min_y + 1;
+    if (!c0.empty() && w <= 60 && h <= 1024) {
+        std::vector<uint64_t> rows(static_cast<size_t>(h)+4,0);
+        for (const auto& [x,y]:c0.sorted_cells) {
+            rows[static_cast<size_t>(y-c0.min_y)+2] |= 1ULL << (x-c0.min_x+2);
+        }
+        std::vector<std::pair<int64_t,int64_t>> out;
+        out.reserve(c0.size()*4);
+        for(size_t y=0;y<rows.size();++y) {
+            uint64_t r=0;
+            for(size_t i=y>=2?y-2:0;i<rows.size()&&i<=y+2;++i)r|=rows[i];
+            r=(r|(r<<1)|(r>>1)|(r<<2)|(r>>2))&~rows[y];
+            while(r){const int bit=std::countr_zero(r);r&=r-1;
+                out.emplace_back(c0.min_x+bit-2,c0.min_y+static_cast<int64_t>(y)-2);}
+        }
+        return out;
+    }
     std::unordered_set<uint64_t> halo;
     halo.reserve(c0.size() * 25 + 1);
     for (const auto& [cx, cy] : c0.sorted_cells) {
@@ -244,6 +268,113 @@ bool check_grid_core_and_halo(const SparseTileGrid& grid,
     }
     return true;
 }
+
+// Reuse fixed core/halo row masks throughout the mathematical verifier.
+// The last missing core row is tested first on subsequent generations.
+struct PreparedCoreCheck {
+    struct Row { int32_t tx,ty; uint32_t y,mask; };
+    std::vector<Row> core,halo;
+    size_t missing=0,core_size=0;
+    static std::vector<Row> pack(const std::vector<std::pair<int64_t,int64_t>>& cells) {
+        std::vector<Row> rows;rows.reserve(cells.size());
+        for(const auto& [x,y]:cells)
+            rows.push_back({static_cast<int32_t>(x>>5),static_cast<int32_t>(y>>5),
+                            static_cast<uint32_t>(y)&31u,1u<<(static_cast<uint32_t>(x)&31u)});
+        auto less=[](const Row& a,const Row& b){
+            if(a.tx!=b.tx)return a.tx<b.tx;
+            if(a.ty!=b.ty)return a.ty<b.ty;
+            return a.y<b.y;
+        };
+        std::sort(rows.begin(),rows.end(),less);
+        size_t n=0;
+        for(const auto r:rows) {
+            if(n&&!less(rows[n-1],r))rows[n-1].mask|=r.mask;
+            else rows[n++]=r;
+        }
+        rows.resize(n);
+        return rows;
+    }
+    PreparedCoreCheck(const CellSet& c0,const std::vector<std::pair<int64_t,int64_t>>& halo2)
+        :core(pack(c0.sorted_cells)),halo(pack(halo2)),core_size(c0.size()) {}
+    bool check(const SparseTileGrid& g) {
+        if(g.population()<core_size)return false;
+        const auto& tiles=g.tiles();
+        const int phase=static_cast<int>(g.generation()&1u);
+        const Row& a=core[missing];
+        int32_t idx=g.find_tile_index(a.tx,a.ty),tx=a.tx,ty=a.ty;
+        if(idx<0 || (tiles[static_cast<uint32_t>(idx)].phase_rows[phase][a.y]&a.mask)!=a.mask)return false;
+        for(size_t i=0;i<core.size();++i) {
+            const auto& r=core[i];
+            if(r.tx!=tx||r.ty!=ty){tx=r.tx;ty=r.ty;idx=g.find_tile_index(tx,ty);}
+            if(idx<0 || (tiles[static_cast<uint32_t>(idx)].phase_rows[phase][r.y]&r.mask)!=r.mask){missing=i;return false;}
+        }
+        for(const auto& r:halo){
+            if(r.tx!=tx||r.ty!=ty){tx=r.tx;ty=r.ty;idx=g.find_tile_index(tx,ty);}
+            if(idx>=0 && (tiles[static_cast<uint32_t>(idx)].phase_rows[phase][r.y]&r.mask)!=0)return false;
+        }
+        return true;
+    }
+};
+
+// The inert-bystander test ultimately queries a radius-two neighborhood
+// of each *initial* cell. All other changed cells are irrelevant to it.
+// Observe exactly the union of these neighborhoods, using row masks rather
+// than materializing every generation's complete cell set and hash halo.
+struct Radius2Activity {
+    using Row=PreparedCoreCheck::Row;
+    std::vector<Row> watch;
+    std::vector<uint32_t> prev,changed;
+
+    static bool less(const Row& a,const Row& b) {
+        if(a.tx!=b.tx)return a.tx<b.tx;
+        if(a.ty!=b.ty)return a.ty<b.ty;
+        return a.y<b.y;
+    }
+    Radius2Activity(const Pattern2D& p,const CompiledRule& compiled,int period) {
+        const auto base=CellSet::from_pattern(p);
+        auto halo=build_halo2_minus_core(base);
+        halo.insert(halo.end(),base.sorted_cells.begin(),base.sorted_cells.end());
+        watch=PreparedCoreCheck::pack(halo);
+        prev.resize(watch.size(),0);
+        changed.resize(watch.size(),0);
+        SparseTileGrid g(&compiled);
+        g.load_pattern(p,0,0);
+        auto capture=[&](bool initial){
+            const auto& tiles=g.tiles();
+            const int phase=static_cast<int>(g.generation()&1u);
+            int32_t tx=0,ty=0,idx=-1;
+            bool first=true;
+            for(size_t i=0;i<watch.size();++i) {
+                const auto& r=watch[i];
+                if(first||tx!=r.tx||ty!=r.ty){tx=r.tx;ty=r.ty;idx=g.find_tile_index(tx,ty);first=false;}
+                uint32_t now=idx<0?0u:(tiles[static_cast<uint32_t>(idx)].phase_rows[phase][r.y]&r.mask);
+                if(!initial)changed[i]|=now^prev[i];
+                prev[i]=now;
+            }
+        };
+        capture(true);
+        for(int t=1;t<=period;++t){g.step(1);capture(false);}
+    }
+    bool touches(int64_t x,int64_t y) const {
+        const int64_t xmin=x-2,xmax=x+2;
+        const int32_t first_tx=static_cast<int32_t>(xmin>>5),last_tx=static_cast<int32_t>(xmax>>5);
+        for(int dy=-2;dy<=2;++dy){
+            const int64_t yy=y+dy;
+            const auto ty=static_cast<int32_t>(yy>>5);
+            const auto ry=static_cast<uint32_t>(yy)&31u;
+            for(int64_t tx=first_tx;tx<=last_tx;++tx) {
+                const Row key{static_cast<int32_t>(tx),ty,ry,0};
+                auto it=std::lower_bound(watch.begin(),watch.end(),key,less);
+                if(it==watch.end()||less(key,*it))continue;
+                const unsigned lo=tx==first_tx?(static_cast<uint32_t>(xmin)&31u):0u;
+                const unsigned hi=tx==last_tx?(static_cast<uint32_t>(xmax)&31u):31u;
+                const uint32_t mask=(0xffffffffu<<lo)&(0xffffffffu>>(31u-hi));
+                if(changed[static_cast<size_t>(it-watch.begin())]&mask)return true;
+            }
+        }
+        return false;
+    }
+};
 
 struct PureShipInfo {
     bool valid = false;
@@ -348,12 +479,16 @@ bool verify_gun_with_options(const Pattern2D& pat,
     if (c0.empty()) return false;
 
     const std::vector<std::pair<int64_t, int64_t>> halo2_only = build_halo2_minus_core(c0);
+    PreparedCoreCheck prepared(c0,halo2_only);
     const int search_max_p = (expected_period > 0) ? expected_period : std::max(1, max_period);
     if (search_max_p <= 0) return false;
 
     std::vector<uint8_t> ok_1(static_cast<size_t>(search_max_p) + 1, 0);
     std::vector<uint8_t> ok_2_init(static_cast<size_t>(search_max_p) + 1, 0);
     std::vector<int> cand_periods;
+    // The fixed-period caller has only one candidate. Reuse the exact
+    // snapshots from the mandatory minimality/clearance simulation.
+    std::array<CellSet, 3> fixed_snapshots;
 
     SparseTileGrid sim2(&compiled);
     for (const auto& [x, y] : c0.sorted_cells) {
@@ -363,13 +498,20 @@ bool verify_gun_with_options(const Pattern2D& pat,
     for (int t = 1; t <= search_max_p; ++t) {
         sim2.step(1);
         if (sim2.population() == 0) return false;
-        const bool has_core = check_grid_core_and_halo(sim2, c0, halo2_only, false);
+        // With a fixed period P, a non-emitting phase cannot be an
+        // ok_1 candidate; its ok_2 predicate matters only as the double
+        // of an already-qualified earlier phase. Keep the unrestricted
+        // verifier unchanged, since it also reads triples of many periods.
+        const bool needed = expected_period == 0 || sim2.population() > c0.size() ||
+                            ((t & 1) == 0 && ok_1[static_cast<size_t>(t/2)]);
+        const bool has_core = needed && prepared.check(sim2);
         if (has_core) {
             ok_2_init[static_cast<size_t>(t)] = 1;
             if (sim2.population() > c0.size()) {
                 ok_1[static_cast<size_t>(t)] = 1;
                 if (expected_period == 0 || t == expected_period) {
                     cand_periods.push_back(t);
+                    if (expected_period > 0) fixed_snapshots[0] = CellSet::from_grid(sim2);
                 }
             }
         }
@@ -389,8 +531,18 @@ bool verify_gun_with_options(const Pattern2D& pat,
             sim2.step(1);
             ++cur_t;
             if (sim2.population() == 0) return false;
-            if (check_grid_core_and_halo(sim2, c0, halo2_only, false)) {
+            const bool needed = expected_period == 0 ||
+                static_cast<int64_t>(cur_t) == 2LL * expected_period ||
+                static_cast<int64_t>(cur_t) == 3LL * expected_period ||
+                ((cur_t & 1) == 0 && cur_t/2 < expected_period && ok_1[static_cast<size_t>(cur_t/2)]);
+            if (needed && prepared.check(sim2)) {
                 ok_2[static_cast<size_t>(cur_t)] = 1;
+                if (expected_period > 0) {
+                    if (static_cast<int64_t>(cur_t) == 2LL * expected_period)
+                        fixed_snapshots[1] = CellSet::from_grid(sim2);
+                    else if (static_cast<int64_t>(cur_t) == 3LL * expected_period)
+                        fixed_snapshots[2] = CellSet::from_grid(sim2);
+                }
             }
         }
         return true;
@@ -427,16 +579,23 @@ bool verify_gun_with_options(const Pattern2D& pat,
             continue;
         }
 
-        SparseTileGrid g_exact(&compiled);
-        for (const auto& [x, y] : c0.sorted_cells) {
-            g_exact.set_cell(x, y, true);
+        CellSet g1, g2, g3;
+        if (expected_period > 0) {
+            g1 = std::move(fixed_snapshots[0]);
+            g2 = std::move(fixed_snapshots[1]);
+            g3 = std::move(fixed_snapshots[2]);
+        } else {
+            SparseTileGrid g_exact(&compiled);
+            for (const auto& [x, y] : c0.sorted_cells) {
+                g_exact.set_cell(x, y, true);
+            }
+            g_exact.step(Pg);
+            g1 = CellSet::from_grid(g_exact);
+            g_exact.step(Pg);
+            g2 = CellSet::from_grid(g_exact);
+            g_exact.step(Pg);
+            g3 = CellSet::from_grid(g_exact);
         }
-        g_exact.step(Pg);
-        CellSet g1 = CellSet::from_grid(g_exact);
-        g_exact.step(Pg);
-        CellSet g2 = CellSet::from_grid(g_exact);
-        g_exact.step(Pg);
-        CellSet g3 = CellSet::from_grid(g_exact);
 
         auto subtract_c0 = [&](const CellSet& g) -> CellSet {
             Pattern2D p;
@@ -898,17 +1057,51 @@ struct ShipMotion {
 };
 using MotionCache = std::unordered_map<uint64_t, ShipMotion>;
 
-bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
+// A routine stops only at its own exact necessary-condition probe. Each
+// suspended Pattern2D belongs to its coroutine frame; the scheduler either
+// supplies a proven negative for that pattern or runs the unchanged verifier.
+struct GunProbeContinuation {
+    struct promise_type;
+    using H=std::coroutine_handle<promise_type>;
+    H h;
+    explicit GunProbeContinuation(H h) : h(h) {}
+    GunProbeContinuation(GunProbeContinuation&& rhs) noexcept : h(std::exchange(rhs.h,{})) {}
+    GunProbeContinuation(const GunProbeContinuation&)=delete;
+    ~GunProbeContinuation(){if(h)h.destroy();}
+    struct promise_type {
+        const Pattern2D* query=nullptr;
+        bool skip=false,result=false;
+        std::exception_ptr exception;
+        GunProbeContinuation get_return_object(){return GunProbeContinuation(H::from_promise(*this));}
+        std::suspend_always initial_suspend() noexcept{return {};}
+        std::suspend_always final_suspend() noexcept{return {};}
+        void unhandled_exception(){exception=std::current_exception();}
+        void return_value(bool r){result=r;}
+        struct Decision {
+            promise_type& p;
+            bool await_ready() const noexcept{return false;}
+            void await_suspend(H) const noexcept{}
+            bool await_resume() const noexcept{return p.skip;}
+        };
+        Decision yield_value(const Pattern2D& c) noexcept {query=&c;skip=false;return {*this};}
+    };
+    void resume(){h.resume();}
+    bool done() const{return h.done();}
+    bool result() const{if(h.promise().exception)std::rethrow_exception(h.promise().exception);return h.promise().result;}
+};
+
+GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
                             uint64_t source_index,
                             const GunConfig& cfg,
                             const RuleSpec& rule,
                             const CompiledRule& compiled,
                             const char* backend_name,
                             std::chrono::steady_clock::time_point t_start,
-                            MotionCache& motions, GunRecord& out_record) {
+                            MotionCache& motions, GunRecord& out_record,
+                            const cuda::CudaGunCheckpoint* checkpoint = nullptr) {
     SparseTileGrid sim(&compiled);
     sim.load_64x64(init_rows.data());
-    if (sim.population() == 0) return false;
+    if (sim.population() == 0) co_return false;
 
     const int min_p = std::max(1, cfg.min_period);
     const int max_p = std::max(min_p, cfg.max_period);
@@ -1037,42 +1230,7 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
         std::vector<MooreComponent> comps = extract_moore_components(core_pat);
         if (comps.size() <= 1) return;
 
-        // Find active bounding box over one cycle [0..pg]
-        SparseTileGrid g(&compiled);
-        g.load_pattern(core_pat, 0, 0);
-        std::unordered_set<uint64_t> prev_keys;
-        for (const auto& c : core_pat.cells) prev_keys.insert(pack_xy64(c.first, c.second));
-
-        std::unordered_set<uint64_t> active_halo;
-        for (int t = 1; t <= pg; ++t) {
-            g.step(1);
-            int64_t gx = 0, gy = 0;
-            Pattern2D pt = g.to_pattern(&gx, &gy);
-            std::unordered_set<uint64_t> cur_keys;
-            cur_keys.reserve(pt.cells.size() * 2 + 1);
-            for (const auto& c : pt.cells) {
-                const uint64_t pk = pack_xy64(gx + c.first, gy + c.second);
-                cur_keys.insert(pk);
-                if (prev_keys.find(pk) == prev_keys.end()) {
-                    for (int dy = -2; dy <= 2; ++dy) {
-                        for (int dx = -2; dx <= 2; ++dx) {
-                            active_halo.insert(pack_xy64(gx + c.first + dx, gy + c.second + dy));
-                        }
-                    }
-                }
-            }
-            for (uint64_t pk : prev_keys) {
-                if (cur_keys.find(pk) == cur_keys.end()) {
-                    auto [px, py] = unpack_xy64(pk);
-                    for (int dy = -2; dy <= 2; ++dy) {
-                        for (int dx = -2; dx <= 2; ++dx) {
-                            active_halo.insert(pack_xy64(px + dx, py + dy));
-                        }
-                    }
-                }
-            }
-            prev_keys.swap(cur_keys);
-        }
+        const Radius2Activity activity(core_pat,compiled,pg);
 
         // Keep only components that touch active_halo
         Pattern2D trimmed;
@@ -1082,7 +1240,7 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
         for (const auto& mc : comps) {
             bool touches = false;
             for (const auto& c : mc.pattern.cells) {
-                if (active_halo.find(pack_xy64(mc.min_x + c.first, mc.min_y + c.second)) != active_halo.end()) {
+                if (activity.touches(mc.min_x + c.first, mc.min_y + c.second)) {
                     touches = true;
                     break;
                 }
@@ -1198,6 +1356,7 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
         size_t missing = 0, later_missing = 0;
         CellSet base;
         std::vector<std::pair<int64_t, int64_t>> halo;
+        unsigned dormant_miss_streak = 0;
         for (int64_t t = 1; t <= max_p || (later && later->excluded && t - delay <= max_p); ++t) {
             probe.step();
             const uint64_t pop = probe.population();
@@ -1211,7 +1370,21 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
                     later->excluded = false;
                 }
             }
-            if (t > max_p || t < min_p || pop <= core_pop || !contains(core, missing, 0, 0)) continue;
+            if (t > max_p || t < min_p) continue;
+            const bool possible = pop > core_pop && contains(core, missing, 0, 0);
+            // With no active tiles the two phase bitmaps cannot change.
+            // If neither consecutive phase can contain a candidate, no
+            // future phase can. A deferred later core is independently
+            // probed unless its own trajectory exclusion was completed.
+            if (probe.active_tile_count() == 0 && !possible) {
+                if (++dormant_miss_streak == 2) {
+                    if (later) later->excluded = false;
+                    return false;
+                }
+            } else {
+                dormant_miss_streak = 0;
+            }
+            if (!possible) continue;
             if (base.empty()) {
                 base = CellSet::from_pattern(core);
                 halo = build_halo2_minus_core(base);
@@ -1227,6 +1400,22 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
     std::vector<uint64_t> pop_hist;
     pop_hist.reserve(static_cast<size_t>(max_gen) + 1u);
     pop_hist.push_back(sim.population());
+
+    // Eligible calls have max_p >= first checkpoint and no wall deadline.
+    // Thus the original settled-population test (needs max_p+64 samples)
+    // cannot have fired yet. B0 rules are rejected, so a nonempty snapshot
+    // also proves the trajectory never went through the empty state.
+    if (checkpoint && checkpoint->valid) {
+        const int first=checkpoints.front();
+        if (!checkpoint->population[first]) co_return false;
+        sim.clear();
+        for (int y=0;y<256;++y) for (int w=0;w<8;++w) {
+            for (uint32_t bits=checkpoint->rows[y][w];bits;bits&=bits-1)
+                sim.set_cell(32*w+std::countr_zero(bits)-96,y-96,true);
+        }
+        pop_hist.insert(pop_hist.end(), checkpoint->population+1,checkpoint->population+first+1);
+        cur_g=first;
+    }
 
     auto is_pop_settled = [&]() -> bool {
         if (pop_hist.size() < hist_len) return false;
@@ -1250,17 +1439,17 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
             sim.step(1);
             ++cur_g;
             const uint64_t p = sim.population();
-            if (p == 0) return false;
+            if (p == 0) co_return false;
             pop_hist.push_back(p);
             if ((cur_g & 63) == 0) {
                 if (cfg.max_time_sec > 0.0) {
                     const double el = std::chrono::duration<double>(
                                           std::chrono::steady_clock::now() - t_start)
                                           .count();
-                    if (el >= cfg.max_time_sec) return false;
+                    if (el >= cfg.max_time_sec) co_return false;
                 }
                 if (cur_g < cp && is_pop_settled()) {
-                    return false;
+                    co_return false;
                 }
             }
         }
@@ -1269,7 +1458,7 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
         int64_t ox = 0, oy = 0;
         bool had_ships = false;
         if (!strip_outward_ships(sim, base_core, ox, oy, had_ships) || !had_ships) {
-            if (is_pop_settled()) return false;
+            if (is_pop_settled()) co_return false;
             continue;
         }
 
@@ -1277,14 +1466,14 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
         const bool has_later = max_gen - cur_g >= delay;
         // Preserve time-limited searches' original checkpoint order.
         const bool defer_probe = has_later && cfg.max_time_sec <= 0.0;
-        if (!defer_probe && probe_core(base_core, first_gen)) return true;
+        if (!defer_probe && !(co_yield base_core) && probe_core(base_core, first_gen)) co_return true;
 
         if (has_later) {
             for (int i = 0; i < delay; ++i) {
                 sim.step();
                 ++cur_g;
                 const uint64_t p = sim.population();
-                if (!p) return defer_probe && probe_core(base_core, first_gen);
+                if (!p) co_return defer_probe && !(co_yield base_core) && probe_core(base_core, first_gen);
                 pop_hist.push_back(p);
             }
             Pattern2D base2;
@@ -1292,16 +1481,26 @@ bool extract_and_verify_gun(const std::array<uint64_t, 64>& init_rows,
             bool had_ships2 = false;
             const bool check2 = strip_outward_ships(sim, base2, ox2, oy2, had_ships2) && had_ships2;
             LaterCore later{base2, ox2 - ox, oy2 - oy};
-            if (defer_probe && probe_core(base_core, first_gen, check2 ? &later : nullptr)) return true;
-            if (check2 && !later.excluded && probe_core(base2, cur_g)) return true;
+            if (defer_probe && !(co_yield base_core) && probe_core(base_core, first_gen, check2 ? &later : nullptr)) co_return true;
+            if (check2 && !later.excluded && !(co_yield base2) && probe_core(base2, cur_g)) co_return true;
         }
-        if (is_pop_settled()) return false;
+        if (is_pop_settled()) co_return false;
     }
 
-    return false;
+    co_return false;
 }
 
 // =============================================================================
+bool extract_and_verify_gun(const std::array<uint64_t,64>& input,uint64_t index,
+                            const GunConfig& cfg,const RuleSpec& rule,const CompiledRule& cr,
+                            const char* backend,std::chrono::steady_clock::time_point start,
+                            MotionCache& motions,GunRecord& record,
+                            const cuda::CudaGunCheckpoint* checkpoint=nullptr) {
+    auto task=make_gun_probe(input,index,cfg,rule,cr,backend,start,motions,record,checkpoint);
+    while(!task.done()) task.resume();  // No certificate: exact original path.
+    return task.result();
+}
+
 // Reaction Mode Helpers: Multi-RLE Parsing, Rule-Filtered Catalog, Symmetry
 // =============================================================================
 
@@ -1517,50 +1716,6 @@ inline bool is_valid_reaction_sym(const std::string& sym) {
             sym == "C2_1" || sym == "C2_2" || sym == "C2_4");
 }
 
-void apply_reaction_symmetry(const std::string& sym,
-                             const std::array<uint64_t, 64>& src,
-                             std::array<uint64_t, 64>& dst) {
-    dst = src;
-    if (sym == "C1") return;
-
-    auto rev64 = [](uint64_t v) -> uint64_t {
-        v = ((v & 0x5555555555555555ULL) << 1) | ((v >> 1) & 0x5555555555555555ULL);
-        v = ((v & 0x3333333333333333ULL) << 2) | ((v >> 2) & 0x3333333333333333ULL);
-        v = ((v & 0x0F0F0F0F0F0F0F0FULL) << 4) | ((v >> 4) & 0x0F0F0F0F0F0F0F0FULL);
-        v = ((v & 0x00FF00FF00FF00FFULL) << 8) | ((v >> 8) & 0x00FF00FF00FF00FFULL);
-        v = ((v & 0x0000FFFF0000FFFFULL) << 16) | ((v >> 16) & 0x0000FFFF0000FFFFULL);
-        return (v << 32) | (v >> 32);
-    };
-
-    if (sym == "D2_+1") {
-        // Mirror around y = 31 (y <-> 62 - y)
-        for (int y = 0; y <= 62; ++y) {
-            dst[static_cast<size_t>(62 - y)] |= src[static_cast<size_t>(y)];
-        }
-    } else if (sym == "D2_+2") {
-        // Mirror around y = 31.5 (y <-> 63 - y)
-        for (int y = 0; y < 64; ++y) {
-            dst[static_cast<size_t>(63 - y)] |= src[static_cast<size_t>(y)];
-        }
-    } else if (sym == "C2_4") {
-        // 180-deg around (31.5, 31.5)
-        for (int y = 0; y < 64; ++y) {
-            dst[static_cast<size_t>(63 - y)] |= rev64(src[static_cast<size_t>(y)]);
-        }
-    } else if (sym == "C2_2") {
-        // 180-deg around (31.5, 31)
-        for (int y = 0; y <= 62; ++y) {
-            dst[static_cast<size_t>(62 - y)] |= rev64(src[static_cast<size_t>(y)]);
-        }
-    } else if (sym == "C2_1") {
-        // 180-deg around (31, 31): x <-> 62 - x, y <-> 62 - y
-        for (int y = 0; y <= 62; ++y) {
-            const uint64_t r = rev64(src[static_cast<size_t>(y)]) >> 1;
-            dst[static_cast<size_t>(62 - y)] |= r;
-        }
-    }
-}
-
 uint64_t hash_64x64(const std::array<uint64_t, 64>& rows) {
     uint64_t h = 0x9e3779b97f4a7c15ULL;
     for (int y = 0; y < 64; ++y) {
@@ -1583,16 +1738,20 @@ std::vector<std::array<uint64_t, 64>> build_reaction_seeds(const GunConfig& cfg,
     if (catalog.empty()) return {};
 
     struct RawCand {
-        int tier = 0;
-        int t_hit = 0;
-        int cat_pop = 0;
-        int cat_idx = 0;
-        int dy = 0;
-        int dx = 0;
-        std::array<uint64_t, 64> seed{};
+        int tier, t_hit, cat_pop, cat_idx, dy, dx;
+        size_t seed_index;
     };
     std::vector<RawCand> raw_cands;
+    std::vector<std::array<uint64_t, 64>> unsorted;
     std::unordered_set<uint64_t> seen_hashes;
+
+    // Source coordinates lie in [3,59]. All supported reflections therefore
+    // stay in the original allowed [2,61] box, including odd symmetry axes.
+    const bool paired = cfg.symmetry != "C1";
+    const bool turn = cfg.symmetry.rfind("C2_", 0) == 0;
+    const int x_axis = cfg.symmetry == "C2_1" ? 62 : 63;
+    const int y_axis = (cfg.symmetry == "D2_+1" || cfg.symmetry == "C2_1" ||
+                        cfg.symmetry == "C2_2") ? 62 : 63;
 
     const int traj_max = std::min(std::max(cfg.screen_gen, 64), 256);
 
@@ -1638,70 +1797,63 @@ std::vector<std::array<uint64_t, 64>> build_reaction_seeds(const GunConfig& cfg,
         std::array<uint64_t, 64> halo2_union{};
         dilate_64x64(halo_union, halo2_union);
 
+        // Earliest t for which a 1-neighbourhood around (x,y) intersects
+        // halo_traj[t] *in rows 2..61*. Dilation is symmetric: clip those rows
+        // before dilating, then fill each grid entry only on its first visit.
+        constexpr uint16_t never = std::numeric_limits<uint16_t>::max();
+        std::array<std::array<uint16_t,64>,64> first;
+        for (auto& line : first) line.fill(never);
+        std::array<uint64_t,64> seen{};
+        for (int t = 0; t <= valid_gens; ++t) {
+            auto middle = halo_traj[t];
+            middle[0] = middle[1] = middle[62] = middle[63] = 0;
+            std::array<uint64_t,64> eligible;
+            dilate_64x64(middle, eligible);
+            for (int y = 0; y < 64; ++y) {
+                for (uint64_t bits = eligible[y] & ~seen[y]; bits; bits &= bits - 1) {
+                    first[y][std::countr_zero(bits)] = static_cast<uint16_t>(t);
+                }
+                seen[y] |= eligible[y];
+            }
+        }
+
         for (size_t ci = 0; ci < catalog.size(); ++ci) {
             const Pattern2D& cat = catalog[ci].pat;
             const int ctier = catalog[ci].tier;
             const int cpop = static_cast<int>(cat.cells.size());
             const bool is_small_cluster = (ctier == 1);
 
+            const auto& forbidden = is_small_cluster ? base : halo_traj[0];
+            const auto& touching = is_small_cluster ? halo2_union : halo_union;
             for (int dy = 3; dy <= 60 - cat.height; ++dy) {
                 for (int dx = 3; dx <= 60 - cat.width; ++dx) {
-                    std::array<uint64_t, 64> c_rows{};
+                    bool bad = false, touches_union = false;
+                    uint16_t t_hit = never;
+                    auto inspect = [&](int x, int y) {
+                        const uint64_t bit = uint64_t{1} << x;
+                        bad |= (forbidden[y] & bit) != 0;
+                        touches_union |= (touching[y] & bit) != 0;
+                        t_hit = std::min(t_hit, first[y][x]);
+                    };
                     for (auto [cx, cy] : cat.cells) {
-                        c_rows[static_cast<size_t>(dy + cy)] |= (1ULL << (dx + cx));
+                        const int x = dx + cx, y = dy + cy;
+                        inspect(x, y);
+                        if (paired) inspect(turn ? x_axis - x : x, y_axis - y);
+                        if (bad) break;
                     }
-                    std::array<uint64_t, 64> sym_rows{};
-                    apply_reaction_symmetry(cfg.symmetry, c_rows, sym_rows);
-
-                    // Ensure perturbation stays inside [2..61]x[2..61] and does not overwrite base cells
-                    if ((sym_rows[0] | sym_rows[1] | sym_rows[62] | sym_rows[63]) != 0ULL) continue;
-                    bool bad = false;
-                    bool touches_union = false;
-                    for (int y = 2; y < 62; ++y) {
-                        const uint64_t sr = sym_rows[static_cast<size_t>(y)];
-                        if (sr == 0ULL) continue;
-                        if (sr & (3ULL | (3ULL << 62))) {
-                            bad = true;
-                            break;
-                        }
-                        if (is_small_cluster) {
-                            if (sr & base[static_cast<size_t>(y)]) {
-                                bad = true;
-                                break;
-                            }
-                            if (sr & halo2_union[static_cast<size_t>(y)]) touches_union = true;
-                        } else {
-                            if (sr & halo_traj[0][static_cast<size_t>(y)]) {
-                                bad = true;
-                                break;
-                            }
-                            if (sr & halo_union[static_cast<size_t>(y)]) touches_union = true;
-                        }
+                    if (bad || !touches_union || t_hit == never) continue;
+                    // Do not materialize a 64-row board for rejected placements.
+                    auto comb = base;
+                    for (auto [cx, cy] : cat.cells) {
+                        const int x = dx + cx, y = dy + cy;
+                        comb[y] |= uint64_t{1} << x;
+                        if (paired) comb[y_axis-y] |= uint64_t{1} << (turn ? x_axis-x : x);
                     }
-                    if (bad || !touches_union) continue;
-
-                    // Compute earliest interaction generation t_hit
-                    std::array<uint64_t, 64> s_halo{};
-                    dilate_64x64(sym_rows, s_halo);
-                    int t_hit = -1;
-                    for (int t = 0; t <= valid_gens; ++t) {
-                        for (int y = 2; y < 62; ++y) {
-                            if (s_halo[static_cast<size_t>(y)] & halo_traj[static_cast<size_t>(t)][static_cast<size_t>(y)]) {
-                                t_hit = t;
-                                break;
-                            }
-                        }
-                        if (t_hit >= 0) break;
-                    }
-                    if (t_hit < 0) continue;
-
-                    std::array<uint64_t, 64> comb = base;
-                    for (int y = 0; y < 64; ++y) comb[static_cast<size_t>(y)] |= sym_rows[static_cast<size_t>(y)];
-
                     const uint64_t kh = hash_64x64(comb);
                     if (!seen_hashes.insert(kh).second) continue;
 
-                    raw_cands.push_back(RawCand{ctier, t_hit, cpop, static_cast<int>(ci), dy, dx, comb});
+                    raw_cands.push_back({ctier, t_hit, cpop, static_cast<int>(ci), dy, dx, unsorted.size()});
+                    unsorted.push_back(comb);
                 }
             }
         }
@@ -1721,7 +1873,7 @@ std::vector<std::array<uint64_t, 64>> build_reaction_seeds(const GunConfig& cfg,
 
     std::vector<std::array<uint64_t, 64>> seeds;
     seeds.reserve(raw_cands.size());
-    for (auto& rc : raw_cands) seeds.push_back(std::move(rc.seed));
+    for (const auto& rc : raw_cands) seeds.push_back(unsorted[rc.seed_index]);
     return seeds;
 }
 
@@ -1836,8 +1988,80 @@ GunResult run_gun_search(const GunConfig& cfg,
             for (int t = 1; t < nthreads; ++t) threads.emplace_back(work, t);
             work(0);
         };
-        auto verify = [&](const Indices& hits, bool gpu) {
+        const bool use_fixed_batch=try_gpu && cfg.max_time_sec<=0 &&
+            !desktop::enabled.load(std::memory_order_relaxed) &&
+            gpu_plan.tier==cuda::GpuRuleTier::B3S23Fast &&
+            [] { const char* e=std::getenv("GOLX_GPU_FIXED_PROBE");return e && std::string_view(e)=="1"; }();
+        const bool use_wide=use_fixed_batch && [] {const char* e=std::getenv("GOLX_GPU_FIXED_WIDE");return e&&std::string_view(e)=="1";}();
+        const int fixed_bound=use_wide?248:120;
+        const int original_device=use_fixed_batch ? cuda::gun_probe_device() : -1;
+        auto verify = [&](const Indices& hits, bool gpu,
+                          const std::vector<cuda::CudaGunCheckpoint>& state) {
             if (hits.empty()) return;
+            if (gpu && use_fixed_batch && hits.size()>=8 && original_device>=0 &&
+                cuda::gun_probe_device()==original_device) {
+                std::vector<GunRecord> outputs(hits.size());
+                std::vector<GunProbeContinuation> tasks;
+                tasks.reserve(hits.size());
+                Rows seed;
+                for(size_t i=0;i<hits.size();++i) {
+                    const auto idx=hits[i];
+                    tasks.emplace_back(make_gun_probe(load_rows(idx,seed),idx,cfg,rule,compiled,"gpu",
+                        t_start,motions[i%size_t(nthreads)],outputs[i],state.empty()?nullptr:&state[i]));
+                }
+                for(;;) {
+                    // Fixed ownership of each MotionCache across every wave.
+                    parallel([&](int tid) {
+                        for(size_t i=size_t(tid);i<tasks.size();i+=size_t(nthreads)) {
+                            auto& task=tasks[i];
+                            if(!task.done())task.resume();
+                            while(!task.done()) {
+                                const auto* c=task.h.promise().query;
+                                if(c && c->width>0 && c->height>0 && c->width<=fixed_bound && c->height<=fixed_bound) break;
+                                task.resume();
+                            }
+                        }
+                    });
+                    std::vector<cuda::CudaFixedGunCore> cores;
+                    std::vector<size_t> idxs,wide_idxs;
+                    bool pending=false;
+                    auto pack=[](const Pattern2D& c,auto& bits,int side) {
+                        const int ox=(side-c.width)/2,oy=(side-c.height)/2;
+                        for(auto[x,y]:c.cells) {
+                            if(x<0||x>=c.width||y<0||y>=c.height)return false;
+                            const int xx=x+ox;bits.rows[y+oy][xx/32]|=1u<<(xx%32);
+                        }
+                        return true;
+                    };
+                    for(size_t i=0;i<tasks.size();++i) {
+                        auto& task=tasks[i];if(task.done())continue;
+                        pending=true;const auto& c=*task.h.promise().query;
+                        if(c.width>120||c.height>120){if(use_wide)wide_idxs.push_back(i);continue;}
+                        if(pack(c,cores.emplace_back(),128))idxs.push_back(i);else cores.pop_back();
+                    }
+                    if(!pending)break;
+                    const int lo=std::max(1,cfg.min_period),hi=std::max(lo,cfg.max_period);
+                    std::vector<uint8_t> cert;
+                    if(cores.size()>=8 && cuda::possible_gun_core_cuda(gpu_plan,cores,lo,hi,cert) &&
+                       cert.size()==idxs.size()) {
+                        for(size_t i=0;i<cert.size();++i) {
+                            tasks[idxs[i]].h.promise().skip=(cert[i]==0);
+                            if(use_wide && cert[i]==2)wide_idxs.push_back(idxs[i]);
+                        }
+                    }
+                    if(use_wide && wide_idxs.size()>=8) {
+                        std::vector<cuda::CudaWideFixedGunCore> wide;std::vector<size_t> valid;
+                        for(auto i:wide_idxs) {
+                            if(pack(*tasks[i].h.promise().query,wide.emplace_back(),256))valid.push_back(i);else wide.pop_back();
+                        }
+                        if(!valid.empty() && cuda::possible_wide_gun_core_cuda(gpu_plan,wide,lo,hi,cert) && cert.size()==valid.size())
+                            for(size_t j=0;j<cert.size();++j) tasks[valid[j]].h.promise().skip=(cert[j]==0);
+                    }
+                }
+                for(size_t i=0;i<tasks.size();++i)if(tasks[i].result())chunk_recs.push_back(std::move(outputs[i]));
+                return;
+            }
+
             std::atomic<size_t> next{0};
             std::atomic<bool> stop{false};
             std::vector<std::vector<GunRecord>> records(static_cast<size_t>(nthreads));
@@ -1853,7 +2077,7 @@ GunResult run_gun_search(const GunConfig& cfg,
                     const uint64_t idx = hits[h];
                     GunRecord rec;
                     if (extract_and_verify_gun(load_rows(idx, rows), idx, cfg, rule, compiled,
-                                               gpu ? "gpu" : "cpu", t_start, motions[tid], rec)) {
+                                               gpu ? "gpu" : "cpu", t_start, motions[tid], rec, state.empty() ? nullptr : &state[h])) {
                         records[tid].push_back(std::move(rec));
                     }
                 }
@@ -1879,15 +2103,25 @@ GunResult run_gun_search(const GunConfig& cfg,
                 const size_t n = std::min(part_size, count - offset);
                 Indices hits;
                 gpu = screen_gpu(base + offset, n, hits);
+                std::vector<cuda::CudaGunCheckpoint> checkpoints;
+                const int first = cfg.mode==GunMode::Reaction ? 64 : 256;
+                if (gpu && !hits.empty() && cfg.max_time_sec<=0 && cfg.max_gen>=first &&
+                    cfg.max_period>=first && !desktop::enabled.load(std::memory_order_relaxed)) {
+                    std::vector<Rows> inputs;
+                    inputs.reserve(hits.size());
+                    Rows tmp;
+                    for (auto h : hits) inputs.push_back(load_rows(h,tmp));
+                    if (!cuda::exact_gun_checkpoint_cuda(gpu_plan,inputs,first,checkpoints)) checkpoints.clear();
+                }
                 // At most one CPU task owns the per-worker caches and records.
                 if (pending.valid()) pending.get();
                 if (!gpu) break;
                 screened += hits.size();
                 if (offset + n == count) {
                     desktop::visit(count);
-                    verify(hits, true);
+                    verify(hits, true, checkpoints);
                 } else if (!hits.empty()) {
-                    pending = std::async([&, part = std::move(hits)] { verify(part, true); });
+                    pending = std::async([&, part = std::move(hits), state = std::move(checkpoints)] { verify(part, true, state); });
                 }
             }
         }
@@ -1917,7 +2151,7 @@ GunResult run_gun_search(const GunConfig& cfg,
                 if (flags[i]) hits.push_back(base + i);
             }
             screened = hits.size();
-            verify(hits, false);
+            verify(hits, false, {});
         }
         result.candidates_tested += count;
         result.candidates_screened_in += screened;
@@ -1984,7 +2218,18 @@ GunResult run_gun_search(const GunConfig& cfg,
         }
     } else {
         // GunMode::Reaction
-        const std::vector<std::array<uint64_t, 64>> seeds = build_reaction_seeds(cfg, rule, compiled);
+        const auto make_seeds = [&] { return build_reaction_seeds(cfg, rule, compiled); };
+        std::vector<std::array<uint64_t, 64>> seeds;
+        if (try_gpu && nthreads > 1 && cfg.max_time_sec <= 0.0 &&
+            !desktop::enabled.load(std::memory_order_relaxed)) {
+            // Both operations remain inside the engine timer. Initialising the
+            // required CUDA stream does not depend on generated reaction seeds.
+            auto generating = std::async(std::launch::async, make_seeds);
+            cuda::prepare_gun_reaction_stream();
+            seeds = generating.get();
+        } else {
+            seeds = make_seeds();
+        }
         const size_t total_seeds = seeds.size();
         const size_t max_batch = try_gpu ? 49152u : 8192u;
         size_t batch_size = (cfg.max_solutions > 0) ? 512u : max_batch;

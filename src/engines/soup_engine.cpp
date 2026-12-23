@@ -1,6 +1,7 @@
 // Modified for Gol Desktop: opt-in progress counters.
 #include "golx/progress.hpp"
 #include "golx/engines/soup_engine.hpp"
+#include "packed_soup_components.hpp"
 
 #include <algorithm>
 #include <array>
@@ -3110,6 +3111,7 @@ struct WorkerContext {
         bool empty = false;
         uint8_t is_active = 1;
     };
+    detail::PackedSoupComponents packed_components;
     std::vector<RemTile48> rem_tiles_buf;
     std::vector<RemTile24> rem_tiles24_buf;
     std::vector<int32_t> rem_buckets_buf;
@@ -3641,6 +3643,16 @@ struct WorkerContext {
         }
     }
 
+    template <int Words>
+    void classify_packed_components(const uint64_t* rows, int y0, int y1, uint64_t idx, bool verified_p2) {
+        const bool sample = idx < actual_samples;
+        packed_components.for_each<Words>(rows, y0, y1,
+            [&](int, int, int width, int height, uint64_t bb, const Pattern2D* p) {
+                if (p) classify_or_defer_pat(*p, idx, sample, verified_p2);
+                else classify_or_defer_bb64(bb, width, height, idx, sample, verified_p2);
+            });
+    }
+
     void extract_ash_256x256(const uint64_t* compact_rows,
                              int min_y,
                              int max_y,
@@ -3708,9 +3720,8 @@ struct WorkerContext {
             return;
         }
 
-        scratch_grid48.load_256x256(compact_rows, nullptr, min_y, max_y, 0, soup_idx);
-        extract_fast_comps_48(scratch_grid48);
-        finish_stage_b_grid(scratch_grid48, true, verified_p2_stable);
+        classify_packed_components<4>(compact_rows + static_cast<size_t>(real_y0 - min_y) * 4u,
+                                      real_y0, real_y1, soup_idx, verified_p2_stable);
     }
 
     void extract_ash_512x512(const uint64_t* compact_rows,
@@ -3777,9 +3788,8 @@ struct WorkerContext {
             return;
         }
 
-        scratch_grid48.load_512x512(compact_rows, nullptr, min_y, max_y, 0, soup_idx);
-        extract_fast_comps_48(scratch_grid48);
-        finish_stage_b_grid(scratch_grid48, true, verified_p2_stable);
+        classify_packed_components<8>(compact_rows + static_cast<size_t>(real_y0 - min_y) * 8u,
+                                      real_y0, real_y1, soup_idx, verified_p2_stable);
     }
 
 
@@ -7225,7 +7235,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
         bcfg.ash_strip = ash_plan;
         bcfg.ship_table = (gpu_ships.num_entries > 0u) ? &gpu_ships : nullptr;
         bcfg.enable_stage_b2_256 = true;
-        bcfg.enable_stage_b3_512 = (cfg.max_gen <= 2048);
+        bcfg.enable_stage_b3_512 = (cfg.max_gen <= 2048) || (plan.tier == cuda::GpuRuleTier::B3S23Fast);
 
         const int n_threads = std::max(1, cfg.threads);
         const bool use_gpu_ash_screen =

@@ -7,10 +7,14 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "golx/common/hashsoup.hpp"
 #include "gpu_kernels_common.cuh"
+#include "soup_vertical_life.cuh"
+#include "soup_tile_wake.hpp"
+#include "ash_translation.hpp"
 #include "period_history.hpp"
 
 namespace golx::cuda {
@@ -490,79 +494,23 @@ __global__ void stage_a_pipeline_kernel(const uint64_t* __restrict__ d_init_64,
 
     const uint2* src = reinterpret_cast<const uint2*>(
         d_init_64 + static_cast<size_t>(soup_local_idx) * 64);
-    uint2 cur_t = src[lane];
-    uint2 cur_b = src[lane + 32];
-    uint2 p1_t = make_uint2(0u, 0u);
-    uint2 p1_b = make_uint2(0u, 0u);
+    // Each lane owns *adjacent* rows. Their interior edge stays in
+    // registers, leaving only two packed rows per lane to fetch by shuffle.
+    uint2 cur_t = src[2 * lane];
+    uint2 cur_b = src[2 * lane + 1];
+    uint2 p1_t = make_uint2(0u, 0u), p1_b = p1_t;
     constexpr unsigned mask = 0xFFFFFFFFu;
-
-    auto step_pair = [&](uint2 in_t, uint2 in_b, uint2& out_t, uint2& out_b) {
+    auto step_pair = [&](uint2 a, uint2 b, uint2& at, uint2& bt) {
+        uint2 n = make_uint2(__shfl_up_sync(mask, b.x, 1), __shfl_up_sync(mask, b.y, 1));
+        uint2 s = make_uint2(__shfl_down_sync(mask, a.x, 1), __shfl_down_sync(mask, a.y, 1));
+        if (lane == 0) n = make_uint2(0u, 0u);
+        if (lane == 31) s = make_uint2(0u, 0u);
         if constexpr (Tier == GpuRuleTier::B3S23Fast) {
-            uint2 hst, hct, hsb, hcb;
-            detail::row64_hshc(in_t, hst, hct);
-            detail::row64_hshc(in_b, hsb, hcb);
-
-            const uint32_t up_hstx = __shfl_up_sync(mask, hst.x, 1);
-            const uint32_t up_hsty = __shfl_up_sync(mask, hst.y, 1);
-            const uint32_t dn_hstx = __shfl_down_sync(mask, hst.x, 1);
-            const uint32_t dn_hsty = __shfl_down_sync(mask, hst.y, 1);
-            const uint32_t up_hctx = __shfl_up_sync(mask, hct.x, 1);
-            const uint32_t up_hcty = __shfl_up_sync(mask, hct.y, 1);
-            const uint32_t dn_hctx = __shfl_down_sync(mask, hct.x, 1);
-            const uint32_t dn_hcty = __shfl_down_sync(mask, hct.y, 1);
-
-            const uint32_t up_hsbx = __shfl_up_sync(mask, hsb.x, 1);
-            const uint32_t up_hsby = __shfl_up_sync(mask, hsb.y, 1);
-            const uint32_t dn_hsbx = __shfl_down_sync(mask, hsb.x, 1);
-            const uint32_t dn_hsby = __shfl_down_sync(mask, hsb.y, 1);
-            const uint32_t up_hcbx = __shfl_up_sync(mask, hcb.x, 1);
-            const uint32_t up_hcby = __shfl_up_sync(mask, hcb.y, 1);
-            const uint32_t dn_hcbx = __shfl_down_sync(mask, hcb.x, 1);
-            const uint32_t dn_hcby = __shfl_down_sync(mask, hcb.y, 1);
-
-            const uint32_t b0_hsx = __shfl_sync(mask, hsb.x, 0);
-            const uint32_t b0_hsy = __shfl_sync(mask, hsb.y, 0);
-            const uint32_t b0_hcx = __shfl_sync(mask, hcb.x, 0);
-            const uint32_t b0_hcy = __shfl_sync(mask, hcb.y, 0);
-            const uint32_t t31_hsx = __shfl_sync(mask, hst.x, 31);
-            const uint32_t t31_hsy = __shfl_sync(mask, hst.y, 31);
-            const uint32_t t31_hcx = __shfl_sync(mask, hct.x, 31);
-            const uint32_t t31_hcy = __shfl_sync(mask, hct.y, 31);
-
-            const uint2 thsn = (lane == 0) ? make_uint2(0u, 0u) : make_uint2(up_hstx, up_hsty);
-            const uint2 thcn = (lane == 0) ? make_uint2(0u, 0u) : make_uint2(up_hctx, up_hcty);
-            const uint2 thss = (lane == 31) ? make_uint2(b0_hsx, b0_hsy) : make_uint2(dn_hstx, dn_hsty);
-            const uint2 thcs = (lane == 31) ? make_uint2(b0_hcx, b0_hcy) : make_uint2(dn_hctx, dn_hcty);
-
-            const uint2 bhsn = (lane == 0) ? make_uint2(t31_hsx, t31_hsy) : make_uint2(up_hsbx, up_hsby);
-            const uint2 bhcn = (lane == 0) ? make_uint2(t31_hcx, t31_hcy) : make_uint2(up_hcbx, up_hcby);
-            const uint2 bhss = (lane == 31) ? make_uint2(0u, 0u) : make_uint2(dn_hsbx, dn_hsby);
-            const uint2 bhcs = (lane == 31) ? make_uint2(0u, 0u) : make_uint2(dn_hcbx, dn_hcby);
-
-            out_t = detail::eval_b3s23_row64_from_hshc(in_t, thsn, hst, thss, thcn, hct, thcs);
-            out_b = detail::eval_b3s23_row64_from_hshc(in_b, bhsn, hsb, bhss, bhcn, hcb, bhcs);
+            at = detail::vertical_life64(n, a, b);
+            bt = detail::vertical_life64(a, b, s);
         } else {
-            const uint32_t up_tx = __shfl_up_sync(mask, in_t.x, 1);
-            const uint32_t up_ty = __shfl_up_sync(mask, in_t.y, 1);
-            const uint32_t dn_tx = __shfl_down_sync(mask, in_t.x, 1);
-            const uint32_t dn_ty = __shfl_down_sync(mask, in_t.y, 1);
-            const uint32_t up_bx = __shfl_up_sync(mask, in_b.x, 1);
-            const uint32_t up_by = __shfl_up_sync(mask, in_b.y, 1);
-            const uint32_t dn_bx = __shfl_down_sync(mask, in_b.x, 1);
-            const uint32_t dn_by = __shfl_down_sync(mask, in_b.y, 1);
-
-            const uint32_t b0x = __shfl_sync(mask, in_b.x, 0);
-            const uint32_t b0y = __shfl_sync(mask, in_b.y, 0);
-            const uint32_t t31x = __shfl_sync(mask, in_t.x, 31);
-            const uint32_t t31y = __shfl_sync(mask, in_t.y, 31);
-
-            const uint2 tn = (lane == 0) ? make_uint2(0u, 0u) : make_uint2(up_tx, up_ty);
-            const uint2 ts = (lane == 31) ? make_uint2(b0x, b0y) : make_uint2(dn_tx, dn_ty);
-            const uint2 bn = (lane == 0) ? make_uint2(t31x, t31y) : make_uint2(up_bx, up_by);
-            const uint2 bs = (lane == 31) ? make_uint2(0u, 0u) : make_uint2(dn_bx, dn_by);
-
-            out_t = detail::eval_rule_row64_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid, tn, in_t, ts);
-            out_b = detail::eval_rule_row64_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid, bn, in_b, bs);
+            at = detail::eval_rule_row64_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid, n, a, b);
+            bt = detail::eval_rule_row64_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid, a, b, s);
         }
     };
 
@@ -573,7 +521,58 @@ __global__ void stage_a_pipeline_kernel(const uint64_t* __restrict__ d_init_64,
     constexpr uint32_t kColBorderLo = 0x00000003u;
     constexpr uint32_t kColBorderHi = 0xC0000000u;
 
-    while (gen + 2 <= eff_stage_a_max) {
+    // Most seeds occupy only the middle of the board. Until either phase
+    // enters the two-cell guard, a whole 32x32 island fits in one warp, one
+    // 32-bit row per lane. A radius-one update cannot see outside this box
+    // during the next pair. This is only a representation switch: Stage A
+    // retains its original 64x64 stopping rules and generation count.
+    const uint32_t initial_lo = cur_t.x | cur_b.x;
+    const uint32_t initial_hi = cur_t.y | cur_b.y;
+    const bool compact_input = ((initial_lo & 0x0003ffffu) | (initial_hi & 0xffffc000u)) == 0u &&
+        ((lane >= 9 && lane <= 22) || (initial_lo | initial_hi) == 0u);
+    if ((c_soup_plan.lut_words[0] & 1u) == 0u && __all_sync(mask, compact_input)) {
+        const uint2 orig = src[lane + 16];
+        uint32_t c = __funnelshift_r(orig.x, orig.y, 16), p = 0u;
+        auto step32 = [&](uint32_t row) {
+            uint32_t n = __shfl_up_sync(mask, row, 1);
+            uint32_t s = __shfl_down_sync(mask, row, 1);
+            if (lane == 0) n = 0u;
+            if (lane == 31) s = 0u;
+            if constexpr (Tier == GpuRuleTier::B3S23Fast) {
+                uint32_t out[1];
+                const uint32_t north[1] = {n}, center[1] = {row}, south[1] = {s};
+                detail::vertical_life(north, center, south, out);
+                return out[0];
+            } else {
+                return detail::eval_rule_word_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid,
+                    s >> 1, s, s << 1, row >> 1, row << 1, n >> 1, n, n << 1, row);
+            }
+        };
+        while (gen + 2 <= eff_stage_a_max) {
+            const uint32_t new_p = step32(c), new_c = step32(new_p);
+            gen += 2;
+            p2_eq = __all_sync(mask, new_c == c);
+            if (p2_eq && gen >= 4) odd_phase = __all_sync(mask, new_p == p);
+            const uint32_t active = new_c | new_p;
+            const bool guard = (active & 0xc0000003u) != 0u ||
+                               ((lane < 2 || lane >= 30) && active != 0u);
+            p = new_p;
+            c = new_c;
+            if (p2_eq || __any_sync(mask, guard)) break;
+        }
+        // Zero-extend both phases to the exact rows and columns from which
+        // the seed was read. Also restore the odd phase on max-gen exits.
+        const int i = (2 * lane + 16) & 31;  // (2*lane - 16) modulo warp width
+        uint32_t ct = __shfl_sync(mask, c, i), cb = __shfl_sync(mask, c, i + 1);
+        uint32_t pt = __shfl_sync(mask, p, i), pb = __shfl_sync(mask, p, i + 1);
+        if (lane < 8 || lane >= 24) ct = cb = pt = pb = 0u;
+        cur_t = make_uint2(ct << 16, ct >> 16);
+        cur_b = make_uint2(cb << 16, cb >> 16);
+        p1_t = make_uint2(pt << 16, pt >> 16);
+        p1_b = make_uint2(pb << 16, pb >> 16);
+    }
+
+    while (!p2_eq && gen + 2 <= eff_stage_a_max) {
         uint2 p1_new_t, p1_new_b, cur_new_t, cur_new_b;
         step_pair(cur_t, cur_b, p1_new_t, p1_new_b);
         step_pair(p1_new_t, p1_new_b, cur_new_t, cur_new_b);
@@ -587,8 +586,7 @@ __global__ void stage_a_pipeline_kernel(const uint64_t* __restrict__ d_init_64,
         const bool lane_border =
             (((both_tx | both_bx) & kColBorderLo) != 0u) ||
             (((both_ty | both_by) & kColBorderHi) != 0u) ||
-            (lane <= 1 && (both_tx | both_ty) != 0u) ||
-            (lane >= 30 && (both_bx | both_by) != 0u);
+            ((lane == 0 || lane == 31) && (both_tx | both_ty | both_bx | both_by) != 0u);
 
         if (__any_sync(mask, lane_border)) {
             border = true;
@@ -646,6 +644,22 @@ __global__ void stage_a_pipeline_kernel(const uint64_t* __restrict__ d_init_64,
         }
         return;
     }
+
+    // The packing used by the unchanged ash/promotion path is rows y/y+32.
+    // Reuse its scratch only once, after simulation. All live lanes in this
+    // warp arrive here; empty soups took the uniform early return above.
+    auto& trans_c = s_a_grid[warp_in_blk];
+    auto& trans_p = s_a_d5[warp_in_blk];
+    trans_c[2 * lane + 1][0] = cur_t.x; trans_c[2 * lane + 1][1] = cur_t.y;
+    trans_c[2 * lane + 2][0] = cur_b.x; trans_c[2 * lane + 2][1] = cur_b.y;
+    trans_p[2 * lane + 1][0] = p1_t.x;  trans_p[2 * lane + 1][1] = p1_t.y;
+    trans_p[2 * lane + 2][0] = p1_b.x;  trans_p[2 * lane + 2][1] = p1_b.y;
+    __syncwarp();
+    cur_t = make_uint2(trans_c[lane + 1][0], trans_c[lane + 1][1]);
+    cur_b = make_uint2(trans_c[lane + 33][0], trans_c[lane + 33][1]);
+    p1_t  = make_uint2(trans_p[lane + 1][0], trans_p[lane + 1][1]);
+    p1_b  = make_uint2(trans_p[lane + 33][0], trans_p[lane + 33][1]);
+    __syncwarp();
 
     if ((p2_eq && !border) || (gen >= max_gen)) {
         uint2 out_t = (p2_eq && !border && odd_phase) ? p1_t : cur_t;
@@ -829,6 +843,7 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
     __shared__ uint32_t s_plane[130][4];
     __shared__ uint4 s_halo[2][8];
     __shared__ uint32_t s_warp_red[4];
+    __shared__ uint32_t s_changed_cols[2][4];
     __shared__ uint32_t s_loop_flags[2];
     __shared__ uint32_t s_work_idx;
     __shared__ uint32_t s_block_flag;
@@ -870,7 +885,7 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
         s_plane[row_slot][2] = v.z;
         s_plane[row_slot][3] = v.w;
     };
-    auto eval_row_128_from_halo = [&](uint4 in_row, int hslot) -> uint4 {
+    auto eval_row_128_from_halo = [&](uint4 in_row, int hslot, uint32_t columns, uint4 old) -> uint4 {
         uint4 rn = make_uint4(
             __shfl_up_sync(0xFFFFFFFFu, in_row.x, 1),
             __shfl_up_sync(0xFFFFFFFFu, in_row.y, 1),
@@ -887,13 +902,35 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
         if (lane == 31) {
             rs = (warp_id < 3) ? s_halo[hslot][(warp_id + 1) * 2 + 0] : make_uint4(0u, 0u, 0u, 0u);
         }
-        return detail::eval_rule_row128_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid, rn, in_row, rs);
+        // The centred row and its two neighbours are already in registers.
+        // Unlike skipping an entire row-band, this can reuse columns even
+        // when there is an oscillator elsewhere in the very same warp.
+        const uint32_t n[4] = {rn.x, rn.y, rn.z, rn.w};
+        const uint32_t c[4] = {in_row.x, in_row.y, in_row.z, in_row.w};
+        const uint32_t s[4] = {rs.x, rs.y, rs.z, rs.w};
+        uint32_t out[4] = {old.x, old.y, old.z, old.w};
+        if constexpr (Tier == GpuRuleTier::B3S23Fast) {
+            detail::vertical_life_masked(n, c, s, out, columns);
+        } else {
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                if ((columns & (1u << w)) == 0u) continue;
+                const uint32_t sl = w ? s[w - 1] : 0u, sr = w < 3 ? s[w + 1] : 0u;
+                const uint32_t cl = w ? c[w - 1] : 0u, cr = w < 3 ? c[w + 1] : 0u;
+                const uint32_t nl = w ? n[w - 1] : 0u, nr = w < 3 ? n[w + 1] : 0u;
+                out[w] = detail::eval_rule_word_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid,
+                    __funnelshift_r(s[w], sr, 1), s[w], __funnelshift_l(sl, s[w], 1),
+                    __funnelshift_r(c[w], cr, 1), __funnelshift_l(cl, c[w], 1),
+                    __funnelshift_r(n[w], nr, 1), n[w], __funnelshift_l(nl, n[w], 1), c[w]);
+            }
+        }
+        return make_uint4(out[0], out[1], out[2], out[3]);
     };
     auto step_row_128 = [&](uint4 in_row, int hslot) -> uint4 {
         if (lane == 0)  s_halo[hslot][warp_id * 2 + 0] = in_row;
         if (lane == 31) s_halo[hslot][warp_id * 2 + 1] = in_row;
         __syncthreads();
-        return eval_row_128_from_halo(in_row, hslot);
+        return eval_row_128_from_halo(in_row, hslot, 15u, make_uint4(0u, 0u, 0u, 0u));
     };
 
     if (tid < 128u) history.buckets[tid] = 0;
@@ -979,17 +1016,17 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
             return !__syncthreads_or(bad);
         };
 
-        bool wake_pair = true;
+        uint32_t awake_cols = 15u;
         while (gen + 2 <= limit_gen) {
             // Ship removal edits the current phase after the votes. Always
             // recompute the following pair. All lanes still publish halos
             // and reach both block barriers, including sleeping warps.
-            const bool evolve = wake_pair || steps_since_peel == 0;
-            const uint4 p1_new = evolve ? eval_row_128_from_halo(cur, 0) : p1;
+            const uint32_t evolve = steps_since_peel == 0 ? 15u : awake_cols;
+            const uint4 p1_new = evolve ? eval_row_128_from_halo(cur, 0, evolve, p1) : p1;
             if (lane == 0)  s_halo[1][warp_id * 2 + 0] = p1_new;
             if (lane == 31) s_halo[1][warp_id * 2 + 1] = p1_new;
             __syncthreads();
-            const uint4 cur_new = evolve ? eval_row_128_from_halo(p1_new, 1) : cur;
+            const uint4 cur_new = evolve ? eval_row_128_from_halo(p1_new, 1, evolve, cur) : cur;
 
             const int fslot = (steps_in_b >> 1) & 1;
             gen += 2;
@@ -1005,9 +1042,18 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
                 ((both_x & kColBorderLo) != 0u) ||
                 ((both_w & kColBorderHi) != 0u) ||
                 ((tid <= 1u || tid >= 126u) && ((both_x | both_y | both_z | both_w) != 0u));
-            const bool lane_p2_diff =
-                (cur_new.x != cur.x) || (cur_new.y != cur.y) ||
-                (cur_new.z != cur.z) || (cur_new.w != cur.w);
+            const uint32_t dv[4] = {cur_new.x ^ cur.x, cur_new.y ^ cur.y,
+                                    cur_new.z ^ cur.z, cur_new.w ^ cur.w};
+            uint32_t changes = 0u;
+            #pragma unroll
+            for (unsigned w = 0; w < 4; ++w) {
+                changes |= detail::pair_column_wake(dv[w], 1u << w);
+            }
+            uint32_t grouped = detail::pack_column_wake<4>(changes, static_cast<unsigned>(lane));
+            #pragma unroll
+            for (int delta = 16; delta >= 1; delta >>= 1)
+                grouped |= __shfl_down_sync(0xffffffffu, grouped, delta);
+            if (lane == 0) s_changed_cols[fslot][warp_id] = grouped;
             const bool lane_nonempty = ((both_x | both_y | both_z | both_w) != 0u);
             const bool lane_diff_odd =
                 (p1_new.x != p1.x) || (p1_new.y != p1.y) ||
@@ -1015,7 +1061,7 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
 
             uint32_t warp_bits = 0u;
             if (__any_sync(0xFFFFFFFFu, lane_border)) warp_bits |= 1u;
-            warp_bits |= pair_change_flags(__ballot_sync(0xFFFFFFFFu, lane_p2_diff), warp_id);
+            if (grouped & 15u) warp_bits |= 2u;
             if (__any_sync(0xFFFFFFFFu, lane_nonempty)) warp_bits |= 4u;
             if (__any_sync(0xFFFFFFFFu, lane_diff_odd)) warp_bits |= 8u;
             if (lane == 0)  s_halo[0][warp_id * 2 + 0] = cur_new;
@@ -1025,7 +1071,9 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
             __syncthreads();
 
             const uint32_t bflags = s_loop_flags[fslot];
-            wake_pair = (bflags & (1u << (5u + warp_id))) != 0u;
+            awake_cols = detail::merge_column_wake<4>(s_changed_cols[fslot][warp_id],
+                warp_id > 0 ? s_changed_cols[fslot][warp_id - 1] : 0u,
+                warp_id < 3 ? s_changed_cols[fslot][warp_id + 1] : 0u);
             border_128 = (bflags & 1u) != 0u;
             p2_eq = (steps_since_peel >= 4) && ((bflags & 2u) == 0u);
             empty_128 = ((bflags & 4u) == 0u) && !border_128;
@@ -1671,6 +1719,7 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
     __shared__ uint4 s_halo[2][16][2];
     __shared__ uint32_t s_warp_red[8];
     __shared__ uint32_t s_loop_flags[2];
+    __shared__ uint32_t s_changed_cols[2][8];
     __shared__ uint32_t s_work_idx;
     __shared__ uint32_t s_block_flag;
     __shared__ detail::PeriodHistory history;
@@ -1718,7 +1767,7 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
         hi = make_uint4(s_plane[row_slot][4], s_plane[row_slot][5], s_plane[row_slot][6], s_plane[row_slot][7]);
     };
 
-    auto eval_row_256_from_halo = [&](uint4 in_lo, uint4 in_hi, int hslot, uint4& out_lo, uint4& out_hi) {
+    auto eval_row_256_from_halo = [&](uint4 in_lo, uint4 in_hi, int hslot, uint4& out_lo, uint4& out_hi, uint32_t columns) {
         uint4 rn_lo = make_uint4(
             __shfl_up_sync(0xFFFFFFFFu, in_lo.x, 1), __shfl_up_sync(0xFFFFFFFFu, in_lo.y, 1),
             __shfl_up_sync(0xFFFFFFFFu, in_lo.z, 1), __shfl_up_sync(0xFFFFFFFFu, in_lo.w, 1));
@@ -1739,7 +1788,9 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
             rs_lo = (warp_id < 7) ? s_halo[hslot][(warp_id + 1) * 2 + 0][0] : make_uint4(0u, 0u, 0u, 0u);
             rs_hi = (warp_id < 7) ? s_halo[hslot][(warp_id + 1) * 2 + 0][1] : make_uint4(0u, 0u, 0u, 0u);
         }
-        detail::eval_rule_row256_regs_tier<Tier>(
+        if constexpr (Tier == GpuRuleTier::B3S23Fast)
+            detail::vertical_life256(rn_lo, rn_hi, in_lo, in_hi, rs_lo, rs_hi, out_lo, out_hi, columns);
+        else detail::eval_rule_row256_regs_tier<Tier>(
             c_soup_plan, s_dyn_regs, 256u, tid,
             rn_lo, rn_hi, in_lo, in_hi, rs_lo, rs_hi, out_lo, out_hi);
     };
@@ -1753,7 +1804,8 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
             s_halo[hslot][warp_id * 2 + 1][1] = in_hi;
         }
         __syncthreads();
-        eval_row_256_from_halo(in_lo, in_hi, hslot, out_lo, out_hi);
+        out_lo = out_hi = make_uint4(0u, 0u, 0u, 0u);
+        eval_row_256_from_halo(in_lo, in_hi, hslot, out_lo, out_hi, 255u);
     };
 
     if (tid < 128u) history.buckets[tid] = 0;
@@ -1837,12 +1889,12 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
             return !__syncthreads_or(bad);
         };
 
-        bool wake_pair = true;
+        uint32_t awake_cols = 255u;
         while (gen + 2 <= limit_gen) {
-            const bool evolve = wake_pair || steps_since_peel == 0;
+            const uint32_t evolve = steps_since_peel == 0 ? 255u : awake_cols;
             uint4 p1_new_lo = p1_lo, p1_new_hi = p1_hi;
             uint4 cur_new_lo = cur_lo, cur_new_hi = cur_hi;
-            if (evolve) eval_row_256_from_halo(cur_lo, cur_hi, 0, p1_new_lo, p1_new_hi);
+            if (evolve) eval_row_256_from_halo(cur_lo, cur_hi, 0, p1_new_lo, p1_new_hi, evolve);
             if (lane == 0) {
                 s_halo[1][warp_id * 2 + 0][0] = p1_new_lo;
                 s_halo[1][warp_id * 2 + 0][1] = p1_new_hi;
@@ -1852,7 +1904,7 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
                 s_halo[1][warp_id * 2 + 1][1] = p1_new_hi;
             }
             __syncthreads();
-            if (evolve) eval_row_256_from_halo(p1_new_lo, p1_new_hi, 1, cur_new_lo, cur_new_hi);
+            if (evolve) eval_row_256_from_halo(p1_new_lo, p1_new_hi, 1, cur_new_lo, cur_new_hi, evolve);
 
             const int fslot = (steps_in_b2 >> 1) & 1;
             gen += 2;
@@ -1880,7 +1932,22 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
 
             uint32_t warp_bits = 0u;
             if (__any_sync(0xFFFFFFFFu, lane_border)) warp_bits |= 1u;
-            warp_bits |= pair_change_flags(__ballot_sync(0xFFFFFFFFu, diff2 != 0u), warp_id);
+            if constexpr (Tier == GpuRuleTier::B3S23Fast) {
+                const uint32_t dv[8] = {d_lo_x, cur_new_lo.y ^ cur_lo.y, cur_new_lo.z ^ cur_lo.z,
+                    cur_new_lo.w ^ cur_lo.w, cur_new_hi.x ^ cur_hi.x, cur_new_hi.y ^ cur_hi.y,
+                    cur_new_hi.z ^ cur_hi.z, d_hi_w};
+                uint32_t columns = 0u;
+                #pragma unroll
+                for (unsigned w = 0; w < 8; ++w) columns |= detail::pair_column_wake(dv[w], 1u << w);
+                uint32_t grouped = detail::pack_column_wake<8>(columns, static_cast<unsigned>(lane));
+                #pragma unroll
+                for (int delta = 16; delta >= 1; delta >>= 1)
+                    grouped |= __shfl_down_sync(0xffffffffu, grouped, delta);
+                if (lane == 0) s_changed_cols[fslot][warp_id] = grouped;
+                if (grouped & 255u) warp_bits |= 2u;
+            } else {
+                warp_bits |= pair_change_flags(__ballot_sync(0xFFFFFFFFu, diff2 != 0u), warp_id);
+            }
             if (__any_sync(0xFFFFFFFFu, both_or != 0u)) warp_bits |= 4u;
             if (__any_sync(0xFFFFFFFFu, diff_odd != 0u)) warp_bits |= 8u;
             if (lane == 0) {
@@ -1896,7 +1963,13 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
             __syncthreads();
 
             const uint32_t bflags = s_loop_flags[fslot];
-            wake_pair = (bflags & (1u << (5u + warp_id))) != 0u;
+            if constexpr (Tier == GpuRuleTier::B3S23Fast) {
+                awake_cols = detail::merge_column_wake<8>(s_changed_cols[fslot][warp_id],
+                    warp_id > 0 ? s_changed_cols[fslot][warp_id - 1] : 0u,
+                    warp_id < 7 ? s_changed_cols[fslot][warp_id + 1] : 0u);
+            } else {
+                awake_cols = (bflags & (1u << (5u + warp_id))) != 0u ? 255u : 0u;
+            }
             border_256 = (bflags & 1u) != 0u;
             p2_eq = (steps_since_peel >= 4) && ((bflags & 2u) == 0u);
             empty_256 = ((bflags & 4u) == 0u) && !border_256;
@@ -2558,6 +2631,8 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
                                     uint4* __restrict__ d_b3_payload) {
     extern __shared__ uint32_t s_dyn_regs[];
     __shared__ uint32_t s_warp_red[4];
+    __shared__ uint32_t s_tile_wake[16], s_tile_changed[16];
+    __shared__ uint32_t s_tile_up[16], s_tile_down[16];
     __shared__ uint32_t s_work_idx;
     __shared__ uint32_t s_block_flag;
     __shared__ uint64_t s_hash0[64];
@@ -2591,6 +2666,7 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
         const uint32_t b3_idx = s_work_idx;
         if (b3_idx >= total_b3) break;
         if (tid < 16u) {
+            s_tile_wake[tid] = 0xffffu;
             planes[0][0][tid] = 0u;
             planes[0][513][tid] = 0u;
             planes[1][0][tid] = 0u;
@@ -2662,14 +2738,74 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
             if (col_b != 0u) out_border = true;
         };
 
+        // Each tile is 32 columns by 32 rows. If the last two even
+        // phases match throughout the two-cell halo of a tile, its next
+        // odd and even phases are already present in the ping-pong planes.
+        // Preserve both explicitly, including the live mask used for empty
+        // detection. A changed word wakes its neighbours only when its
+        // changed bits or lanes touch the corresponding two-cell strip.
+        uint32_t live_tiles[4]{};
+        auto step_awake_tiles = [&](auto even_tag, int input, int output,
+                                    uint32_t& diff, uint32_t& both_or, bool& border) {
+            constexpr bool even = decltype(even_tag)::value;
+            #pragma unroll
+            for (int dr = 0; dr < 4; ++dr) {
+                const int gy = y_lane + 32 * dr, ty = 4 * warp_id + dr;
+                const auto rn = planes[input][gy], rc = planes[input][gy + 1];
+                const auto rs = planes[input][gy + 2], dst = planes[output][gy + 1];
+                uint32_t todo = s_tile_wake[ty];
+                if constexpr (!even) live_tiles[dr] &= ~todo;
+                uint32_t live = 0u, change = 0u, side = 0u;
+                while (todo != 0u) {
+                    const int w = __ffs(static_cast<int>(todo)) - 1;
+                    const uint32_t bit = 1u << w;
+                    todo &= todo - 1u;
+                    const uint32_t n = rn[w], c = rc[w], s = rs[w];
+                    const uint32_t nl = w ? rn[w - 1] : 0u, nr = w < 15 ? rn[w + 1] : 0u;
+                    const uint32_t cl = w ? rc[w - 1] : 0u, cr = w < 15 ? rc[w + 1] : 0u;
+                    const uint32_t sl = w ? rs[w - 1] : 0u, sr = w < 15 ? rs[w + 1] : 0u;
+                    uint32_t nv = 0u;
+                    if ((n | c | s | nl | nr | cl | cr | sl | sr) != 0u) {
+                        nv = detail::eval_rule_word_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid,
+                            __funnelshift_r(s, sr, 1), s, __funnelshift_l(sl, s, 1),
+                            __funnelshift_r(c, cr, 1), __funnelshift_l(cl, c, 1),
+                            __funnelshift_r(n, nr, 1), n, __funnelshift_l(nl, n, 1), c);
+                    }
+                    const uint32_t dv = nv ^ dst[w];
+                    dst[w] = nv;
+                    diff |= dv;
+                    if (nv != 0u) live |= bit;
+                    if (w == 0) side |= nv & 3u;
+                    if (w == 15) side |= nv & 0xc0000000u;
+                    if constexpr (even) {
+                        change |= detail::pair_column_wake(dv, bit);
+                    }
+                }
+                live_tiles[dr] |= live;
+                border |= side != 0u || ((gy < 2 || gy >= 510) && live != 0u);
+                if constexpr (even) {
+                    both_or |= live_tiles[dr];
+                    const uint32_t adjacent = __shfl_xor_sync(0xffffffffu, change, 1);
+                    uint32_t any_change = change;
+                    #pragma unroll
+                    for (int d = 16; d >= 1; d >>= 1)
+                        any_change |= __shfl_down_sync(0xffffffffu, any_change, d);
+                    if (lane == 0) {
+                        s_tile_changed[ty] = any_change;
+                        s_tile_up[ty] = change | adjacent;
+                    }
+                    if (lane == 31) s_tile_down[ty] = change | adjacent;
+                }
+            }
+        };
+
         while (gen + 2 <= limit_gen) {
             uint32_t diff_odd = 0u, diff2 = 0u, both_or = 0u;
             bool lane_border = false;
 
-            step_one_512(cur_plane, cur_plane ^ 1, diff_odd, both_or, lane_border);
+            step_awake_tiles(std::false_type{}, cur_plane, cur_plane ^ 1, diff_odd, both_or, lane_border);
             __syncthreads();
-            step_one_512(cur_plane ^ 1, cur_plane, diff2, both_or, lane_border);
-            __syncthreads();
+            step_awake_tiles(std::true_type{}, cur_plane ^ 1, cur_plane, diff2, both_or, lane_border);
 
             gen += 2;
 
@@ -2680,6 +2816,11 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
             if (__any_sync(0xFFFFFFFFu, diff_odd != 0u)) warp_bits |= 8u;
             if (lane == 0) s_warp_red[warp_id] = warp_bits;
             __syncthreads();
+            if (tid < 16u) {
+                s_tile_wake[tid] = (s_tile_changed[tid] |
+                    (tid == 0u ? 0u : s_tile_down[tid - 1]) |
+                    (tid == 15u ? 0u : s_tile_up[tid + 1])) & 0xffffu;
+            }
             if (tid == 0u) {
                 s_block_flag = s_warp_red[0] | s_warp_red[1] | s_warp_red[2] | s_warp_red[3];
             }
@@ -4036,6 +4177,7 @@ __global__ void ash_screen_64_kernel(const uint64_t* __restrict__ d_s1_rows,
         const uint2* src = reinterpret_cast<const uint2*>(d_s1_rows + static_cast<size_t>(idx) * 64u);
         uint2 cur_t = src[lane];
         uint2 cur_b = src[lane + 32u];
+        int orig_x = -1, orig_y = -1;  // computed only if a plausible return occurs
 
         uint2* hist = d_lin_hist + static_cast<size_t>(meta.orig_idx) * 512u;
         AshLinCoarse& coarse = d_lin_coarse[meta.orig_idx];
@@ -4083,7 +4225,29 @@ __global__ void ash_screen_64_kernel(const uint64_t* __restrict__ d_s1_rows,
             const uint32_t bh = static_cast<uint32_t>(by1 - by0 + 1);
 
             if (pop == meta.gen0_pop && bw == meta.gen0_w && bh == meta.gen0_h) {
-                break;  // Possible periodic match -> CPU verifies exact apgcode
+                // A matching population and box alone are not a recurrence.
+                // An actual return, including one translated by (dx,dy),
+                // still takes the original CPU path for canonical labeling.
+                if (orig_x < 0) {
+                    const uint2 a = src[lane], b = src[lane + 32u];
+                    const uint32_t low = a.x | b.x, high = a.y | b.y;
+                    orig_x = low ? __ffs(static_cast<int>(low)) - 1 :
+                        high ? 31 + __ffs(static_cast<int>(high)) : 64;
+                    #pragma unroll
+                    for (int k = 16; k; k >>= 1) orig_x = min(orig_x, __shfl_xor_sync(mask, orig_x, k));
+                    const uint32_t at = __ballot_sync(mask, (a.x | a.y) != 0u);
+                    const uint32_t ab = __ballot_sync(mask, (b.x | b.y) != 0u);
+                    orig_y = at ? __ffs(static_cast<int>(at)) - 1 : 31 + __ffs(static_cast<int>(ab));
+                }
+                const int dx = bx0 - orig_x, dy = by0 - orig_y;
+                const uint64_t* original = d_s1_rows + static_cast<size_t>(idx) * 64u;
+                const uint64_t a = static_cast<uint64_t>(cur_t.x) | (static_cast<uint64_t>(cur_t.y) << 32);
+                const uint64_t b = static_cast<uint64_t>(cur_b.x) | (static_cast<uint64_t>(cur_b.y) << 32);
+                const bool same = a == detail::translated_row64(original, lane, dx, dy) &&
+                    b == detail::translated_row64(original, lane + 32, dx, dy);
+                if (__all_sync(mask, same)) break;
+                // Otherwise continue with all of the usual linear-growth,
+                // time limit and boundary-promotion checks below.
             }
 
             if (detect_linear) {
