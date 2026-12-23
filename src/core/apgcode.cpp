@@ -363,6 +363,7 @@ std::string periodic_code(int period, bool ship, const std::string& w) {
 // phases as bitmaps so we need neither a sparse grid nor a second traversal
 // of the cycle. A translated copy cannot precede an exact return to the
 // original bitmap: every repetition would have the same displacement.
+template<bool DeferredBoards>
 std::optional<std::string> short_cycle(const Pattern2D& obj, const CompiledRule& rule, int limit) {
     constexpr int max_steps = 12;
     int min_x = obj.cells[0].first, max_x = min_x;
@@ -385,7 +386,7 @@ std::optional<std::string> short_cycle(const Pattern2D& obj, const CompiledRule&
     for (int t = 1; t <= std::min(limit, max_steps); ++t) {
         rule.step_64x64(boards[t - 1], boards[t]);
         if (std::memcmp(boards[t], boards[0], sizeof(boards[0])) == 0) {
-            if (allowed_d8_mask(rule.spec().sym) == 0xff) {
+            if (DeferredBoards && allowed_d8_mask(rule.spec().sym) == 0xff) {
                 std::string best = "#";
                 for (int phase = 0; phase < t; ++phase) encode_board64(boards[phase], best);
                 if (t == 1) {
@@ -427,7 +428,8 @@ std::optional<std::string> short_cycle(const Pattern2D& obj, const CompiledRule&
 
 }  // namespace
 
-std::string encode_wechsler(const Pattern2D& pat, const RuleSymmetry& sym) {
+template<bool DeferredBoards>
+static std::string encode_phase_layout(const Pattern2D& pat, const RuleSymmetry& sym) {
     if (pat.cells.empty()) return "0";
 
     int min_x = pat.cells[0].first;
@@ -448,7 +450,7 @@ std::string encode_wechsler(const Pattern2D& pat, const RuleSymmetry& sym) {
     const int w = static_cast<int>(width), h = static_cast<int>(height);
     const int nx = (w + 4) / 5, ny = (h + 4) / 5;
     const auto mask = allowed_d8_mask(sym);
-    if (w <= 64 && h <= 64 && mask == 0xff) {
+    if (DeferredBoards && w <= 64 && h <= 64 && mask == 0xff) {
         uint64_t rows[64]{}, cols[64]{};
         for (auto [px, py] : pat.cells) {
             const int x = px - min_x, y = py - min_y;
@@ -489,20 +491,28 @@ std::string encode_wechsler(const Pattern2D& pat, const RuleSymmetry& sym) {
     return best;
 }
 
+std::string encode_wechsler(const Pattern2D& pat, const RuleSymmetry& sym) {
+    return encode_phase_layout<false>(pat, sym);
+}
+std::string encode_deferred_wechsler(const Pattern2D& pat, const RuleSymmetry& sym) {
+    return encode_phase_layout<true>(pat, sym);
+}
+
 std::string encode_apgcode(const Pattern2D& obj, const RuleSpec& rule, int max_period) {
     CompiledRule compiled(rule);
     return encode_apgcode(obj, compiled, max_period);
 }
 
-std::string encode_apgcode(const Pattern2D& obj,
-                           const CompiledRule& compiled,
-                           int max_period) {
+template<bool DeferredBoards>
+static std::string encode_apg_layout(const Pattern2D& obj,
+                                     const CompiledRule& compiled,
+                                     int max_period) {
     if (obj.cells.empty()) return "xs0_0";
 
     const RuleSpec& rule = compiled.spec();
     if (!rule.lut[0] && detail::fixed_kernels(compiled.cpu()) &&
         (compiled.tier() == KernelTier::B3S23Fast || compiled.orbit_table())) {
-        if (auto code = short_cycle(obj, compiled, std::max(1, max_period))) return std::move(*code);
+        if (auto code = short_cycle<DeferredBoards>(obj, compiled, std::max(1, max_period))) return std::move(*code);
     }
     SparseTileGrid grid(&compiled);
     grid.load_pattern(obj, 0, 0);
@@ -616,19 +626,29 @@ std::string encode_apgcode(const Pattern2D& obj,
 
     // Current `grid` state is guaranteed to be on the periodic cycle!
     if (period == 1 && dx == 0 && dy == 0) {
-        return still_code(gen0.pattern, rule.sym);
+        if constexpr (DeferredBoards) {
+            auto w = encode_phase_layout<true>(gen0.pattern, rule.sym);
+            return (w == "#" ? "ov_s" : "xs") + std::to_string(gen0.pattern.cells.size()) +
+                   (w == "#" ? "" : "_" + w);
+        } else {
+            return still_code(gen0.pattern, rule.sym);
+        }
     }
 
     std::string best_rep = "#";
     for (int phase = 0; phase < period; ++phase) {
         if (phase > 0) grid.step(1);
         Pattern2D p = grid.to_pattern();
-        std::string w = encode_wechsler(p, rule.sym);
+        std::string w = encode_phase_layout<DeferredBoards>(p, rule.sym);
         best_rep = comprep(best_rep, w);
     }
 
     return periodic_code(period, dx != 0 || dy != 0, best_rep);
 }
+std::string encode_apgcode(const Pattern2D& obj, const CompiledRule& compiled, int max_period) {
+    return encode_apg_layout<false>(obj, compiled, max_period);
+}
+
 
 // =============================================================================
 // FastAshCache
@@ -696,6 +716,16 @@ const std::string& FastAshCache::get_or_encode(const Pattern2D& pat,
                                                const RuleSpec& rule,
                                                const CompiledRule* compiled,
                                                int max_period) {
+    return get_or_encode_impl(pat, rule, compiled, max_period, false);
+}
+const std::string& FastAshCache::get_or_encode_deferred(const Pattern2D& pat, const RuleSpec& rule,
+                                                       const CompiledRule& compiled, int max_period) {
+    return get_or_encode_impl(pat, rule, &compiled, max_period, true);
+}
+
+const std::string& FastAshCache::get_or_encode_impl(const Pattern2D& pat, const RuleSpec& rule,
+                                                   const CompiledRule* compiled, int max_period,
+                                                   bool deferred_boards) {
     uint64_t h1 = 0, h2 = 0;
     uint32_t pop = 0;
     compute_canon_hashes(pat, rule.sym, h1, h2, pop);
@@ -711,8 +741,9 @@ const std::string& FastAshCache::get_or_encode(const Pattern2D& pat,
     }
 
     ++misses_;
-    std::string code = compiled ? encode_apgcode(pat, *compiled, max_period)
-                                : encode_apgcode(pat, rule, max_period);
+    std::string code = !compiled ? encode_apgcode(pat, rule, max_period) :
+        deferred_boards ? encode_apg_layout<true>(pat, *compiled, max_period) :
+                          encode_apg_layout<false>(pat, *compiled, max_period);
 
     size_t dst = base;
     if (slots_[base].occupied && !(slots_[base].hash1 == h1 && slots_[base].hash2 == h2)) {

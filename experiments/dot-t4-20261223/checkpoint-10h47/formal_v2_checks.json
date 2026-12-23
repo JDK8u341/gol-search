@@ -1,0 +1,37 @@
+{
+  "G5-flags-0.bin": {
+    "same": true,
+    "bytes": 32768,
+    "sha256": "46e5c2a3e02711267cf6d4511fa340e77904767d7b495298516754ac265397f0"
+  },
+  "G6-flags-0.bin": {
+    "same": true,
+    "bytes": 37840,
+    "sha256": "caea81746a5cec66d3eb32fb83845fa181e810f07398539c36b66ffa84d59cf0"
+  },
+  "G6-seeds.bin": {
+    "same": true,
+    "bytes": 19374080,
+    "sha256": "3ec371aff89fecd8b1be641b3cd4e57a351094eb25e647638ea42e2f3c241bdf"
+  },
+  "G5-flags-1.bin": {
+    "same": true,
+    "bytes": 32768,
+    "sha256": "46e5c2a3e02711267cf6d4511fa340e77904767d7b495298516754ac265397f0"
+  },
+  "G4-flags-0.bin": {
+    "same": true,
+    "bytes": 32768,
+    "sha256": "ba468e9460fca4d071ffe0450037382f21b411494d08957172c297d0cc2c6fde"
+  },
+  "G4-flags-1.bin": {
+    "same": true,
+    "bytes": 32768,
+    "sha256": "ba468e9460fca4d071ffe0450037382f21b411494d08957172c297d0cc2c6fde"
+  },
+  "G6-flags-1.bin": {
+    "same": true,
+    "bytes": 37840,
+    "sha256": "caea81746a5cec66d3eb32fb83845fa181e810f07398539c36b66ffa84d59cf0"
+  }
+}

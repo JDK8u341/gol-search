@@ -210,7 +210,7 @@ __global__ void gun_generate_rows(const uint8_t* prefix, uint32_t prefix_len,
                                          rows + static_cast<size_t>(i) * 64u);
 }
 
-template <GpuRuleTier Tier>
+template <GpuRuleTier Tier, bool Columns = false>
 __global__ void gun_stage_a_kernel(int source_mode,
                                    uint64_t base_soup_idx,
                                    uint64_t prng_seed_hash,
@@ -300,8 +300,8 @@ __global__ void gun_stage_a_kernel(int source_mode,
             uint2 s = make_uint2(__shfl_down_sync(mask, in_t.x, 1), __shfl_down_sync(mask, in_t.y, 1));
             if (lane == 0u) n = make_uint2(0u, 0u);
             if (lane == 31u) s = make_uint2(0u, 0u);
-            out_t = detail::eval_rule_row64_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, n, in_t, in_b);
-            out_b = detail::eval_rule_row64_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, in_t, in_b, s);
+            out_t = detail::eval_rule_row64_tier<Tier, Columns>(c_gun_plan, s_dyn_regs, 128u, tid, n, in_t, in_b);
+            out_b = detail::eval_rule_row64_tier<Tier, Columns>(c_gun_plan, s_dyn_regs, 128u, tid, in_t, in_b, s);
         }
     };
 
@@ -377,7 +377,7 @@ __global__ void gun_stage_a_kernel(int source_mode,
 //   - Promotes ONLY genuine >128x128 expanders to Stage C (256x256)
 // =============================================================================
 
-template <GpuRuleTier Tier>
+template <GpuRuleTier Tier, bool Columns = false>
 __global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
                                        const uint64_t* __restrict__ d_b_rows,
                                        const int* __restrict__ d_b_gen,
@@ -463,7 +463,7 @@ __global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
         {
             const uint4 rn = load_row(buf, y);
             const uint4 rs = load_row(buf, y + 2);
-            p1 = detail::eval_rule_row128_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, rn, p2, rs);
+            p1 = detail::eval_rule_row128_tier<Tier, Columns>(c_gun_plan, s_dyn_regs, 128u, tid, rn, p2, rs);
             buf ^= 1;
             store_row(buf, y + 1, p1);
         }
@@ -471,7 +471,7 @@ __global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
         {
             const uint4 rn = load_row(buf, y);
             const uint4 rs = load_row(buf, y + 2);
-            cur = detail::eval_rule_row128_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, rn, p1, rs);
+            cur = detail::eval_rule_row128_tier<Tier, Columns>(c_gun_plan, s_dyn_regs, 128u, tid, rn, p1, rs);
             buf ^= 1;
             store_row(buf, y + 1, cur);
         }
@@ -681,7 +681,7 @@ __global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
 //   - Zero false negatives: conservatively passes border_256 or active-at-horizon!
 // =============================================================================
 
-template <GpuRuleTier Tier>
+template <GpuRuleTier Tier, bool Columns = false>
 __global__ void gun_stage_c_256_kernel(const uint32_t* __restrict__ d_c_indices,
                                        const uint4* __restrict__ d_c_rows,
                                        const int* __restrict__ d_c_gen,
@@ -760,8 +760,8 @@ __global__ void gun_stage_c_256_kernel(const uint32_t* __restrict__ d_c_indices,
                              uint32_t o0[8], uint32_t o1[8]) {
         const uint32_t* rn0 = s_plane[in_buf][y0];
         const uint32_t* rs1 = s_plane[in_buf][y1 + 2];
-        detail::eval_rule_row256_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, rn0, r0, r1, o0);
-        detail::eval_rule_row256_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, r0, r1, rs1, o1);
+        detail::eval_rule_row256_tier<Tier, Columns>(c_gun_plan, s_dyn_regs, 128u, tid, rn0, r0, r1, o0);
+        detail::eval_rule_row256_tier<Tier, Columns>(c_gun_plan, s_dyn_regs, 128u, tid, r0, r1, rs1, o1);
         const int out_buf = in_buf ^ 1;
         #pragma unroll
         for (int w = 0; w < 8; ++w) {
@@ -1324,7 +1324,7 @@ struct GunWorkspaceLease {
     GunWorkspaceLease& operator=(const GunWorkspaceLease&) = delete;
 };
 
-template <GpuRuleTier Tier>
+template <GpuRuleTier Tier, bool Columns = false>
 bool dispatch_gun_stages(GunCudaWorkspace& ws,
                          const GpuRulePlan& plan,
                          int source_mode,
@@ -1367,7 +1367,7 @@ bool dispatch_gun_stages(GunCudaWorkspace& ws,
         init = rows;
     }
     const uint32_t blocks_a = (chunk_n + 3u) / 4u;
-    gun_stage_a_kernel<Tier><<<blocks_a, 128, dyn_bytes, ws.stream>>>(
+    gun_stage_a_kernel<Tier, Columns><<<blocks_a, 128, dyn_bytes, ws.stream>>>(
         source_mode, base_soup_idx, prng_seed_hash, width, height, density_pct, init,
         chunk_n, screen_gen, max_gen,
         ws.d_hit_flags, ws.d_b_indices, ws.d_b_rows, ws.d_b_gen, ws.d_b_count);
@@ -1380,7 +1380,7 @@ bool dispatch_gun_stages(GunCudaWorkspace& ws,
 
     const uint32_t nb = ws.h_counts[0];
     if (nb > 0u) {
-        gun_stage_b_128_kernel<Tier><<<nb, 128, dyn_bytes, ws.stream>>>(
+        gun_stage_b_128_kernel<Tier, Columns><<<nb, 128, dyn_bytes, ws.stream>>>(
             ws.d_b_indices, ws.d_b_rows, ws.d_b_gen, nb, gpu_horizon,
             ws.d_hit_flags, ws.d_c_indices, ws.d_c_rows, ws.d_c_gen, ws.d_c_count);
         if (cudaGetLastError() != cudaSuccess) return false;
@@ -1392,7 +1392,7 @@ bool dispatch_gun_stages(GunCudaWorkspace& ws,
 
         const uint32_t nc = ws.h_counts[1];
         if (nc > 0u) {
-            gun_stage_c_256_kernel<Tier><<<nc, 128, dyn_bytes, ws.stream>>>(
+            gun_stage_c_256_kernel<Tier, Columns><<<nc, 128, dyn_bytes, ws.stream>>>(
                 ws.d_c_indices, ws.d_c_rows, ws.d_c_gen, nc, gpu_horizon, max_period, ws.d_hit_flags);
             if (cudaGetLastError() != cudaSuccess) return false;
         }
@@ -1406,7 +1406,7 @@ bool dispatch_gun_stages(GunCudaWorkspace& ws,
 }
 
 bool run_gun_chunk(GunCudaWorkspace& ws,
-                   const GpuRulePlan& plan,
+                   const detail::DeviceRulePlan& plan,
                    int source_mode,
                    uint64_t base_soup_idx,
                    uint32_t prefix_len,
@@ -1429,6 +1429,11 @@ bool run_gun_chunk(GunCudaWorkspace& ws,
                 ws, plan, source_mode, base_soup_idx, prefix_len, sym_spec,
                 prng_seed_hash, width, height, density_pct, chunk_n, screen_gen, max_gen, max_period);
         case GpuRuleTier::IntPatch:
+            if (plan.use_center_columns()) {
+                return dispatch_gun_stages<GpuRuleTier::IntPatch, true>(
+                    ws, plan, source_mode, base_soup_idx, prefix_len, sym_spec,
+                    prng_seed_hash, width, height, density_pct, chunk_n, screen_gen, max_gen, max_period);
+            }
             return dispatch_gun_stages<GpuRuleTier::IntPatch>(
                 ws, plan, source_mode, base_soup_idx, prefix_len, sym_spec,
                 prng_seed_hash, width, height, density_pct, chunk_n, screen_gen, max_gen, max_period);

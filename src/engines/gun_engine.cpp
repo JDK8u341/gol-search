@@ -1,4 +1,5 @@
 #include "golx/progress.hpp"
+#include "gun_compact_motion.hpp"
 #include "golx/engines/gun_engine.hpp"
 
 #include <algorithm>
@@ -1122,6 +1123,8 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
         checkpoints.push_back(max_gen);
     }
 
+    const bool use_compact_motion = rule.kind==RuleKind::B3S23 &&
+        [] {const char* e=std::getenv("GOLX_GUN_COMPACT_MOTION");return e&&std::string_view(e)=="1";}();
     auto strip_outward_ships = [&](const SparseTileGrid& grid, Pattern2D& out_core,
                                    int64_t& out_ox, int64_t& out_oy,
                                    bool& had_ships) -> bool {
@@ -1149,8 +1152,10 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
                 if (it != motions.end()) {
                     ct.si = it->second;
                 } else {
-                    const auto ship = detect_pure_spaceship(pattern, ct.mc.min_x, ct.mc.min_y, compiled, 32);
-                    if (ship.valid) ct.si = {ship.dx, ship.dy};
+                    if(!use_compact_motion || !detail::compact_motion(pattern,compiled,32,ct.si.dx,ct.si.dy)) {
+                        const auto ship = detect_pure_spaceship(pattern, ct.mc.min_x, ct.mc.min_y, compiled, 32);
+                        if (ship.valid) ct.si={ship.dx,ship.dy};
+                    }
                     if (key && motions.size() < 4096) motions.emplace(key, ct.si);
                 }
                 ct.is_ship = ct.si.dx != 0 || ct.si.dy != 0;

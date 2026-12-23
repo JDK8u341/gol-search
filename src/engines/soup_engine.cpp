@@ -7371,13 +7371,13 @@ SoupResult run_soup_search(const SoupConfig& cfg,
                 auto encode_one = [&](WorkerContext& ctx, uint32_t u) {
                     if (is_patho[u] == 2u) {
                         const Pattern2D& p = *unique_ptrs[u];
-                        const std::string w = encode_wechsler(p, rule.sym);
+                        const std::string w = encode_deferred_wechsler(p, rule.sym);
                         unique_codes[u] = (w == "#")
                             ? ("ov_s" + std::to_string(p.cells.size()))
                             : ("xs" + std::to_string(p.cells.size()) + "_" + w);
                     } else {
-                        unique_codes[u] = ctx.ash_cache.get_or_encode(
-                            *unique_ptrs[u], rule, &compiled, max_p);
+                        unique_codes[u] = ctx.ash_cache.get_or_encode_deferred(
+                            *unique_ptrs[u], rule, compiled, max_p);
                     }
                 };
                 if (todo_cpu.size() < 16 || n_threads == 1) {

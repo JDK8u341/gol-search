@@ -1,0 +1,21 @@
+{
+  "baseline": "43ba3424e6068da274bbb5109c30456d09a62c42",
+  "start": "e031d0f23114fcdbef3be4c3688f6b23d2ba2c39",
+  "source_patch_sha256": "eb7d6b556a33148c366139a5a694726a84f46cc5aa63bd39fbe8f3e8efb4d665",
+  "gpu_flags": {
+    "GOLX_GPU_FIXED_PROBE": "1",
+    "GOLX_GPU_FIXED_WIDE": "1",
+    "GOLX_GUN_COMPACT_MOTION": "1"
+  },
+  "device": "Tesla T4, 580.82.07, 15360 MiB",
+  "config": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2025 NVIDIA Corporation\nBuilt on Wed_Aug_20_01:58:59_PM_PDT_2025\nCuda compilation tools, release 13.0, V13.0.88\nBuild cuda_13.0.r13.0/compiler.36424714_0",
+  "compiler": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+  "tests": "CUDA G4-6 reason/ordered inputs independently replayed; all-six --require-speedups checked separately",
+  "binary_sha256": "b68372788c00a8dd6ac2c9818468dfee8ecfaea2f8ce75053cd82231dbf5b023",
+  "accepted_increment_from_50b7": [
+    "gol-gun-compact-motion.patch",
+    "gol-soup-scoped-bitphase.patch",
+    "gol-soup-b2-ray-slack-selected.patch",
+    "gol-soup-gun-isolated-columns.patch"
+  ]
+}

@@ -18,6 +18,10 @@ namespace golx {
 // Returns "#" if the pattern exceeds apgmera's Wechsler bounds.
 std::string encode_wechsler(const Pattern2D& pat, const RuleSymmetry& sym);
 
+// For objects already routed to deferred compact-ash classification. The
+// result is identical to the general coordinate-list encoder.
+std::string encode_deferred_wechsler(const Pattern2D& pat, const RuleSymmetry& sym);
+
 // Simulates `obj` under `rule` to detect exact period & displacement and
 // produces standard Catagolue apgcode (xs/xp/xq/ov_/zz_LINEAR/PATHOLOGICAL).
 std::string encode_apgcode(const Pattern2D& obj,
@@ -56,10 +60,20 @@ public:
                                      const CompiledRule* compiled = nullptr,
                                      int max_period = 1048576);
 
+    // Deferred batches already have compact phase boards; only this entry
+    // point opts in to the transposed-bitboard short-cycle encoder.
+    const std::string& get_or_encode_deferred(const Pattern2D& pat,
+                                              const RuleSpec& rule,
+                                              const CompiledRule& compiled,
+                                              int max_period);
+
     size_t hits() const { return hits_; }
     size_t misses() const { return misses_; }
 
 private:
+    const std::string& get_or_encode_impl(const Pattern2D& pat, const RuleSpec& rule,
+                                          const CompiledRule* compiled, int max_period,
+                                          bool deferred_boards);
     struct Entry {
         uint64_t hash1 = 0;
         uint64_t hash2 = 0;

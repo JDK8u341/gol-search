@@ -15,6 +15,7 @@
 #include "soup_vertical_life.cuh"
 #include "soup_tile_wake.hpp"
 #include "ash_translation.hpp"
+#include "soup_ray_slack.hpp"
 #include "period_history.hpp"
 
 namespace golx::cuda {
@@ -468,7 +469,7 @@ __global__ void stage_a_compat_kernel(const GpuRulePlan* __restrict__ d_plan,
 // Stage A: Warp-Per-Soup 64x64 + Warp-Local Exact 8-Shape GPU Ash Stripping
 // -----------------------------------------------------------------------------
 
-template <GpuRuleTier Tier>
+template <GpuRuleTier Tier, bool Columns = false>
 __global__ void stage_a_pipeline_kernel(const uint64_t* __restrict__ d_init_64,
                                         uint32_t cnt,
                                         uint64_t base_soup_idx,
@@ -509,8 +510,8 @@ __global__ void stage_a_pipeline_kernel(const uint64_t* __restrict__ d_init_64,
             at = detail::vertical_life64(n, a, b);
             bt = detail::vertical_life64(a, b, s);
         } else {
-            at = detail::eval_rule_row64_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid, n, a, b);
-            bt = detail::eval_rule_row64_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid, a, b, s);
+            at = detail::eval_rule_row64_tier<Tier, Columns>(c_soup_plan, s_dyn_regs, 128u, tid, n, a, b);
+            bt = detail::eval_rule_row64_tier<Tier, Columns>(c_soup_plan, s_dyn_regs, 128u, tid, a, b, s);
         }
     };
 
@@ -544,6 +545,12 @@ __global__ void stage_a_pipeline_kernel(const uint64_t* __restrict__ d_init_64,
                 detail::vertical_life(north, center, south, out);
                 return out[0];
             } else {
+                if constexpr (Columns) {
+                    const uint32_t nr[1]={n}, cr[1]={row}, sr[1]={s};
+                    uint32_t out[1];
+                    detail::center_orbit_columns<1>(nr, cr, sr, out, 1u);
+                    return out[0];
+                }
                 return detail::eval_rule_word_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid,
                     s >> 1, s, s << 1, row >> 1, row << 1, n >> 1, n, n << 1, row);
             }
@@ -813,7 +820,7 @@ __global__ void stage_a_pipeline_kernel(const uint64_t* __restrict__ d_init_64,
 //     if a peeled-ship soup ever aborts!)
 // -----------------------------------------------------------------------------
 
-template <GpuRuleTier Tier>
+template <GpuRuleTier Tier, bool Columns = false>
 __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __restrict__ d_init_64,
                                    const uint64_t* __restrict__ d_b_in_cur,
                                    const uint64_t* __restrict__ d_b_in_prev,
@@ -911,6 +918,8 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
         uint32_t out[4] = {old.x, old.y, old.z, old.w};
         if constexpr (Tier == GpuRuleTier::B3S23Fast) {
             detail::vertical_life_masked(n, c, s, out, columns);
+        } else if constexpr (Columns) {
+            detail::center_orbit_columns<4>(n, c, s, out, columns);
         } else {
             #pragma unroll
             for (int w = 0; w < 4; ++w) {
@@ -1719,6 +1728,7 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
     __shared__ uint4 s_halo[2][16][2];
     __shared__ uint32_t s_warp_red[8];
     __shared__ uint32_t s_loop_flags[2];
+    __shared__ int ray_warp_min[8];
     __shared__ uint32_t s_changed_cols[2][8];
     __shared__ uint32_t s_work_idx;
     __shared__ uint32_t s_block_flag;
@@ -1889,6 +1899,32 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
             return !__syncthreads_or(bad);
         };
 
+        // Positive budgets prove future four-generation checks; changes in
+        // the track set invalidate them. A terminal check of BOTH original
+        // phase boards remains unconditional, whether or not we have a budget.
+        int ray_checks_left=0;
+        auto checked_ray_budget=[&]() -> int {
+            const uint32_t row[8]={cur_lo.x,cur_lo.y,cur_lo.z,cur_lo.w,
+                                   cur_hi.x,cur_hi.y,cur_hi.z,cur_hi.w};
+            int lo=256,hi=-1;
+            #pragma unroll
+            for(int w=0;w<8;++w) if(row[w]) {
+                lo=min(lo,32*w+(__ffs(static_cast<int>(row[w]))-1));
+                hi=max(hi,32*w+31-__clz(row[w]));
+            }
+            int gap=33;
+            if(hi>=0) for(uint32_t k=0;k<s_npeeled && gap>0;++k)
+                gap=min(gap,detail::peeled_ray_row_gap(y,lo,hi,s_peeled[k],gen));
+            #pragma unroll
+            for(int off=16;off;off>>=1)gap=min(gap,__shfl_down_sync(0xffffffffu,gap,off));
+            if(lane==0)ray_warp_min[warp_id]=gap;
+            __syncthreads();
+            int block_gap=33;
+            #pragma unroll
+            for(int w=0;w<8;++w)block_gap=min(block_gap,ray_warp_min[w]);
+            return detail::safe_four_checks(block_gap);
+        };
+
         uint32_t awake_cols = 255u;
         while (gen + 2 <= limit_gen) {
             const uint32_t evolve = steps_since_peel == 0 ? 255u : awake_cols;
@@ -1996,7 +2032,14 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
 
             // Speed-of-light strict ray verification every 4 gens
             if (s_npeeled > 0u && ((steps_in_b2 & 3) == 0)) {
-                if (!verify_all_peeled_rays_256(cur_lo, cur_hi, gen)) {
+                bool clear;
+                if constexpr(Tier==GpuRuleTier::B3S23Fast) {
+                    if(ray_checks_left>0) { --ray_checks_left;clear=true; }
+                    else { ray_checks_left=checked_ray_budget();clear=ray_checks_left>=0; }
+                } else {
+                    clear=verify_all_peeled_rays_256(cur_lo,cur_hi,gen);
+                }
+                if (!clear) {
                     if (tid == 0u) s_peel_aborted = 1u;
                     __syncthreads();
                     break;
@@ -2161,6 +2204,7 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
                             const uint32_t rem_nz = cur_lo.x | cur_lo.y | cur_lo.z | cur_lo.w |
                                                     cur_hi.x | cur_hi.y | cur_hi.z | cur_hi.w;
                             steps_since_peel = 0;
+                            ray_checks_left=0; // newly peeled track has no certificate yet
                             hash_cnt = 0;
                             cand_period_slots = 0;
                             if (!__syncthreads_or(rem_nz != 0u)) {
@@ -3368,7 +3412,7 @@ struct WorkspaceLease {
     WorkspaceLease& operator=(const WorkspaceLease&) = delete;
 };
 
-template <GpuRuleTier Tier>
+template <GpuRuleTier Tier, bool Columns = false>
 bool launch_soup_tier(StreamSlot& sl,
                       const GpuRulePlan& plan,
                       uint32_t cnt,
@@ -3400,7 +3444,7 @@ bool launch_soup_tier(StreamSlot& sl,
             (void)cudaFuncSetAttribute(stage_b2_256_kernel<Tier>,
                                        cudaFuncAttributePreferredSharedMemoryCarveout,
                                        cudaSharedmemCarveoutMaxShared);
-            (void)cudaFuncSetAttribute(stage_b_128_kernel<Tier>,
+            (void)cudaFuncSetAttribute(stage_b_128_kernel<Tier,Columns>,
                                        cudaFuncAttributePreferredSharedMemoryCarveout,
                                        cudaSharedmemCarveoutMaxShared);
         }
@@ -3408,7 +3452,7 @@ bool launch_soup_tier(StreamSlot& sl,
 
     if (!bypass_stage_a) {
         const uint32_t a_blocks = (cnt + 3u) / 4u;
-        stage_a_pipeline_kernel<Tier><<<a_blocks, 128, dyn_bytes, sl.stream>>>(
+        stage_a_pipeline_kernel<Tier,Columns><<<a_blocks, 128, dyn_bytes, sl.stream>>>(
             sl.d_init_64, cnt, base_idx, sample_count, eff_stage_a_max, max_gen,
             ash_enable_mask, sl.d_counts, sl.d_a_headers, sl.d_a_payload,
             sl.d_b_in_cur, sl.d_b_in_prev, sl.d_b_in_meta);
@@ -3417,7 +3461,7 @@ bool launch_soup_tier(StreamSlot& sl,
 
     if (max_gen > 0) {
         const uint32_t b_blocks = std::min<uint32_t>(cnt, 512u);
-        stage_b_128_kernel<Tier><<<b_blocks, 128, dyn_bytes, sl.stream>>>(
+        stage_b_128_kernel<Tier,Columns><<<b_blocks, 128, dyn_bytes, sl.stream>>>(
             sl.d_init_64, sl.d_b_in_cur, sl.d_b_in_prev, sl.d_b_in_meta,
             cnt, bypass_stage_a, base_idx, sample_count, max_gen, limit_gen,
             ash_enable_mask, allow_odd_phase, enable_stage_b2, b2_cap,
@@ -3777,6 +3821,12 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
                     limit_gen, bypass_stage_a, cfg.ash_strip.enable_mask, cfg.allow_stage_b_odd_phase,
                     cfg.enable_stage_b2_256, ws.cap_b2, want_b3, ws.cap_b3, ws.cap_peeled);
             case GpuRuleTier::IntPatch:
+                if (device_plan.use_center_columns()) {
+                    return launch_soup_tier<GpuRuleTier::IntPatch, true>(
+                        sl, plan, cnt, base_idx, cfg.sample_count, eff_stage_a_max, cfg.max_gen,
+                        limit_gen, bypass_stage_a, cfg.ash_strip.enable_mask, cfg.allow_stage_b_odd_phase,
+                        cfg.enable_stage_b2_256, ws.cap_b2, want_b3, ws.cap_b3, ws.cap_peeled);
+                }
                 return launch_soup_tier<GpuRuleTier::IntPatch>(
                     sl, plan, cnt, base_idx, cfg.sample_count, eff_stage_a_max, cfg.max_gen,
                     limit_gen, bypass_stage_a, cfg.ash_strip.enable_mask, cfg.allow_stage_b_odd_phase,
