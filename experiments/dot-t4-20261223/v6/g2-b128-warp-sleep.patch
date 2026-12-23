@@ -1,0 +1,535 @@
+diff --git a/src/cuda/soup_cuda.cu b/src/cuda/soup_cuda.cu
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -15,11 +15,15 @@
+ #include "stream_parking.cuh"
+ #include "soup_vertical_life.cuh"
+ #include "soup_tile_wake.hpp"
++#include "soup_warp_vote.hpp"
+ #include "ash_translation.hpp"
+ #include "soup_ray_slack.hpp"
+ #include "period_history.hpp"
+ #include "orbit_fleet64.hpp"
+ #include <cstdlib>
++#ifdef GOLX_WARP_SLEEP_SHADOW
++#include <cstdio>
++#endif
+ 
+ namespace golx::cuda {
+ namespace {
+@@ -159,6 +163,10 @@
+     int32_t gen_peeled;
+ };
+ 
++#ifdef GOLX_WARP_SLEEP_SHADOW
++#include "soup_warp_vote_audit.cuh"
++#endif
++
+ struct alignas(8) B2PeeledCarry {
+     uint32_t orig_b_idx;
+     uint32_t n_peeled;
+@@ -889,7 +897,7 @@
+ //     if a peeled-ship soup ever aborts!)
+ // -----------------------------------------------------------------------------
+ 
+-template <GpuRuleTier Tier, bool Columns = false>
++template <GpuRuleTier Tier, bool Columns = false, bool CacheSleepingWarps = false>
+ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __restrict__ d_init_64,
+                                    const uint64_t* __restrict__ d_b_in_cur,
+                                    const uint64_t* __restrict__ d_b_in_prev,
+@@ -915,6 +923,7 @@
+                                    B2PeeledCarry* __restrict__ d_b2_in_peeled,
+                                    GpuExportedShip* __restrict__ d_peeled_out,
+                                    uint32_t peeled_cap) {
++    static_assert(!CacheSleepingWarps || Columns, "cached sleep variant requires the exact column tier");
+     extern __shared__ uint32_t s_dyn_regs[];
+     __shared__ uint32_t s_plane[130][4];
+     __shared__ uint4 s_halo[2][8];
+@@ -1101,6 +1110,14 @@
+             return !__syncthreads_or(bad);
+         };
+ 
++#ifdef GOLX_WARP_SLEEP_SHADOW
++        __shared__ unsigned qa_golden[2][4];
++        unsigned qa_sleep=0,qa_live=0,qa_neighbor=0,qa_edit=0,qa_wrong=0;
++#endif
++        // At entry and after a native edit all four columns are evaluated.
++        // Only the two value-derived bits are reusable; all change bits must
++        // be freshly zero on a sleeping warp, even after an active neighbour.
++        uint32_t retained_value_bits = 0;
+         uint32_t awake_cols = 15u;
+         while (gen + 2 <= limit_gen) {
+             // Ship removal edits the current phase after the votes. Always
+@@ -1118,47 +1135,100 @@
+             steps_in_b += 2;
+             steps_since_peel += 2;
+ 
+-            const uint32_t both_x = cur_new.x | p1_new.x;
+-            const uint32_t both_y = cur_new.y | p1_new.y;
+-            const uint32_t both_z = cur_new.z | p1_new.z;
+-            const uint32_t both_w = cur_new.w | p1_new.w;
+-
+-            const bool lane_border =
+-                ((both_x & kColBorderLo) != 0u) ||
+-                ((both_w & kColBorderHi) != 0u) ||
+-                ((tid <= 1u || tid >= 126u) && ((both_x | both_y | both_z | both_w) != 0u));
+-            const uint32_t dv[4] = {cur_new.x ^ cur.x, cur_new.y ^ cur.y,
+-                                    cur_new.z ^ cur.z, cur_new.w ^ cur.w};
+-            uint32_t changes = 0u;
+-            #pragma unroll
+-            for (unsigned w = 0; w < 4; ++w) {
+-                changes |= detail::pair_column_wake(dv[w], 1u << w);
+-            }
+-            uint32_t grouped = detail::pack_column_wake<4>(changes, static_cast<unsigned>(lane));
+-            #pragma unroll
+-            for (int delta = 16; delta >= 1; delta >>= 1)
+-                grouped |= __shfl_down_sync(0xffffffffu, grouped, delta);
+-            if (lane == 0) s_changed_cols[fslot][warp_id] = grouped;
+-            const bool lane_nonempty = ((both_x | both_y | both_z | both_w) != 0u);
+-            const bool lane_diff_odd =
+-                (p1_new.x != p1.x) || (p1_new.y != p1.y) ||
+-                (p1_new.z != p1.z) || (p1_new.w != p1.w);
+-
++            uint32_t grouped = 0u;
+             uint32_t warp_bits = 0u;
+-            if (__any_sync(0xFFFFFFFFu, lane_border)) warp_bits |= 1u;
+-            if (grouped & 15u) warp_bits |= 2u;
+-            if (__any_sync(0xFFFFFFFFu, lane_nonempty)) warp_bits |= 4u;
+-            if (__any_sync(0xFFFFFFFFu, lane_diff_odd)) warp_bits |= 8u;
++            if (!CacheSleepingWarps || evolve) {
++                const uint32_t both_x = cur_new.x | p1_new.x;
++                const uint32_t both_y = cur_new.y | p1_new.y;
++                const uint32_t both_z = cur_new.z | p1_new.z;
++                const uint32_t both_w = cur_new.w | p1_new.w;
++
++                const bool lane_border =
++                    ((both_x & kColBorderLo) != 0u) ||
++                    ((both_w & kColBorderHi) != 0u) ||
++                    ((tid <= 1u || tid >= 126u) && ((both_x | both_y | both_z | both_w) != 0u));
++                const uint32_t dv[4] = {cur_new.x ^ cur.x, cur_new.y ^ cur.y,
++                                        cur_new.z ^ cur.z, cur_new.w ^ cur.w};
++                uint32_t changes = 0u;
++                #pragma unroll
++                for (unsigned w = 0; w < 4; ++w) {
++                    changes |= detail::pair_column_wake(dv[w], 1u << w);
++                }
++                grouped = detail::pack_column_wake<4>(changes, static_cast<unsigned>(lane));
++                #pragma unroll
++                for (int delta = 16; delta >= 1; delta >>= 1)
++                    grouped |= __shfl_down_sync(0xffffffffu, grouped, delta);
++                const bool lane_nonempty = ((both_x | both_y | both_z | both_w) != 0u);
++                const bool lane_diff_odd =
++                    (p1_new.x != p1.x) || (p1_new.y != p1.y) ||
++                    (p1_new.z != p1.z) || (p1_new.w != p1.w);
++
++                if (__any_sync(0xFFFFFFFFu, lane_border)) warp_bits |= 1u;
++                if (grouped & 15u) warp_bits |= 2u;
++                if (__any_sync(0xFFFFFFFFu, lane_nonempty)) warp_bits |= 4u;
++                if (__any_sync(0xFFFFFFFFu, lane_diff_odd)) warp_bits |= 8u;
++                if constexpr (CacheSleepingWarps) retained_value_bits = detail::b128_sleep_value_bits(warp_bits);
++            } else {
++                warp_bits = retained_value_bits;
++            }
++#ifdef GOLX_WARP_SLEEP_SHADOW
++            if constexpr (Columns) {
++                // Recompute the ORIGINAL four votes and all three wake strips
++                // on every physical row, including truly sleeping warp pairs.
++                const unsigned raw=wsqa_native_report(cur,p1,cur_new,p1_new,y,lane);
++                if(!lane) {
++                    qa_golden[fslot][warp_id]=raw;
++                    qa_wrong+=raw!=((warp_bits<<12)|grouped);
++                    qa_sleep+=!evolve; qa_live+=(!evolve && (raw&(4u<<12)));
++                    qa_edit+=warp_id==0 && steps_since_peel==2 && evolve==15;
++                }
++            }
++#endif
++            if (lane == 0) {
++                if constexpr (CacheSleepingWarps)
++                    s_changed_cols[fslot][warp_id] = detail::b128_warp_report(grouped, warp_bits);
++                else
++                    s_changed_cols[fslot][warp_id] = grouped;
++            }
+             if (lane == 0)  s_halo[0][warp_id * 2 + 0] = cur_new;
+             if (lane == 31) s_halo[0][warp_id * 2 + 1] = cur_new;
+-            if (tid == 0u)  s_loop_flags[fslot ^ 1] = 0u;
+-            if (lane == 0 && warp_bits != 0u) atomicOr(&s_loop_flags[fslot], warp_bits);
++            // Halo publications and both CTA barriers remain unconditional.
++            // The native rim scanner may have re-used odd-halo scratch even
++            // when it found no removable ship, so a sleeping warp still writes.
++            if constexpr (!CacheSleepingWarps) {
++                if (tid == 0u)  s_loop_flags[fslot ^ 1] = 0u;
++                if (lane == 0 && warp_bits != 0u) atomicOr(&s_loop_flags[fslot], warp_bits);
++            }
+             __syncthreads();
+ 
+-            const uint32_t bflags = s_loop_flags[fslot];
+-            awake_cols = detail::merge_column_wake<4>(s_changed_cols[fslot][warp_id],
+-                warp_id > 0 ? s_changed_cols[fslot][warp_id - 1] : 0u,
+-                warp_id < 3 ? s_changed_cols[fslot][warp_id + 1] : 0u);
++            uint32_t bflags;
++            if constexpr (CacheSleepingWarps) {
++                // Four distinct warp-owned reports. Bits [0,12) are the same
++                // wake strips as the native kernel; [12,16) are its four votes.
++                const uint32_t* r = s_changed_cols[fslot];
++                const uint32_t own = r[warp_id], north = r[(warp_id+3)&3];
++                const uint32_t south = r[(warp_id+1)&3], other = r[warp_id^2];
++                bflags = detail::b128_block_votes(own, north, south, other);
++                awake_cols = detail::merge_column_wake<4>(own, warp_id ? north : 0u,
++                                                          warp_id < 3 ? south : 0u);
++            } else {
++                bflags = s_loop_flags[fslot];
++                awake_cols = detail::merge_column_wake<4>(s_changed_cols[fslot][warp_id],
++                    warp_id > 0 ? s_changed_cols[fslot][warp_id - 1] : 0u,
++                    warp_id < 3 ? s_changed_cols[fslot][warp_id + 1] : 0u);
++            }
++#ifdef GOLX_WARP_SLEEP_SHADOW
++            if constexpr (Columns) {
++                if(!lane) {
++                    const unsigned* h=qa_golden[fslot];
++                    unsigned golden=(h[0]|h[1]|h[2]|h[3])>>12;
++                    unsigned halo=detail::merge_column_wake<4>(h[warp_id],warp_id?h[warp_id-1]:0,
++                                                                warp_id<3?h[warp_id+1]:0);
++                    qa_wrong+=golden!=bflags||halo!=awake_cols;
++                    qa_neighbor+=!evolve&&awake_cols;
++                }
++            }
++#endif
+             border_128 = (bflags & 1u) != 0u;
+             p2_eq = (steps_since_peel >= 4) && ((bflags & 2u) == 0u);
+             empty_128 = ((bflags & 4u) == 0u) && !border_128;
+@@ -1483,6 +1553,37 @@
+             empty_128 = (!__syncthreads_or(lane_nonempty)) && !border_128;
+         }
+ 
++#ifdef GOLX_WARP_SLEEP_SHADOW
++        if constexpr (Columns) {
++            WarpSleepRecord& rec=g_wsqa_records[base_soup_idx+soup_local_idx];
++            rec.both[0][y]=cur;rec.both[1][y]=p1;
++            if(!lane){
++                atomicAdd(g_wsqa_counts+2,(unsigned long long)qa_sleep);
++                atomicAdd(g_wsqa_counts+3,(unsigned long long)qa_live);
++                atomicAdd(g_wsqa_counts+4,(unsigned long long)qa_neighbor);
++                atomicAdd(g_wsqa_counts+5,(unsigned long long)qa_edit);
++                atomicAdd(g_wsqa_counts+6,(unsigned long long)qa_wrong);
++            }
++            if(tid==0) {
++                const unsigned reason=unsigned(border_128)|unsigned(p2_eq)<<1|unsigned(empty_128)<<2|
++                    unsigned(hash_periodic)<<3|unsigned(odd_phase)<<4|unsigned(hash_use_p1)<<5|
++                    unsigned(s_peel_aborted!=0)<<6;
++                rec.meta[0]=1; rec.meta[1]=gen;rec.meta[2]=reason;rec.meta[3]=s_npeeled;
++                rec.meta[4]=steps_in_b;rec.meta[5]=steps_since_peel;rec.meta[6]=hash_cnt;
++                rec.meta[7]=cand_period_slots;rec.meta[8]=s_seek_rem;rec.meta[9]=s_seek_target;
++                rec.meta[10]=is_sample;rec.meta[11]=soup_local_idx;
++                for(unsigned j=0;j<s_npeeled;j++){const PeeledSoupShip& a=s_peeled[j];int* v=rec.ships[j];
++                    v[0]=a.x0;v[1]=a.y0;v[2]=a.dx;v[3]=a.dy;v[4]=a.w;v[5]=a.h;v[6]=a.period;v[7]=a.ship_class;v[8]=a.gen_peeled;}
++                atomicAdd(g_wsqa_counts+0,1ull);atomicAdd(g_wsqa_counts+1,(unsigned long long)(steps_in_b/2));
++                atomicAdd(g_wsqa_counts+7,(unsigned long long)border_128);
++                atomicAdd(g_wsqa_counts+8,(unsigned long long)p2_eq);
++                atomicAdd(g_wsqa_counts+9,(unsigned long long)hash_periodic);
++                atomicAdd(g_wsqa_counts+10,(unsigned long long)(s_npeeled>0));
++                atomicAdd(g_wsqa_counts+11,(unsigned long long)(s_peel_aborted!=0));
++                atomicAdd(g_wsqa_counts+12,(unsigned long long)(hash_periodic&&hash_use_p1));
++            }
++        }
++#endif
+         const bool stabilized_clean = (p2_eq || empty_128 || hash_periodic) && !border_128 && (s_peel_aborted == 0u);
+         const bool maxgen_clean = (gen >= max_gen) && !border_128 && (s_peel_aborted == 0u);
+ 
+@@ -3501,7 +3602,7 @@
+     WorkspaceLease& operator=(const WorkspaceLease&) = delete;
+ };
+ 
+-template <GpuRuleTier Tier, bool Columns = false>
++template <GpuRuleTier Tier, bool Columns = false, bool CacheSleepingWarps = false>
+ bool launch_soup_tier(StreamSlot& sl,
+                       const GpuRulePlan& plan,
+                       uint32_t cnt,
+@@ -3533,7 +3634,7 @@
+             (void)cudaFuncSetAttribute(stage_b2_256_kernel<Tier>,
+                                        cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared);
+-            (void)cudaFuncSetAttribute(stage_b_128_kernel<Tier,Columns>,
++            (void)cudaFuncSetAttribute(stage_b_128_kernel<Tier,Columns,CacheSleepingWarps>,
+                                        cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared);
+         }
+@@ -3558,7 +3659,7 @@
+ 
+     if (max_gen > 0) {
+         const uint32_t b_blocks = std::min<uint32_t>(cnt, 512u);
+-        stage_b_128_kernel<Tier,Columns><<<b_blocks, 128, dyn_bytes, sl.stream>>>(
++        stage_b_128_kernel<Tier,Columns,CacheSleepingWarps><<<b_blocks, 128, dyn_bytes, sl.stream>>>(
+             sl.d_init_64, sl.d_b_in_cur, sl.d_b_in_prev, sl.d_b_in_meta,
+             cnt, bypass_stage_a, base_idx, sample_count, max_gen, limit_gen,
+             ash_enable_mask, allow_odd_phase, enable_stage_b2, b2_cap,
+@@ -3892,6 +3993,12 @@
+         if(!sl.d_sparse48 && cudaMalloc(&sl.d_sparse48,sizeof(GpuSparse48Snapshot)*sparse48::maxjobs)!=cudaSuccess){(void)cudaGetLastError();use_s48=false;break;}
+         if(!sl.d_s48jobs && cudaMalloc(&sl.d_s48jobs,sizeof(unsigned)*sparse48::maxjobs)!=cudaSuccess){(void)cudaGetLastError();use_s48=false;break;}
+     }
++#ifdef GOLX_WARP_SLEEP_SHADOW
++    WarpSleepAuditHost ws_audit;
++    if(device_plan.use_center_columns() && !ws_audit.start(cfg.total_soups)) return false;
++#endif
++    const char* sleep_env=std::getenv("GOLX_GPU_SOUP_WARP_SLEEP");
++    const bool cache_sleeping_warps=sleep_env && *sleep_env=='1';
+     const char* fleet_env=std::getenv("GOLX_GPU_SOUP_FLEET");
+     const bool fleet=device_plan.use_center_columns() && fleet_env && *fleet_env=='1';
+     if (fleet) {
+@@ -3933,6 +4040,12 @@
+                     cfg.enable_stage_b2_256, ws.cap_b2, want_b3, ws.cap_b3, ws.cap_peeled);
+             case GpuRuleTier::IntPatch:
+                 if (device_plan.use_center_columns()) {
++                    if (cache_sleeping_warps) {
++                        return launch_soup_tier<GpuRuleTier::IntPatch, true, true>(
++                            sl, plan, cnt, base_idx, cfg.sample_count, eff_stage_a_max, cfg.max_gen,
++                            limit_gen, bypass_stage_a, cfg.ash_strip.enable_mask, cfg.allow_stage_b_odd_phase,
++                            cfg.enable_stage_b2_256, ws.cap_b2, want_b3, ws.cap_b3, ws.cap_peeled, fleet ? ws.d_fleet : nullptr);
++                    }
+                     return launch_soup_tier<GpuRuleTier::IntPatch, true>(
+                         sl, plan, cnt, base_idx, cfg.sample_count, eff_stage_a_max, cfg.max_gen,
+                         limit_gen, bypass_stage_a, cfg.ash_strip.enable_mask, cfg.allow_stage_b_odd_phase,
+@@ -4119,6 +4232,9 @@
+         }
+     }
+ 
++#ifdef GOLX_WARP_SLEEP_SHADOW
++    if (device_plan.use_center_columns() && !ws_audit.finish()) return false;
++#endif
+     return true;
+ }
+ 
+diff --git a/src/cuda/soup_warp_vote.hpp b/src/cuda/soup_warp_vote.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/cuda/soup_warp_vote.hpp
+@@ -0,0 +1,23 @@
++#pragma once
++#include "soup_tile_wake.hpp"
++
++namespace golx::cuda::detail {
++#ifdef __CUDACC__
++#define GOLX_WV_HD __host__ __device__
++#else
++#define GOLX_WV_HD
++#endif
++
++// The 4-column B128 wake occupies exactly three 4-bit strips, below the votes.
++GOLX_WV_HD constexpr std::uint32_t b128_sleep_value_bits(std::uint32_t previous) {
++    return previous & 5u;  // border, nonempty; neither even nor odd has changed
++}
++GOLX_WV_HD constexpr std::uint32_t b128_warp_report(std::uint32_t wake, std::uint32_t votes) {
++    return wake | (votes << 12);
++}
++GOLX_WV_HD constexpr std::uint32_t b128_block_votes(std::uint32_t a, std::uint32_t b,
++                                                     std::uint32_t c, std::uint32_t d) {
++    return (a | b | c | d) >> 12;
++}
++#undef GOLX_WV_HD
++}
+diff --git a/src/cuda/soup_warp_vote_audit.cuh b/src/cuda/soup_warp_vote_audit.cuh
+new file mode 100644
+--- /dev/null
++++ b/src/cuda/soup_warp_vote_audit.cuh
+@@ -0,0 +1,59 @@
++// Unscored device/host instrumentation. Only included by the separately built
++// GOLX_WARP_SLEEP_SHADOW binary; never allocates in the normal executable.
++struct WarpSleepRecord {
++    unsigned meta[12];
++    int ships[kMaxPeeledShips][9];
++    uint4 both[2][128];
++};
++static_assert(sizeof(WarpSleepRecord)==(12+24*9+1024)*4);
++__device__ WarpSleepRecord* g_wsqa_records;
++__device__ unsigned long long g_wsqa_counts[13];
++
++__device__ __forceinline__ uint32_t wsqa_native_report(uint4 a, uint4 b, uint4 n, uint4 o,
++                                                       int y, int lane) {
++    const unsigned d[4]={a.x^n.x,a.y^n.y,a.z^n.z,a.w^n.w};
++    const unsigned live[4]={n.x|o.x,n.y|o.y,n.z|o.z,n.w|o.w};
++    unsigned ct=0;bool nonempty=false;
++#pragma unroll
++    for(int k=0;k<4;k++){ct|=detail::pair_column_wake(d[k],1u<<k);nonempty|=live[k]!=0u;}
++    bool edge=(live[0]&3u)||(live[3]>>30)||((y<2||y>=126)&&nonempty);
++    bool odd_changed=(o.x!=b.x)||(o.y!=b.y)||(o.z!=b.z)||(o.w!=b.w);
++    unsigned grouped=detail::pack_column_wake<4>(ct,lane);
++#pragma unroll
++    for(int k=16;k;k>>=1)grouped|=__shfl_down_sync(0xffffffffu,grouped,k);
++    const unsigned f=(__any_sync(0xffffffffu,edge)?1u:0u) |
++                     (__any_sync(0xffffffffu,d[0]|d[1]|d[2]|d[3])?2u:0u) |
++                     (__any_sync(0xffffffffu,nonempty)?4u:0u) |
++                     (__any_sync(0xffffffffu,odd_changed)?8u:0u);
++    return grouped|(f<<12);
++}
++struct WarpSleepAuditHost {
++    WarpSleepRecord* records=nullptr;
++    const char* dest=nullptr;
++    size_t count=0;
++    ~WarpSleepAuditHost(){if(records)cudaFree(records);}
++    bool start(size_t n){
++        dest=std::getenv("GOLX_WARP_SLEEP_DUMP");
++        if(!dest||!*dest||!n||n>SIZE_MAX/sizeof(WarpSleepRecord))return false;
++        count=n;unsigned long long zeros[13]={};
++        return cudaMalloc(&records,n*sizeof(WarpSleepRecord))==cudaSuccess &&
++               cudaMemset(records,0,n*sizeof(WarpSleepRecord))==cudaSuccess &&
++               cudaMemcpyToSymbol(g_wsqa_records,&records,sizeof(records))==cudaSuccess &&
++               cudaMemcpyToSymbol(g_wsqa_counts,zeros,sizeof(zeros))==cudaSuccess;
++    }
++    bool finish(){
++        unsigned long long stats[13]={};if(cudaMemcpyFromSymbol(stats,g_wsqa_counts,sizeof(stats))!=cudaSuccess)return false;
++        FILE* file=std::fopen(dest,"wb");if(!file)return false;
++        std::vector<WarpSleepRecord> piece(std::min<size_t>(256,count));bool ok=true;
++        for(size_t off=0; off<count && ok; off+=piece.size()){
++            size_t len=std::min(piece.size(),count-off);
++            ok=cudaMemcpy(piece.data(),records+off,len*sizeof(WarpSleepRecord),cudaMemcpyDeviceToHost)==cudaSuccess &&
++               std::fwrite(piece.data(),sizeof(WarpSleepRecord),len,file)==len;
++        }
++        if(std::fclose(file))ok=false;
++        std::fprintf(stderr,"WARP_SLEEP_DEVICE");
++        for(auto n:stats)std::fprintf(stderr," %llu",n);
++        std::fprintf(stderr,"\n");
++        return ok;
++    }
++};
+diff --git a/tests/test_soup_warp_sleep.cpp b/tests/test_soup_warp_sleep.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test_soup_warp_sleep.cpp
+@@ -0,0 +1,74 @@
++// Differential test for B128 observer reuse. The independent transition always
++// advances every physical cell; a sleep vote is never used to generate gold.
++#include "../src/cuda/soup_warp_vote.hpp"
++#include "../src/cuda/column_orbits.hpp"
++#include "golx/rules/rule_compiler.hpp"
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <random>
++using Grid=std::array<uint64_t,256>;
++using namespace golx::cuda::detail;
++namespace {
++uint32_t word(const Grid& a,int y,int w){return uint32_t(a[y*2+(w>>1)]>>(32*(w&1)));}
++struct Stats {uint64_t sleep=0,active=0,stable_sleep=0,halo_wakes=0,full=0;};
++struct Observer {
++ uint32_t wake[4]={15,15,15,15},last[4]={};Stats count;
++ void invalidate(){for(auto& v:wake)v=15;}
++ bool check(const Grid& c,const Grid& oldOdd,const Grid& next,const Grid& odd){
++  uint32_t flags[4]={},change[4]={},reports[4],joined=0;
++  for(int y=0;y<128;y++)for(int w=0;w<4;w++){
++   const int g=y>>5;uint32_t u=word(next,y,w),o=word(odd,y,w),d=u^word(c,y,w),od=o^word(oldOdd,y,w);
++   if((d||od)&&!(wake[g]&(1u<<w)))return false;
++   change[g]|=pack_column_wake<4>(pair_column_wake(d,1u<<w),y&31);
++   uint32_t rim=(y<2||y>=126)?~0u:w==0?3u:w==3?0xc0000000u:0u;
++   if((u|o)&rim)flags[g]|=1;if(d)flags[g]|=2;if(u|o)flags[g]|=4;if(od)flags[g]|=8;
++  }
++  for(int k=0;k<4;k++){
++   joined|=flags[k];if(!wake[k]){++count.sleep;count.stable_sleep+=bool(last[k]&4);
++    if(change[k]||b128_sleep_value_bits(last[k])!=flags[k])return false;
++    reports[k]=b128_warp_report(0,b128_sleep_value_bits(last[k]));
++   }else{++count.active;count.full+=wake[k]==15;last[k]=b128_sleep_value_bits(flags[k]);reports[k]=b128_warp_report(change[k],flags[k]);}
++  }
++  for(int k=0;k<4;k++){const auto own=reports[k],n=reports[(k+3)&3],s=reports[(k+1)&3],opp=reports[k^2];
++   if(b128_block_votes(own,n,s,opp)!=joined)return false;
++   auto want=merge_column_wake<4>(change[k],k?change[k-1]:0,k<3?change[k+1]:0);
++   auto got=merge_column_wake<4>(own,k?n:0,k<3?s:0);if(got!=want)return false;
++   if(!wake[k]&&want)++count.halo_wakes;wake[k]=got;
++  }return true;
++ }
++};
++void set(Grid& b,int x,int y){if(unsigned(x)<128&&unsigned(y)<128)b[y*2+(x>>6)]|=uint64_t(1)<<(x&63);}
++}
++int main(){
++ golx::CompiledRule rule(golx::parse_rule("B3/S2-i34q"));auto* kern=golx::detail::fixed_kernels(rule.cpu());
++ auto step=[&](const Grid& src,Grid& dst) {
++  if(kern && rule.orbit_table()){kern->orbit128(*rule.orbit_table(),src.data(),dst.data());return;}
++  for(int y=0;y<128;++y){uint32_t n[4]{},c[4],s[4]{},out[4];
++   for(int w=0;w<4;++w){if(y)n[w]=word(src,y-1,w);c[w]=word(src,y,w);if(y<127)s[w]=word(src,y+1,w);}
++   center_orbit_columns<4>(n,c,s,out,15u);
++   dst[2*y]=uint64_t(out[0])|(uint64_t(out[1])<<32);
++   dst[2*y+1]=uint64_t(out[2])|(uint64_t(out[3])<<32);
++  }
++ };
++ std::mt19937_64 rng(0x2310f012ull);uint64_t total=0,live=0,woke=0,forced=0;
++ for(int z=0;z<192;z++){
++  Observer obs;Grid a{},o{},n{};int cx=(z%3+1)*32,cy=(z/3%3+1)*32;
++  if(z<32){for(auto& v:a)v=rng();for(auto& v:o)v=rng();}
++  else if(z<96){for(int k=0;k<90;k++)set(a,cx+int(rng()%23)-11,cy+int(rng()%23)-11);
++   for(int k=0;k<14;k++)set(o,int(rng()%128),int(rng()%128));}
++  else{set(a,cx,cy);set(a,cx+1,cy);set(a,cx,cy+1);set(a,cx+1,cy+1);
++   for(int d=0;d<3;d++)set(a,cx+8+d,cy+4);set(a,cx-9,cy+31);set(a,cx-8,cy+32);set(a,cx-7,cy+30);set(a,cx-7,cy+31);set(a,cx-7,cy+32);}
++  for(int j=0;j<68;j++){Grid oldOdd=o;
++   step(a,o);step(o,n);
++   if(!obs.check(a,oldOdd,n,o)){std::fprintf(stderr,"B128 warp observer mismatch at %d/%d\n",z,j);return 1;}
++   if((z+j)%13==6){int k=int(rng()%4),y=(int(rng()%3)+1)*32;
++    for(int h=-2;h<=2;h++)n[(y+h)*2+(k>>1)]&=~(0xffffull<<(k&1?32:0));
++    obs.invalidate();++forced;}
++   a=n;
++  }total+=obs.count.sleep;live+=obs.count.stable_sleep;woke+=obs.count.halo_wakes;
++ }
++ if(!total||!live||!woke||!forced)return 2;
++ std::printf("B128_SLEEP_QA worlds=192 pairs=13056 sleeping_warps=%llu live_sleep=%llu neighbor_wake=%llu edit_resets=%llu\n",(unsigned long long)total,(unsigned long long)live,(unsigned long long)woke,(unsigned long long)forced);
++}
+diff --git a/scripts/check-warp-sleep-native.py b/scripts/check-warp-sleep-native.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/check-warp-sleep-native.py
+@@ -0,0 +1,37 @@
++"""Unscored native T4 audit. Rebuild only soup_cuda.cu; retain actual CLI/dispatch.
++Usage: python3 scripts/check-warp-sleep-native.py /path/to/existing/CUDA-build
++All raw indexed records stay in this temporary directory and are deleted.
++"""
++from pathlib import Path
++import filecmp, os, re, shlex, subprocess as sp, sys, tempfile
++root=Path(__file__).resolve().parents[1]
++build=Path(sys.argv[1]).resolve()
++nvcc=os.environ.get('NVCC','nvcc')
++flags=(build/'CMakeFiles/golx_lib.dir/flags.make').read_text()
++opts=[a for k in ('CUDA_DEFINES','CUDA_INCLUDES','CUDA_FLAGS')
++      for m in [re.search('^'+k+r' = ?(.*)$',flags,re.M)] if m for a in shlex.split(m[1])]
++link=[a for a in shlex.split((build/'CMakeFiles/golx.dir/link.txt').read_text()) if not a.startswith('-Wl,--dependency-file=')]
++with tempfile.TemporaryDirectory(dir=build) as temp:
++ d=Path(temp);o=d/'audit.o';exe=d/'audit'
++ sp.run([nvcc,*opts,'-DGOLX_WARP_SLEEP_SHADOW=1','-I'+str(root/'include'),'-I'+str(root/'src/cuda'),
++         '-c',str(root/'src/cuda/soup_cuda.cu'),'-o',o],cwd=build,check=True)
++ link.insert(link.index('-o'),str(o));link[link.index('-o')+1]=str(exe);sp.run(link,cwd=build,check=True)
++ for j,seed in enumerate(('gpubench_tlife_','warp-audit-unseen-r6_')):
++  both=[]
++  for f in (0,1):
++   dst=d/('records-'+str(f))
++   env=dict(os.environ,GOLX_GPU_SOUP_WARP_SLEEP=str(f),GOLX_WARP_SLEEP_DUMP=str(dst))
++   p=sp.run([exe,'soup','--rule','B3/S2-i34q','--sym','C1','-n','50000','--max-gen','25000','-s',seed,
++             '--backend','gpu','--threads','2','--json',d/'out.json'],cwd=build,env=env,
++             capture_output=True,text=True,check=True)
++   found=re.findall(r'^WARP_SLEEP_DEVICE ([0-9 ]+)$',p.stderr,re.M)
++   if len(found)!=1:raise RuntimeError('missing unscored native observation')
++   r=list(map(int,found[0].split()))
++   if len(r)!=13 or not(dst.is_file() and dst.stat().st_size==50000*5008):raise RuntimeError('bad record count or size')
++   # worlds,pairs,sleep,live-sleep,wakes,native edit resets,mismatches,border,P2,
++   # high period,peeled,ray abort,high period choosing odd phase.
++   if r[0]<10000 or r[1]<500000 or min(r[2:6])<=0 or r[6] or min(r[7:])<=0:raise RuntimeError('native coverage/shadow failed: '+str(r))
++   both.append(r)
++  if both[0]!=both[1] or not filecmp.cmp(d/'records-0', d/'records-1',shallow=False):
++   raise RuntimeError('indexed first stage stop / exact phases / native peel ledger differ')
++  print('WARP_SLEEP_NATIVE_QA',j,*both[1],'ok=True',flush=True)
+diff --git a/docs/B128_SLEEP_EXPERIMENT.md b/docs/B128_SLEEP_EXPERIMENT.md
+new file mode 100644
+--- /dev/null
++++ b/docs/B128_SLEEP_EXPERIMENT.md
+@@ -0,0 +1,17 @@
++# Exact B128 sleeping-warp observers (experimental)
++
++`GOLX_GPU_SOUP_WARP_SLEEP=1` selects a separate native four-warp B128 kernel only under the existing full-table-verified centre-column rule dispatch. Unrecognized rules, Stage A, B256, B512, host continuation and ordinary gun search are unchanged. The variant is off by default. It adds no nominal fixture, warm-up, new device allocation or timing exclusion.
++
++A warp with no awake column reuses both already-existing physical phases by definition of the native radius-two wake: every even and odd row-word is identical to its old value. Therefore its border and nonempty votes are its prior value votes, whereas even-difference, odd-difference and all outgoing wake strips are zero. Entry always evaluates the full mask; any successful native peel explicitly forces a full following pair before sleep can resume. A sleeping warp still re-publishes its halos and joins both original CTA barriers, because the native rim matcher reuses odd-halo scratch even if it ultimately makes no edit. A neighbor can wake a sleeping warp immediately. Four disjoint shared reports contain the old three four-bit wake strips and the four original votes. Their OR replaces a contested shared atomic; no history, ray, order or selected-phase predicate changes.
++
++## Tests
++
++`test_soup_warp_sleep` differentially checks every local and merged vote against an always-dense independent 128-square evolution. It covers empty and occupied sleep, exterior/word/warp seams, P2, generated soups, post-edit invalidation and an independently waking neighboring warp. The public test contains no original benchmark snapshots.
++
++```sh
++python3 scripts/check-warp-sleep-native.py /path/to/existing/cuda-build
++```
++
++This optional test rebuilds just the CUDA translation unit with `GOLX_WARP_SLEEP_SHADOW`. It independently recomputes flags and wakes from the full physical rows every pair, including sleeping warps, on a real device. It runs the same full native engine twice per seed (disabled and enabled) for the original seed and another 50,000-soup seed. Each source index has an exact first-stop generation/reason, chosen phase, both complete 128-square physical phases, history/seek counts and a fully ordered nine-field peeled-ship ledger. These records are compared byte for byte inside the local temporary directory and removed automatically. Only aggregate coverage is printed. Nonempty sleep, cross-warp wake, forced post-edit, border, P2, high period, selected odd phase and native ray abort must actually occur. The audit allocation, shadow votes, files and totals do not exist in the benchmark executable. Never time this binary.
++
++A local replay of the full nonsampled, non-fleet B128 cohort found 2,860,021 sleeping of 5,124,752 warp-pairs and checked all 17,000 first stops. This and SM75 compilation are evidence for trying the variant, not a measured GPU speedup. Compare direct nine fresh G2 and G3 pairs with full outputs and unchanged cold timing before adopting.
