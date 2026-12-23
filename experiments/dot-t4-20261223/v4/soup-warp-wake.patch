@@ -1,0 +1,225 @@
+diff --git a/src/cuda/resident24/onchip24.cuh b/src/cuda/resident24/onchip24.cuh
+index 24d309b..58b5969 100644
+--- a/src/cuda/resident24/onchip24.cuh
++++ b/src/cuda/resident24/onchip24.cuh
+@@ -57,6 +57,39 @@ __device__ __forceinline__ void swake(Onchip&s,Tile*data,int i){
+     while(mask){int d=__ffs(mask)-1;mask&=mask-1;int v=a.n[d];if(v<0)v=sget(s,data,a.x+dx(d),a.y+dy(d));
+         if(s.overflow)return;if(!s.meta[v].queued)smark(s,v,false);}
+ }
++// Inside a frontier expansion membership only moves false -> true. If a
++// source sees every requested neighbor already queued it can never become
++// necessary later in this prefix, including after directory growth. Classify
++// 32 frozen sources together and replay ONLY potentially effectful ones in
++// source/direction order. Newly appended sources enter the next prefix.
++__device__ __forceinline__ void wake_prefix(Onchip&s,Tile*data,bool filter){
++    const int tid=threadIdx.x,l=tid&31;
++    if(filter){
++        if(tid<32){
++            if(!l)s.nn=s.ne=0;
++            int base=0;
++            while(true){
++                const int end=min(base+32,__shfl_sync(full,s.na,0));
++                if(base>=end||__shfl_sync(full,int(s.overflow),0))break;
++                bool need=false;
++                if(base+l<end){const int i=s.q[s.side][base+l];const auto&a=s.meta[i];
++                    unsigned m=a.rim&expand_dirty(a.dirty);
++                    while(m){int d=__ffs(m)-1;m&=m-1;int n=a.n[d];
++                        if(n<0||!s.meta[n].queued){need=true;break;}}}
++                unsigned mask=__ballot_sync(full,need);
++                // Explicit fence separates all old-word metadata reads from
++                // lane zero's ordered mutations under independent scheduling.
++                __syncwarp(full);
++                if(!l){while(mask&&!s.overflow){int bit=__ffs(mask)-1;mask&=mask-1;swake(s,data,s.q[s.side][base+bit]);}}
++                __syncwarp(full);base=end;
++            }
++            if(!l&&s.na>workcap)s.overflow=true;
++        }
++    }else if(!tid){s.nn=s.ne=0;
++        for(int j=0;j<s.na&&!s.overflow;++j){int id=s.q[s.side][j];if(s.meta[id].dirty)swake(s,data,id);}
++        if(s.na>workcap)s.overflow=true;
++    }
++}
+ __device__ __forceinline__ u32 snrow(const Onchip&s,const Tile*data,const SMeta&a,int d,int y){
+     int j=a.n[d];return j>=0&&s.meta[j].pop?data[j].row[y]:0u;
+ }
+@@ -111,11 +144,9 @@ __device__ __forceinline__ void sfused(Tile&a,SMeta&m,Transition&o,int l,bool pa
+     if(!l){flags=summary>>24;o.pop=u16(pop);o.flags=u8(flags);o.diff_rim=u8(summary);o.cur_rim=u8(summary>>8);
+         if(changed){m.prev_nz=bool(flags&16u)||(paired&&pop);m.rim=u8(summary>>16);}}
+ }
+-__device__ __forceinline__ void swave(Onchip&s,Tile*data){
++__device__ __forceinline__ void swave(Onchip&s,Tile*data,bool filtered_wake){
+     int tid=threadIdx.x,warp=tid>>5,lane=tid&31,stride=blockDim.x>>5;
+-    if(!tid){s.nn=s.ne=0;
+-        for(int j=0;j<s.na&&!s.overflow;++j){int i=s.q[s.side][j];if(s.meta[i].dirty)swake(s,data,i);}
+-        if(s.na>workcap)s.overflow=true;}
++    wake_prefix(s,data,filtered_wake);
+     __syncthreads();if(s.overflow)return;
+     for(int first=0;first<s.na;first+=chunk_tiles){int end=min(s.na,first+chunk_tiles);
+         for(int j=first+warp;j<end;j+=stride){const int id=s.q[s.side][j];auto&m=s.meta[id];
+@@ -239,12 +270,10 @@ __device__ __forceinline__ bool mark_sort(Onchip&s,MarkSort& m){
+         s.side^=1;}}
+     __syncthreads();return true;
+ }
+-template<bool Order> __device__ __forceinline__ void plane_wave(Onchip&s,Tile*t,Work*w,MarkSort* order){
++template<bool Order> __device__ __forceinline__ void plane_wave(Onchip&s,Tile*t,Work*w,MarkSort* order,bool filtered_wake){
+ 
+     const int tid=threadIdx.x,l=tid&31,warp=tid>>5,nw=blockDim.x>>5;
+-    if(!tid){s.nn=s.ne=0;for(int j=0;j<s.na&&!s.overflow;++j){
+-        int i=s.q[s.side][j];if(s.meta[i].dirty)swake(s,t,i);}
+-        if(s.na>workcap)s.overflow=true;}
++    wake_prefix(s,t,filtered_wake);
+     __syncthreads();if(s.overflow)return;
+     for(int j=warp;j<s.na;j+=nw){
+         int id=s.q[s.side][j];SMeta&m=s.meta[id];
+@@ -288,7 +317,7 @@ template<bool Order> __device__ __forceinline__ void plane_wave(Onchip&s,Tile*t,
+             else if(b2&&!b3)s.last_odd=true;else if(b3&&!b4)s.last_odd=false;s.last_b4=b4;}
+         s.na=s.nn;s.side^=1;}
+ }
+-template<bool Plane=false,bool Order=false,class E,class P> __device__ __forceinline__ void onchip_span(State<cap>&g,E&e,int bound,P*out,Work*w=nullptr){
++template<bool Plane=false,bool Order=false,class E,class P> __device__ __forceinline__ void onchip_span(State<cap>&g,E&e,int bound,P*out,Work*w=nullptr,bool filtered_wake=false){
+     __shared__ Onchip s;const int tid=threadIdx.x;
+     if(!tid){s.nt=g.nt;s.na=g.na;s.ne=s.nn=s.rounds=s.side=0;s.live=g.live;s.overflow=g.overflow;
+         s.last_odd=g.last_odd;s.last_b4=g.last_b4;s.c=e.c;s.count=e.ntracks;s.after=false;s.why=Gate::run;}
+@@ -302,8 +331,8 @@ template<bool Plane=false,bool Order=false,class E,class P> __device__ __forcein
+         s.why=s.count>track_cap?Gate::capacity:pre(view24<Plane>(s,g.t,w),s.c);}
+     __syncthreads();
+     while(s.why==Gate::run&&s.rounds<bound){
+-        if constexpr(Order){__shared__ MarkSort mark;plane_wave<true>(s,g.t,w,&mark);}
+-        else if constexpr(Plane)plane_wave<false>(s,g.t,w,nullptr);else swave(s,g.t);
++        if constexpr(Order){__shared__ MarkSort mark;plane_wave<true>(s,g.t,w,&mark,filtered_wake);}
++        else if constexpr(Plane)plane_wave<false>(s,g.t,w,nullptr,filtered_wake);else swave(s,g.t,filtered_wake);
+         if(!tid){if(s.overflow)s.why=Gate::capacity;else{++s.rounds;s.c.at+=4;s.c.hist[s.c.count++&31]=s.live;
+             auto cv=view24<Plane>(s,g.t,w);s.why=post(cv,s.c,s.tracks,s.count);
+             if(s.why==Gate::possible_peel&&s.c.device_peel){OnchipErase erase{s,g.t};
+diff --git a/src/cuda/resident24/pool24.cu b/src/cuda/resident24/pool24.cu
+index 8b0ab70..6ebae47 100644
+--- a/src/cuda/resident24/pool24.cu
++++ b/src/cuda/resident24/pool24.cu
+@@ -23,8 +23,8 @@ __global__ void wire_load(BatchState* state,BatchState* before,Execution*exec,co
+     for(int j=tid;j<z.ntracks;j+=blockDim.x)memcpy(e.tracks+j,d+z.na+j*trackw,sizeof(Track));
+     if(!tid){g.nt=z.nt;g.na=z.na;g.ne=g.nn=0;g.overflow=false;g.live=z.live;g.last_b4=z.last_b4;g.last_odd=z.last_odd;e.c=z.ctl;e.ntracks=z.ntracks;}
+ }
+-template<bool Plane,bool Order=false> __global__ void wire_run(BatchState*s,Work*w,Execution*e,const Wire*h,int limit,Pause*p){
+-    int i=blockIdx.x,slot=h[i].slot;onchip_span<Plane,Order>(s[slot],e[slot],limit,p+i,w+slot);
++template<bool Plane,bool Order=false> __global__ void wire_run(BatchState*s,Work*w,Execution*e,const Wire*h,int limit,Pause*p,bool filtered){
++    int i=blockIdx.x,slot=h[i].slot;onchip_span<Plane,Order>(s[slot],e[slot],limit,p+i,w+slot,filtered);
+ }
+ __global__ void wire_pack(const BatchState* state,const BatchState* before,const Execution* e,Wire*h,const Pause*pa,u32*chunks){
+     int i=blockIdx.x,tid=threadIdx.x;Wire&z=h[i];const int slot=z.slot;const auto&g=state[slot];const auto&old=before[slot];const auto&p=pa[i];
+@@ -53,11 +53,11 @@ __global__ void wire_gather(const Wire*h,const u32*chunks,u32*linear){
+     for(int j=threadIdx.x;j<n;j+=blockDim.x)linear[start+j]=chunks[i*maxwords+j];
+ }
+ struct Pool {
+-    int slots;bool bad=false,stats=false,planes=false,order=false;cudaStream_t stream=nullptr;cudaEvent_t ka=nullptr,kb=nullptr,ready=nullptr;
++    int slots;bool bad=false,stats=false,planes=false,order=false,filtered_wake=false;cudaStream_t stream=nullptr;cudaEvent_t ka=nullptr,kb=nullptr,ready=nullptr;
+     BatchState*s=nullptr,*before=nullptr,*mir=nullptr;Work*w=nullptr;Execution*e=nullptr;Wire*h=nullptr,*hh=nullptr;
+     Pause*p=nullptr;u32 *din=nullptr,*dout=nullptr,*chunks=nullptr,*hostin=nullptr,*hostout=nullptr;
+     unsigned long long calls=0,jobs=0,fails=0,rounds=0,h2d=0,d2h=0,assist_checks=0,assist_units=0,added_tracks=0;double kt=0,ct=0;
+-    Pool(int n):slots(n){const char*mode=std::getenv("GOLX_GPU_RESIDENT24_PLANES");planes=mode&&std::atoi(mode)>0;const char*om=std::getenv("GOLX_GPU_RESIDENT24_ORDER");order=om&&std::atoi(om)>0;}
++    Pool(int n):slots(n){const char*mode=std::getenv("GOLX_GPU_RESIDENT24_PLANES");planes=mode&&std::atoi(mode)>0;const char*om=std::getenv("GOLX_GPU_RESIDENT24_ORDER");order=om&&std::atoi(om)>0;const char*fw=std::getenv("GOLX_GPU_RESIDENT24_WAKE");filtered_wake=fw&&std::atoi(fw)>0;}
+     ~Pool(){if(stats&&calls)std::fprintf(stderr,"GOLX_R24_BATCH groups=%llu jobs=%llu accepted_waves=%llu capacity=%llu H2D=%llu D2H=%llu evolve_ms=%.3f driver_ms=%.3f\n",calls,jobs,rounds,fails,h2d,d2h,kt,ct);
+       if(stats&&added_tracks)std::fprintf(stderr,"GOLX_R24_EDITS full_two_phase_tracks=%llu\n",added_tracks);
+       if(stats&&assist_checks)std::fprintf(stderr,"GOLX_R24_ASSIST GPU_wait_checks=%llu useful_quanta=%llu\n",assist_checks,assist_units);
+@@ -95,9 +95,9 @@ struct Pool {
+       if(!ck(cudaMemcpyAsync(h,hh,n*sizeof(Wire),cudaMemcpyHostToDevice,stream))||!ck(cudaMemcpyAsync(din,hostin,total*4,cudaMemcpyHostToDevice,stream)))return false;
+       wire_load<<<n,Block24,0,stream>>>(s,before,e,h,din);if(!ck(cudaGetLastError()))return false;
+       if(stats&&!ck(cudaEventRecord(ka,stream)))return false;
+-      if(order)wire_run<true,true><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p);
+-      else if(planes)wire_run<true><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p);
+-      else wire_run<false><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p);if(!ck(cudaGetLastError()))return false;
++      if(order)wire_run<true,true><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p,filtered_wake);
++      else if(planes)wire_run<true><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p,filtered_wake);
++      else wire_run<false><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p,filtered_wake);if(!ck(cudaGetLastError()))return false;
+       if(stats&&!ck(cudaEventRecord(kb,stream)))return false;
+       wire_pack<<<n,Block24,0,stream>>>(s,before,e,h,p,chunks);if(!ck(cudaGetLastError()))return false;
+       wire_offsets<<<1,1,0,stream>>>(h,n);if(!ck(cudaGetLastError()))return false;
+diff --git a/tests/resident24_batch/README.md b/tests/resident24_batch/README.md
+index 0bff0bc..b86a808 100644
+--- a/tests/resident24_batch/README.md
++++ b/tests/resident24_batch/README.md
+@@ -101,3 +101,13 @@ that stable order. If any absent tile must be created the unchanged native-order
+ device commit runs instead, before any speculative metadata is authoritative.
+ Use the same native device oracle as above with `--order`; the portable shuffled
+ test also accepts compile-time `-DGOLX_V4_ORDER`.
++
++## Warp-filtered frontier wake (independent option)
++`GOLX_GPU_RESIDENT24_WAKE=1` examines 32 ordered frontier sources together.
++If all required neighboring tiles of a source are already queued, their queue
++membership cannot revert before this wake stage ends. Only other sources must
++execute the original ordered wake logic. Newly appended sources are visited;
++missing tiles are still allocated in the same order. No assumption is made
++about rule hints, coordinates, particular soups or benchmark limits. Works
++with or without the versioned-plane and stable-commit options. Add `--wake` to
++the on-chip CUDA differential or `-DGOLX_V4_WAKE` to the portable protocol test.
+diff --git a/tests/resident24_batch/check_onchip.py b/tests/resident24_batch/check_onchip.py
+index a8e671d..ade94aa 100644
+--- a/tests/resident24_batch/check_onchip.py
++++ b/tests/resident24_batch/check_onchip.py
+@@ -16,6 +16,9 @@ oracle=Path(__file__).with_name('oracle_onchip.cuh').read_text()
+ if '--planes' in sys.argv or '--order' in sys.argv:
+     oracle=oracle.replace('Work*,int n','Work*w,int n').replace('onchip_span(states[i],ex,bound,&stop);','onchip_span<true>(states[i],ex,bound,&stop,w+i);')
+     if '--order' in sys.argv:oracle=oracle.replace('onchip_span<true>', 'onchip_span<true,true>')
++if '--wake' in sys.argv:
++    if 'w+i);' in oracle:oracle=oracle.replace('w+i);','w+i,true);')
++    else:oracle=oracle.replace('Work*,int n','Work*w,int n').replace('onchip_span(states[i],ex,bound,&stop);','onchip_span(states[i],ex,bound,&stop,w+i,true);')
+ (src/'oracle_onchip.cuh').write_text(oracle)
+ kit=Path(shutil.which(nvcc) or nvcc).resolve().parent.parent; ld=['-L'+str(x) for x in (kit/'lib64',kit/'lib',kit/'targets/x86_64-linux/lib') if x.exists()]
+ exe=out/'synthetic';subprocess.run([nvcc,*ld,'-O3','-std=c++17','-arch=sm_75',src/'test_resident.cu','-o',exe],check=True)
+diff --git a/tests/resident24_batch/test_versions.cpp b/tests/resident24_batch/test_versions.cpp
+index ef04efd..30a9efe 100644
+--- a/tests/resident24_batch/test_versions.cpp
++++ b/tests/resident24_batch/test_versions.cpp
+@@ -2,6 +2,9 @@
+ // deliberately shuffled rather than performed in native active order. This
+ // is not a throughput test; the device-vs-AVX oracle remains mandatory.
+ #include "state24.hpp"
++#ifdef GOLX_V4_WAKE
++#include "wake_model.hpp"
++#endif
+ #ifdef GOLX_V4_ORDER
+ #include "order_model.hpp"
+ #endif
+@@ -31,7 +34,13 @@ struct Model {
+     }
+     void copy_canonical(State<N>&dst)const{dst=g;for(int j=0;j<g.nt;++j)if(parity[j])std::copy_n(other[j].begin(),32,dst.t[j].row);}
+     bool wave(std::mt19937&rng){
+-        g.nn=g.ne=0;for(int j=0;j<g.na&&!g.overflow;++j){int id=g.active[j];if(g.t[id].dirty)g.wake(id);}if(g.overflow)return false;
++        g.nn=g.ne=0;
++#ifdef GOLX_V4_WAKE
++        wake_test::wake(g);
++#else
++        for(int j=0;j<g.na&&!g.overflow;++j){int id=g.active[j];if(g.t[id].dirty)g.wake(id);}
++#endif
++        if(g.overflow)return false;
+         std::array<unsigned,N> q{},flag{};std::array<Update,N> out{};
+         std::iota(q.begin(),q.begin()+g.na,0);std::shuffle(q.begin(),q.begin()+g.na,rng);
+         for(int idx=0;idx<g.na;++idx){
+diff --git a/tests/resident24_batch/wake_model.hpp b/tests/resident24_batch/wake_model.hpp
+new file mode 100644
+index 0000000..603f8cc
+--- /dev/null
++++ b/tests/resident24_batch/wake_model.hpp
+@@ -0,0 +1,23 @@
++#pragma once
++#include "state24.hpp"
++#include <algorithm>
++#include <cstdio>
++namespace wake_test{
++inline unsigned long long waves=0,groups=0,idle_groups=0,examined=0,needs=0,added=0,grown=0;
++struct Report{~Report(){std::fprintf(stderr,"prewake waves=%llu groups=%llu idle_groups=%llu sources=%llu replay_sources=%llu queue_appends=%llu new_tiles=%llu\n",waves,groups,idle_groups,examined,needs,added,grown);}};
++inline Report statistics;
++template<int N>void wake(r24::State<N>&g){
++    ++waves;
++    for(int base=0;base<g.na&&!g.overflow;){
++        int end=std::min(base+32,g.na);unsigned replay=0; ++groups;
++        // Determine candidates against precisely the immutable queue prefix
++        // before the group. Marking only adds members to the queue.
++        for(int j=base;j<end;++j){int id=g.active[j];const auto&t=g.t[id];unsigned mask=t.rim&r24::expand_dirty(t.dirty);bool needed=false;
++            while(mask){int d=__builtin_ctz(mask);mask&=mask-1;int n=t.nbr[d];if(n<0||!g.t[n].queued){needed=true;break;}}
++            if(needed)replay|=1u<<(j-base);}
++        examined+=end-base;needs+=__builtin_popcount(replay);idle_groups+=!replay;
++        for(;replay&&!g.overflow;replay&=replay-1){int bit=__builtin_ctz(replay),old=g.na,n=g.nt;g.wake(g.active[base+bit]);added+=g.na-old;grown+=g.nt-n;}
++        base=end;
++    }
++}
++}
