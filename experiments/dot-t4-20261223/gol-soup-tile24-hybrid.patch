@@ -1,0 +1,508 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 42f63e0..a25ff5b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -77,6 +77,7 @@ set(GOLX_CUDA_SOURCES)
+ if(GOLX_ENABLE_CUDA)
+     foreach(cu_file
+             src/cuda/soup_cuda.cu
++            src/cuda/tile24_batch.cu
+             src/cuda/soup_cuda_baseline.cu
+             src/cuda/catalyst_cuda.cu
+             src/cuda/gun_cuda.cu)
+diff --git a/include/golx/cuda/tile24_batch.hpp b/include/golx/cuda/tile24_batch.hpp
+new file mode 100644
+index 0000000..8fde1e4
+--- /dev/null
++++ b/include/golx/cuda/tile24_batch.hpp
+@@ -0,0 +1,30 @@
++#pragma once
++#include <cstddef>
++#include <cstdint>
++
++namespace golx::cuda {
++// A task is exactly one CPU 24x24 tile with its cached radius-four halo.
++// The preceding phase is needed only on its core for the CPU sleep predicate.
++struct Tile24Input { std::uint32_t row[32], prev[24]; };
++struct Tile24Output {
++    std::uint32_t cur[24], prev[24];
++    std::uint16_t pop;
++    std::uint8_t diff_rim, cur_rim, pair_rim, flags, pad[2];
++};
++static_assert(sizeof(Tile24Input)==224 && sizeof(Tile24Output)==200);
++#ifdef GOLX_HAS_CUDA
++// Noncopyable private stream/buffers owned by the calling worker. Host
++// pointers remain valid until the next reserve or destruction, never shared.
++struct Tile24Batch {
++    void* opaque = nullptr;
++    Tile24Input* inputs = nullptr;
++    Tile24Output* outputs = nullptr;
++    Tile24Batch()=default;
++    Tile24Batch(const Tile24Batch&)=delete;
++    Tile24Batch& operator=(const Tile24Batch&)=delete;
++    ~Tile24Batch();
++    bool reserve(std::size_t n);
++    bool execute(std::size_t n);
++};
++#endif
++} // namespace golx::cuda
+diff --git a/src/cuda/tile24_batch.cu b/src/cuda/tile24_batch.cu
+new file mode 100644
+index 0000000..d748b98
+--- /dev/null
++++ b/src/cuda/tile24_batch.cu
+@@ -0,0 +1,95 @@
++#include "golx/cuda/tile24_batch.hpp"
++#include <cuda_runtime.h>
++#include <new>
++
++namespace golx::cuda {
++namespace {
++constexpr unsigned all = 0xffffffffu, core = 0x0ffffff0u;
++__device__ __forceinline__ unsigned life(unsigned c,unsigned lane) {
++    unsigned n=__shfl_up_sync(all,c,1),s=__shfl_down_sync(all,c,1);
++    if(lane==0) n=0; if(lane==31) s=0;
++    // Inclusive sum==3, or inclusive sum==4 with the centre alive.
++    unsigned p=n^c^s, q=(n&c)|(n&s)|(c&s);
++    unsigned l=p<<1,r=p>>1, x=l^p^r, y=(l&p)|(l&r)|(p&r);
++    l=q<<1; r=q>>1; unsigned z=l^q^r, w=(l&q)|(l&r)|(q&r);
++    return (x&~w&(z^y)) | (~x&c&((~w&z&y)|(w&~(z|y))));
++}
++__device__ __forceinline__ unsigned rim(unsigned v,unsigned lane) {
++    unsigned m=0;
++    if(v) {
++        bool n=lane<8, s=lane>=24, w=(v&0xf0u)!=0, e=(v&0xf000000u)!=0;
++        m=unsigned(n&&w) | (unsigned(n)<<1) | (unsigned(n&&e)<<2)
++          | (unsigned(w)<<3) | (unsigned(e)<<4) | (unsigned(s&&w)<<5)
++          | (unsigned(s)<<6) | (unsigned(s&&e)<<7);
++    }
++    return m;
++}
++__global__ void advance4(const Tile24Input* in, Tile24Output* out, unsigned n) {
++    const unsigned i=(blockIdx.x*blockDim.x+threadIdx.x)>>5, lane=threadIdx.x&31;
++    if(i>=n)return;
++    const unsigned r0=in[i].row[lane];
++    const bool active_row=lane>=4 && lane<28;
++    const unsigned prev=active_row?in[i].prev[lane-4]:0;
++    unsigned r1=life(r0,lane),r2=life(r1,lane),r3=life(r2,lane),r4=life(r3,lane);
++    const unsigned mask=active_row?core:0u;
++    const unsigned d1=(r1^prev)&mask,d2=(r2^r0)&mask,d3=(r3^r1)&mask,d4=(r4^r2)&mask;
++    // Mirror CPU dt=(r1^prev)|(r2^r0)|(r3^prev)|(r4^r0).
++    // This union equals d1|d2|d3|d4, independently at every bit.
++    const unsigned diff=d1|d2|d3|d4;
++    r3&=mask; r4&=mask;
++    if(active_row) {out[i].prev[lane-4]=r3;out[i].cur[lane-4]=r4;}
++    unsigned m=rim(diff,lane)|(rim(r4,lane)<<8)|(rim(r3|r4,lane)<<16), pop=__popc(r4);
++    #pragma unroll
++    for(int k=16;k;k>>=1){
++        m|=__shfl_down_sync(all,m,k);
++        pop+=__shfl_down_sync(all,pop,k);
++    }
++    unsigned f=unsigned(__any_sync(all,d1))|(unsigned(__any_sync(all,d2))<<1)
++        |(unsigned(__any_sync(all,d3))<<2)|(unsigned(__any_sync(all,d4))<<3)
++        |(unsigned(__any_sync(all,r3))<<4);
++    if(!lane) {
++        out[i].pop=static_cast<std::uint16_t>(pop); out[i].flags=f;
++        out[i].diff_rim=m&255;out[i].cur_rim=(m>>8)&255;out[i].pair_rim=(m>>16)&255;
++        out[i].pad[0]=0;out[i].pad[1]=0;
++    }
++}
++struct Buffers {
++    cudaStream_t stream{};
++    std::size_t capacity=0;
++    Tile24Input* di=nullptr; Tile24Output* dout=nullptr;
++    Tile24Input* hi=nullptr; Tile24Output* hout=nullptr;
++    ~Buffers(){
++        if(stream) cudaStreamSynchronize(stream);
++        if(di)cudaFree(di);if(dout)cudaFree(dout);
++        if(hi)cudaFreeHost(hi);if(hout)cudaFreeHost(hout);
++        if(stream)cudaStreamDestroy(stream);
++    }
++};
++}
++Tile24Batch::~Tile24Batch(){ delete static_cast<Buffers*>(opaque); }
++bool Tile24Batch::reserve(std::size_t n) {
++    if(n==0 || n>(1u<<18)) return false;
++    auto* b=static_cast<Buffers*>(opaque);
++    if(b && b->capacity>=n)return true;
++    std::size_t cap=256;while(cap<n)cap*=2;
++    auto* t=new(std::nothrow) Buffers;
++    if(!t)return false;
++    if(cudaStreamCreateWithFlags(&t->stream,cudaStreamNonBlocking)!=cudaSuccess||
++       cudaMalloc(&t->di,cap*sizeof(*t->di))!=cudaSuccess||
++       cudaMalloc(&t->dout,cap*sizeof(*t->dout))!=cudaSuccess||
++       cudaMallocHost(&t->hi,cap*sizeof(*t->hi))!=cudaSuccess||
++       cudaMallocHost(&t->hout,cap*sizeof(*t->hout))!=cudaSuccess){
++        delete t;return false;
++    }
++    t->capacity=cap;delete b;opaque=t;inputs=t->hi;outputs=t->hout; return true;
++}
++bool Tile24Batch::execute(std::size_t n) {
++    auto* b=static_cast<Buffers*>(opaque);
++    if(!b||!n||n>b->capacity)return false;
++    if(cudaMemcpyAsync(b->di,b->hi,n*sizeof(*b->di),cudaMemcpyHostToDevice,b->stream)!=cudaSuccess)return false;
++    advance4<<<(static_cast<unsigned>(n)+3)/4,128,0,b->stream>>>(b->di,b->dout,static_cast<unsigned>(n));
++    bool ok=cudaGetLastError()==cudaSuccess &&
++        cudaMemcpyAsync(b->hout,b->dout,n*sizeof(*b->dout),cudaMemcpyDeviceToHost,b->stream)==cudaSuccess;
++    return cudaStreamSynchronize(b->stream)==cudaSuccess && ok;
++}
++} // namespace golx::cuda
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index 73af6a7..bd7e69c 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -11,6 +11,7 @@
+ #include <condition_variable>
+ #include <cstdint>
+ #include <cstring>
++#include <cstdlib>
+ #include <limits>
+ #include <mutex>
+ #include <stdexcept>
+@@ -30,6 +31,7 @@
+ #include "golx/core/bit_sim.hpp"
+ #include "golx/cuda/gpu_rule_plan.hpp"
+ #include "golx/cuda/soup_cuda.hpp"
++#include "golx/cuda/tile24_batch.hpp"
+ 
+ namespace golx {
+ namespace {
+@@ -3089,6 +3091,17 @@ struct WorkerContext {
+     FastSparseGrid48 scratch_grid48;
+ 
+     FastSparseGrid24 stage_b_grid24;
++#if defined(GOLX_HAS_CUDA) && (defined(__GNUC__) || defined(__clang__))
++    struct Tile24Job {
++        FastSparseGrid24 g;
++        std::vector<uint32_t> eval;
++        bool prepared = false;
++    };
++    std::vector<Tile24Job> t24_jobs;
++    cuda::Tile24Batch t24_io;
++    bool t24_failed = false;
++#endif
++
+     struct TileBox24 {
+         uint32_t tid;
+         int64_t x0, y0, x1, y1;
+@@ -6079,7 +6092,7 @@ struct WorkerContext {
+ 
+     template<bool NativePopcount>
+     __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2"), always_inline))
+-    inline void step4_grid24_avx512_impl(FastSparseGrid24& g) {
++    inline void prepare_step4_grid24_avx512(FastSparseGrid24& g) {
+         g.next_active_tiles.clear();
+         eval24_tids.clear();
+         sleep24_tids.clear();
+@@ -6131,6 +6144,11 @@ struct WorkerContext {
+             st.queued = false;
+             st.active = false;
+         }
++    }
++
++    template<bool NativePopcount>
++    __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2"), always_inline))
++    inline void evaluate_prepared24_avx512(FastSparseGrid24& g) {
+         const size_t eval_n = eval24_tids.size();
+ 
+         __m512i acc_d1 = _mm512_setzero_si512();
+@@ -6188,6 +6206,13 @@ struct WorkerContext {
+         }
+     }
+ 
++    template<bool NativePopcount>
++    __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2"), always_inline))
++    inline void step4_grid24_avx512_impl(FastSparseGrid24& g) {
++        prepare_step4_grid24_avx512<NativePopcount>(g);
++        evaluate_prepared24_avx512<NativePopcount>(g);
++    }
++
+     __attribute__((target("avx2,popcnt")))
+     void step4_grid24_avx2(FastSparseGrid24& g) {
+         g.next_active_tiles.clear();
+@@ -6276,9 +6301,14 @@ struct WorkerContext {
+         }
+     }
+ 
+-    void run_stage_b_grid24() {
+-        FastSparseGrid24& g = stage_b_grid24;
+-        while (g.in_use) {
++    // One iteration includes all original post-step control decisions, even
++    // reloads, short tails, and nonperiodic retries. GPU work never selects a
++    // stopping phase or skips a host checkpoint.
++    template<bool SingleRound>
++    void run_stage_b_grid24_body(FastSparseGrid24& g, bool step_already_prepared) {
++        bool ran = false;
++        while (g.in_use && (!SingleRound || !ran)) {
++            ran = true;
+             const int rem_gens = cfg.max_gen - g.total_gen();
+             if (rem_gens <= 0 || g.active_tiles.empty() || g.live_pop == 0) {
+                 if (!g.peeled_gliders.empty() && !cfg.allow_glider_peeling && !has_gpu_peeled(g)) {
+@@ -6314,7 +6344,10 @@ struct WorkerContext {
+                 return;
+             }
+ 
+-            if (!g.active_tiles.empty()) {
++            if (SingleRound && step_already_prepared) {
++                // next_active_tiles, four phase flags, r1/current cells, and
++                // live_pop are already the result of this identical 4-step.
++            } else if (!g.active_tiles.empty()) {
+                 if (use_avx512) {
+                     if (cpu.avx512vpopcntdq) step4_grid24_avx512(g);
+                     else step4_grid24_avx512_bw(g);
+@@ -6494,6 +6527,114 @@ struct WorkerContext {
+             }
+         }
+     }
++    void run_stage_b_grid24() {
++        run_stage_b_grid24_body<false>(stage_b_grid24, false);
++    }
++#ifdef GOLX_HAS_CUDA
++    // Pair boundaries are observable in the legacy queue: the consecutive
++    // two AVX tiles gather their current-neighbour masks BEFORE either commits.
++    // Preserve exactly this order including the scalar odd tail.
++    void apply_t24_outputs(Tile24Job& job, const cuda::Tile24Output* outs) {
++        auto& g=job.g;
++        unsigned all_flags=0;
++        for (size_t i=0;i<job.eval.size();i+=2) {
++            const size_t pair=std::min<size_t>(2, job.eval.size()-i);
++            uint8_t vwm[2]{};
++            for(size_t j=0;j<pair;++j) {
++                const auto& o=outs[i+j];
++                all_flags|=o.flags;
++                if (!(o.flags&15)) continue;
++                Tile24& t=g.tiles[job.eval[i+j]];
++                vwm[j]=!o.pop?0u:((o.diff_rim & static_cast<uint8_t>(~t.nbr_nz_mask)) ? o.cur_rim : 0xffu);
++                std::fill_n(t.r1,4,0u); std::fill_n(t.r1+28,4,0u);
++                std::memcpy(t.r1+4,o.prev,sizeof(o.prev));
++                for(unsigned y=0;y<24;++y) t.row[4+y]=(t.row[4+y]&~0x0ffffff0u)|o.cur[y];
++                t.r1_nz=(o.flags&16u)!=0 || (pair==2 && o.pop!=0);
++                t.rim_wm=o.pair_rim;
++            }
++            for(size_t j=0;j<pair;++j) {
++                const auto& o=outs[i+j]; const auto tid=job.eval[i+j];
++                if(o.flags&15u) commit_tile24_result(g,tid,o.diff_rim,vwm[j],o.pop);
++                else if(!g.tiles[tid].queued) g.tiles[tid].active=false;
++            }
++        }
++        if(!job.eval.empty()) {
++            const bool b1=all_flags&1,b2=all_flags&2,b3=all_flags&4,b4=all_flags&8;
++            if(g.last_b4&&!b1) g.last_stab_odd=true;
++            else if(b1&&!b2) g.last_stab_odd=false;
++            else if(b2&&!b3) g.last_stab_odd=true;
++            else if(b3&&!b4) g.last_stab_odd=false;
++            g.last_b4=b4;
++        }
++    }
++
++    __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2")))
++    void prepare_tile24_job(Tile24Job& job) {
++        if(cpu.avx512vpopcntdq) prepare_step4_grid24_avx512<true>(job.g);
++        else prepare_step4_grid24_avx512<false>(job.g);
++        job.eval.swap(eval24_tids);
++    }
++
++    __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2")))
++    void replay_prepared_tile24_job(Tile24Job& job) {
++        job.eval.swap(eval24_tids);
++        if(cpu.avx512vpopcntdq) evaluate_prepared24_avx512<true>(job.g);
++        else evaluate_prepared24_avx512<false>(job.g);
++        job.eval.swap(eval24_tids);
++    }
++
++    void drain_tile24_batch(size_t count) {
++        // No GPU work on tiny tails. All paths run the original host policy.
++        while(true) {
++            size_t live=0, queued=0;
++            for(size_t j=0;j<count;++j) {
++                auto& job=t24_jobs[j]; job.prepared=false;
++                if(job.g.in_use) { ++live; queued+=job.g.active_tiles.size(); }
++            }
++            if(live<16 || queued<128 || t24_failed) {
++                for(size_t j=0;j<count;++j)
++                    if(t24_jobs[j].g.in_use)run_stage_b_grid24_body<false>(t24_jobs[j].g,false);
++                return;
++            }
++            size_t tiles=0;
++            for(size_t j=0;j<count;++j) {
++                auto& job=t24_jobs[j]; auto& g=job.g;
++                if(!g.in_use || g.active_tiles.empty() || !g.live_pop || cfg.max_gen-g.total_gen()<4)continue;
++                prepare_tile24_job(job);
++                job.prepared=true; tiles+=job.eval.size();
++            }
++            bool gpu=false;
++            if(tiles) {
++                gpu=t24_io.reserve(tiles);
++                if(gpu){
++                    size_t i=0;
++                    for(size_t j=0;j<count;++j) if(t24_jobs[j].prepared) {
++                        auto& job=t24_jobs[j];
++                        for(auto tid:job.eval) {
++                            const auto& t=job.g.tiles[tid];auto& dst=t24_io.inputs[i++];
++                            std::memcpy(dst.row,t.row,sizeof(dst.row));std::memcpy(dst.prev,t.r1+4,sizeof(dst.prev));
++                        }
++                    }
++                    gpu=t24_io.execute(tiles);
++                }
++                // Nothing has been committed on GPU failure; native code
++                // evaluates these already prepared tiles, without re-preparing
++                // dirty masks or duplicating a four-generation transition.
++                if(!gpu) t24_failed=true;
++            }
++            size_t offset=0;
++            for(size_t j=0;j<count;++j) {
++                auto& job=t24_jobs[j]; if(!job.g.in_use)continue;
++                if(job.prepared && !job.eval.empty()) {
++                    if(gpu) apply_t24_outputs(job,t24_io.outputs+offset);
++                    else replay_prepared_tile24_job(job);
++                    offset+=job.eval.size();
++                }
++                run_stage_b_grid24_body<true>(job.g, job.prepared);
++            }
++        }
++    }
++#endif
+ #endif
+ 
+     void drain_stage_b_pool24(bool drain_all) {
+@@ -6860,6 +7001,15 @@ struct WorkerContext {
+         const size_t n_b3 = view.n_b3_items;
+         const size_t total = n_a + n_b + n_b2 + n_b3;
+         const size_t kBatch = (!order && total >= 2048) ? 8 : 1;
++#if defined(GOLX_HAS_CUDA) && (defined(__GNUC__) || defined(__clang__))
++        // Explicitly experimental until full-size same-card measurements pass.
++        const char* tile24_env=std::getenv("GOLX_GPU_TILE24_BATCH");
++        const int tile24_setting=tile24_env?std::atoi(tile24_env):0;
++        const size_t t24_capacity=use_avx512 && !t24_failed && tile24_setting>0
++            ? (tile24_setting==1 ? 192u : static_cast<unsigned>(std::clamp(tile24_setting,16,512))) : 0;
++        size_t t24_count=0;
++#endif
++
+ 
+         while (true) {
+             const size_t start = next_item.fetch_add(kBatch, std::memory_order_relaxed);
+@@ -7015,9 +7165,20 @@ struct WorkerContext {
+                         const uint64_t* src_prev = (nrows > 0) ? (src_cur + static_cast<size_t>(nrows) * 4u) : nullptr;
+                         if (use_tile24) {
+ #if defined(__GNUC__) || defined(__clang__)
++#ifdef GOLX_HAS_CUDA
++                            if(t24_capacity && !t24_failed) {
++                                if(t24_count==t24_jobs.size()) t24_jobs.emplace_back();
++                                auto& g=t24_jobs[t24_count++].g;
++                                g.load_256x256(src_cur,src_prev,h.min_y,h.max_y,h.gen,soup_idx);
++                                attach_gpu_peeled_gliders_24(g,view,h);
++                                if(t24_count==t24_capacity) { drain_tile24_batch(t24_count);t24_count=0; }
++                            } else
++#endif
++                            {
+                             stage_b_grid24.load_256x256(src_cur, src_prev, h.min_y, h.max_y, h.gen, soup_idx);
+                             attach_gpu_peeled_gliders_24(stage_b_grid24, view, h);
+                             run_stage_b_grid24();
++                            }
+ #endif
+                         } else {
+                             int slot = find_free_stage_b_slot();
+@@ -7062,6 +7223,9 @@ struct WorkerContext {
+                 }
+             }
+         }
++#if defined(GOLX_HAS_CUDA) && (defined(__GNUC__) || defined(__clang__))
++        if(t24_count) drain_tile24_batch(t24_count);
++#endif
+         if (use_tile24) {
+             drain_stage_b_pool24(true);
+         } else {
+diff --git a/tests/test_tile24_cuda_batch.cpp b/tests/test_tile24_cuda_batch.cpp
+new file mode 100644
+index 0000000..176d6b2
+--- /dev/null
++++ b/tests/test_tile24_cuda_batch.cpp
+@@ -0,0 +1,33 @@
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <random>
++#include <vector>
++#include "tile24_reference.hpp"
++#include "golx/cuda/soup_cuda.hpp"
++
++int main() {
++#ifdef GOLX_HAS_CUDA
++    if(!golx::cuda::is_cuda_available()) { std::puts("No CUDA device: tile24 native oracle skipped");return 0; }
++    std::mt19937 rng(342273);
++    golx::cuda::Tile24Batch b;
++    unsigned count=0;
++    for(unsigned n: {1u,3u,4u,5u,65u,256u,1025u}) {
++        if(!b.reserve(n))return 2;
++        for(unsigned i=0;i<n;++i){
++            auto& t=b.inputs[i];
++            for(auto& r:t.row){r=rng();for(unsigned k=0;k<i%5;++k)r&=rng();}
++            for(auto& r:t.prev)r=rng()&0xffffff0u;
++            if(i%11==0) { std::memset(&t,0,sizeof(t));if(i%3)t.row[6]=t.row[7]=3u<<6;
++                if(i%3)t.prev[2]=t.prev[3]=3u<<6;}
++        }
++        if(!b.execute(n))return 3;
++        for(unsigned i=0;i<n;++i){
++            const auto expected=golx::test::reference24(b.inputs[i]);
++            if(std::memcmp(&expected,&b.outputs[i],sizeof(expected))){std::fprintf(stderr,"tile %u/%u differs\n",i,n);return 4;}
++        }
++        count+=n;
++    }
++    std::printf("%u CUDA causal cones matched independent scalar four-generation oracle\n",count);
++#endif
++}
+diff --git a/tests/tile24_reference.hpp b/tests/tile24_reference.hpp
+new file mode 100644
+index 0000000..c68ea2a
+--- /dev/null
++++ b/tests/tile24_reference.hpp
+@@ -0,0 +1,49 @@
++#pragma once
++// Independent cell-by-cell oracle: this intentionally shares no bit-sliced
++// transition, warp reduction, or native AVX evaluator code with production.
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include "golx/cuda/tile24_batch.hpp"
++
++namespace golx::test {
++inline unsigned h_rim(const uint32_t v[24]) {
++    unsigned flags=0;
++    for(unsigned y=0;y<24;++y) for(unsigned x=0;x<24;++x) if((v[y]>>(x+4))&1u){
++        if(y<4) flags |= 2u | (x<4?1u:0) | (x>=20?4u:0);
++        if(y>=20) flags |= 64u | (x<4?32u:0) | (x>=20?128u:0);
++        if(x<4) flags |= 8u;
++        if(x>=20) flags |= 16u;
++    }
++    return flags;
++}
++inline cuda::Tile24Output reference24(const cuda::Tile24Input& in) {
++    std::array<std::array<uint32_t,32>,5> rows{};
++    std::memcpy(rows[0].data(),in.row,sizeof(in.row));
++    for(int step=1;step<=4;++step) {
++        for(int y=step;y<32-step;++y) for(int x=step;x<32-step;++x) {
++            int count=0;
++            for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx)
++                if(dx||dy)count+=(rows[step-1][y+dy]>>(x+dx))&1u;
++            const bool here=(rows[step-1][y]>>x)&1u;
++            if(count==3 || (count==2 && here)) rows[step][y]|=1u<<x;
++        }
++    }
++    cuda::Tile24Output out{};
++    uint32_t diff[24]{},pair[24]{};
++    for(int y=4;y<28;++y){
++        auto& c=out.cur[y-4];auto& p=out.prev[y-4];
++        c=rows[4][y]&0xffffff0u; p=rows[3][y]&0xffffff0u;
++        pair[y-4]=c|p; if(p)out.flags|=16;
++        for(int x=4;x<28;++x)out.pop+=(c>>x)&1u;
++        for(int k=1;k<=4;++k) {
++            const auto old=k==1?in.prev[y-4]:rows[k-2][y];
++            const uint32_t changed=(rows[k][y]^old)&0xffffff0u;
++            if(changed)out.flags|=1u<<(k-1);
++            diff[y-4]|=changed;
++        }
++    }
++    out.diff_rim=h_rim(diff);out.cur_rim=h_rim(out.cur);out.pair_rim=h_rim(pair);
++    return out;
++}
++}
