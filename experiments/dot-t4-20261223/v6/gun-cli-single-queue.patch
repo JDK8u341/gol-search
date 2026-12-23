@@ -1,0 +1,318 @@
+diff --git a/docs/GUN_CLI_SINGLE_QUEUE.md b/docs/GUN_CLI_SINGLE_QUEUE.md
+new file mode 100644
+index 0000000..1fb08f5
+--- /dev/null
++++ b/docs/GUN_CLI_SINGLE_QUEUE.md
+@@ -0,0 +1,27 @@
++# Experimental single-stream CUDA initialization for the gun CLI (Linux)
++The opt-in `GOLX_GUN_CLI_SINGLE_QUEUE=1` applies only to a standalone CUDA-enabled
++gun soup command whose compiled rule uses the serialized GPU screen and
++checkpoint followed by CPU verification. It does not apply to reaction mode,
++B3S23Fast (overlapping device batches and possible GPU verifier streams), CPU
++mode, progress streaming, time-limited searches, or an explicit
++`CUDA_DEVICE_MAX_CONNECTIONS` (including an empty value). No command or shell
++profile is installed. The public library call never selects the policy.
++
++NVIDIA's [CUDA environment-variable reference](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-c-programming-guide/index.html#env-vars)
++describes this value as the number of host-to-device compute/copy work queues.
++A qualifying single-stream command requests one queue in the current process
++only. It restores the prior absence before the original engine clock ends or
++on exception. Other CUDA settings, and all user overrides, are untouched.
++
++The original CLI preflight only provided the explicit-GPU fallback warning.
++Here the same warning is issued from the existing engine availability check:
++**the first driver initialization and its wall time are newly included inside
++the unchanged engine timer**. The context, every allocation, all devices'
++work, host verification, and policy cleanup stay inside as before. This is
++not warmup or a persistent CUDA service; each trial is a fresh process.
++
++Hardware qualification requires original counts, records, seven complete
++screen/seed vectors, existing tests, G5/G6 guards and alternating full G4
++processes against both pristine code and the same binary with the opt-in off.
++Compare process wall *as well as* reported engine elapsed. No benchmark gain
++is claimed by this source or its CPU-only tests.
+diff --git a/src/cli/main.cpp b/src/cli/main.cpp
+index 5abd589..f4f1e6a 100644
+--- a/src/cli/main.cpp
++++ b/src/cli/main.cpp
+@@ -26,6 +26,7 @@
+ #include "golx/core/bit_sim.hpp"
+ #include "golx/cuda/soup_cuda.hpp"
+ #include "golx/engines/gun_engine.hpp"
++#include "../engines/gun_cli_context.hpp"
+ #include "golx/engines/react_engine.hpp"
+ #include "golx/engines/ship_engine.hpp"
+ #include "golx/engines/soup_engine.hpp"
+@@ -1172,17 +1173,29 @@ int cmd_gun(int argc, char** argv) {
+         cfg.catalysts_rle = read_file_or_stdin(catalysts_path);
+     }
+ 
+-    if (explicit_backend_gpu && !cuda::is_cuda_available()) {
+-        std::cerr << "[golx] note: CUDA unavailable, falling back to CPU\n";
+-    }
+-
+-    const RuleSpec rule = parse_rule(rule_str);
++    // On the original route this preflight serves only to print the
++    // explicit-GPU fallback warning. It must NOT initialize CUDA before
++    // the timer in the opt-in serial route: its cost is fully charged.
++    const bool maybe_serial=detail::gun_cli_queue_requested(cfg,desktop::enabled.load());
++    const auto preflight=[&]{
++        if(explicit_backend_gpu && !cuda::is_cuda_available())detail::warn_gun_cuda_fallback();
++    };
++    if(!maybe_serial)preflight();
++    const auto checked=[&](auto make){
++        try{return make();}
++        catch(...){if(maybe_serial)preflight();throw;}
++    };
++    const RuleSpec rule=checked([&]{return parse_rule(rule_str);});
+     desktop::send_rule(rule);
+-    const CompiledRule compiled(rule);
++    const CompiledRule compiled=checked([&]{return CompiledRule(rule);});
++    const bool serial=maybe_serial && detail::gun_cli_serial_screen(compiled);
++    if(maybe_serial && !serial)preflight();
+     if (desktop::enabled.load(std::memory_order_relaxed)) {
+         desktop::serialize<GunRecord> = serialize_gun_record_json;
+     }
+-    const GunResult res = run_gun_search(cfg, rule, compiled);
++    const GunResult res=serial
++        ? detail::run_standalone_serial_queue(cfg,rule,compiled,explicit_backend_gpu)
++        : run_gun_search(cfg,rule,compiled);
+ 
+     const char* mode_name = (res.mode == GunMode::Reaction) ? "reaction" : "soup";
+     std::cout << "[golx gun] rule=" << res.rule
+diff --git a/src/engines/gun_cli_context.hpp b/src/engines/gun_cli_context.hpp
+new file mode 100644
+index 0000000..8ffeff7
+--- /dev/null
++++ b/src/engines/gun_cli_context.hpp
+@@ -0,0 +1,75 @@
++#pragma once
++#include "golx/engines/gun_engine.hpp"
++#include <cstdlib>
++#include <iostream>
++
++namespace golx::detail {
++// Only the standalone Linux CLI may request a process initialization policy.
++// This is deliberately not a GunConfig field; embedding the search engine
++// must not change CUDA settings of an application's other streams.
++inline constexpr bool gun_cuda_cli_built =
++#if defined(__linux__) && defined(GOLX_HAS_CUDA)
++    true;
++#else
++    false;
++#endif
++
++inline bool gun_cli_queue_requested(const GunConfig& cfg,bool progress,
++                                    bool cuda_build=gun_cuda_cli_built) {
++    if(!cuda_build || !cfg.use_gpu || cfg.mode!=GunMode::Soup ||
++       cfg.max_time_sec!=0.0 || progress)return false;
++    const char* opt=std::getenv("GOLX_GUN_CLI_SINGLE_QUEUE");
++    return opt && opt[0]=='1' && !opt[1] && !std::getenv("CUDA_DEVICE_MAX_CONNECTIONS");
++}
++
++// Shared by the real process_batch launch/scheduler below, not a proxy
++// based on a rule name, symmetry, seed, batch length or benchmark case.
++inline bool supports_parallel_gun_device_paths(const CompiledRule& rule) {
++    return rule.tier()==KernelTier::B3S23Fast;
++}
++inline bool gun_cli_serial_screen(const CompiledRule& rule) {
++    // The device overlap scheduler and fixed/wide probe workers in
++    // process_batch are enabled only for B3S23Fast. Every other soup rule
++    // uses the same exclusive pool stream for screen and exact checkpoint,
++    // followed by pure host verification. This includes generic LUTs.
++    return !rule.spec().lut[0] && !supports_parallel_gun_device_paths(rule);
++}
++
++inline bool configure_gun_cli_queue() {
++#if defined(__linux__)
++    // Never override an environment choice, including an empty value. Do
++    // not start a thread, create a context, touch a device or persist state.
++    return std::getenv("CUDA_DEVICE_MAX_CONNECTIONS")==nullptr &&
++           ::setenv("CUDA_DEVICE_MAX_CONNECTIONS","1",0)==0;
++#else
++    return false;
++#endif
++}
++
++class GunCliQueueScope {
++    bool installed;
++public:
++    explicit GunCliQueueScope(bool selected):installed(selected && configure_gun_cli_queue()) {}
++    GunCliQueueScope(const GunCliQueueScope&)=delete;
++    GunCliQueueScope& operator=(const GunCliQueueScope&)=delete;
++    void restore() noexcept {
++#if defined(__linux__)
++        if(installed){
++            const char* v=std::getenv("CUDA_DEVICE_MAX_CONNECTIONS");
++            if(v && v[0]=='1' && !v[1])::unsetenv("CUDA_DEVICE_MAX_CONNECTIONS");
++            installed=false;
++        }
++#endif
++    }
++    ~GunCliQueueScope(){restore();}
++};
++
++inline void warn_gun_cuda_fallback() {
++    std::cerr << "[golx] note: CUDA unavailable, falling back to CPU\n";
++}
++
++// Private CLI entry point, at most one call in a process; the public API
++// remains exactly the original signature, and never selects this mode.
++GunResult run_standalone_serial_queue(const GunConfig&,const RuleSpec&,const CompiledRule&,
++                                      bool explicit_gpu);
++}  // namespace golx::detail
+diff --git a/src/engines/gun_engine.cpp b/src/engines/gun_engine.cpp
+index c79cab5..7570732 100644
+--- a/src/engines/gun_engine.cpp
++++ b/src/engines/gun_engine.cpp
+@@ -2,6 +2,7 @@
+ #include "gun_compact_motion.hpp"
+ #include "gun_flight.hpp"
+ #include "gun_adaptive_rows.hpp"
++#include "gun_cli_context.hpp"
+ #include "golx/engines/gun_engine.hpp"
+ 
+ #include <algorithm>
+@@ -2034,9 +2035,9 @@ bool verify_gun_pattern(const Pattern2D& pat,
+                                    expected_period, max_period, false);
+ }
+ 
+-GunResult run_gun_search(const GunConfig& cfg,
+-                         const RuleSpec& rule,
+-                         const CompiledRule& compiled) {
++static GunResult run_gun_search_impl(const GunConfig& cfg,
++                         const RuleSpec& rule,const CompiledRule& compiled,
++                         bool standalone_serial,bool warn_if_unavailable) {
+     if (rule.lut[0] != 0) {
+         throw std::invalid_argument("gun_engine does not support B0 rules (lut[0] == 1)");
+     }
+@@ -2066,7 +2067,12 @@ GunResult run_gun_search(const GunConfig& cfg,
+     result.backend = "cpu";
+ 
+     const int nthreads = std::max(1, cfg.threads);
++    // The unchanged engine clock above includes installing the queue setting,
++    // first cudaGetDeviceCount (driver initialization), primary context
++    // creation, allocations, kernels, copies and native verification.
++    detail::GunCliQueueScope queue_scope(standalone_serial);
+     const bool try_gpu = (cfg.use_gpu && cuda::is_cuda_available());
++    if(standalone_serial && warn_if_unavailable && !try_gpu)detail::warn_gun_cuda_fallback();
+     cuda::GpuRulePlan gpu_plan{};
+     cuda::GpuShipPeelTable gpu_ship_table{};
+     if (try_gpu) {
+@@ -2136,9 +2142,12 @@ GunResult run_gun_search(const GunConfig& cfg,
+             for (int t = 1; t < nthreads; ++t) threads.emplace_back(work, t);
+             work(0);
+         };
++        // The standalone initialization policy interrogates this same actual
++        // scheduling gate before selecting a single device work queue.
++        const bool parallel_device_paths=detail::supports_parallel_gun_device_paths(compiled);
+         const bool use_fixed_batch=try_gpu && cfg.max_time_sec<=0 &&
+             !desktop::enabled.load(std::memory_order_relaxed) &&
+-            gpu_plan.tier==cuda::GpuRuleTier::B3S23Fast &&
++            parallel_device_paths &&
+             [] { const char* e=std::getenv("GOLX_GPU_FIXED_PROBE");return e && std::string_view(e)=="1"; }();
+         const bool use_wide=use_fixed_batch && [] {const char* e=std::getenv("GOLX_GPU_FIXED_WIDE");return e&&std::string_view(e)=="1";}();
+         const bool use_wide_absence=use_wide && [] {
+@@ -2271,7 +2280,7 @@ GunResult run_gun_search(const GunConfig& cfg,
+         if (gpu) {
+             const bool overlap = can_split && nthreads > 1 && count >= 16384 &&
+                 cfg.max_time_sec <= 0 && !desktop::enabled.load(std::memory_order_relaxed) &&
+-                gpu_plan.tier == cuda::GpuRuleTier::B3S23Fast;
++                parallel_device_paths;
+             // Balance the parts instead of leaving a tiny launch at the
+             // end. Larger batches have enough work for three launches.
+             const size_t parts = !overlap ? 1 : (count <= 24576 ? 2 : 3);
+@@ -2447,6 +2456,7 @@ GunResult run_gun_search(const GunConfig& cfg,
+         all_verified.resize(cfg.max_solutions);
+     }
+ 
++    queue_scope.restore();  // charge cleanup as well
+     const auto t_end = std::chrono::steady_clock::now();
+     result.elapsed_sec = std::chrono::duration<double>(t_end - t_start).count();
+     result.candidates_per_sec = (result.elapsed_sec > 0.0)
+@@ -2459,4 +2469,13 @@ GunResult run_gun_search(const GunConfig& cfg,
+     return result;
+ }
+ 
++GunResult run_gun_search(const GunConfig& cfg,const RuleSpec& rule,const CompiledRule& compiled) {
++    return run_gun_search_impl(cfg,rule,compiled,false,false);
++}
++
++GunResult detail::run_standalone_serial_queue(const GunConfig& cfg,const RuleSpec& rule,
++                                               const CompiledRule& compiled,bool explicit_gpu) {
++    return run_gun_search_impl(cfg,rule,compiled,true,explicit_gpu);
++}
++
+ }  // namespace golx
+diff --git a/tests/test_gun_cli_queue.cpp b/tests/test_gun_cli_queue.cpp
+new file mode 100644
+index 0000000..c5a7fc3
+--- /dev/null
++++ b/tests/test_gun_cli_queue.cpp
+@@ -0,0 +1,66 @@
++#include "../src/engines/gun_cli_context.hpp"
++#include "golx/cuda/soup_cuda.hpp"
++#include "golx/cuda/gpu_rule_plan.hpp"
++#include <cstdio>
++#include <limits>
++#include <cstdlib>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++using namespace golx;
++static void require(bool x,const char* m){if(!x)throw std::runtime_error(m);}
++int main(){
++#if defined(__linux__)
++    // This process deliberately hides devices; these are control-flow and
++    // failure-contract checks, not timings or an emulation of a T4 result.
++    setenv("CUDA_VISIBLE_DEVICES","",1);
++    unsetenv("CUDA_DEVICE_MAX_CONNECTIONS");unsetenv("GOLX_GUN_CLI_SINGLE_QUEUE");
++    GunConfig c;c.use_gpu=true;c.soups=20;c.max_gen=8;c.screen_gen=8;c.max_period=4;
++    c.seed="queue-policy-test";c.threads=2;c.max_solutions=0;
++    const auto life=parse_rule("B3/S23"), other=parse_rule("B3/S2-i34q"),high=parse_rule("B36/S23"),b0=parse_rule("B0/S23");
++    const CompiledRule b3(life),tl(other),hl(high),zero(b0);
++    auto req=[&](bool p=false,bool built=true){return detail::gun_cli_queue_requested(c,p,built);};
++    require(!req(),"original default must inherit");setenv("GOLX_GUN_CLI_SINGLE_QUEUE","1",1);
++    require(req() && !req(true) && !req(false,false),"progress/build control");
++    c.mode=GunMode::Reaction;require(!req(),"reaction control");c.mode=GunMode::Soup;
++    c.max_time_sec=1;require(!req(),"time-budget control");
++    c.max_time_sec=std::numeric_limits<double>::quiet_NaN();require(!req(),"non-finite budget");c.max_time_sec=0;
++    c.use_gpu=false;require(!req(),"CPU control");c.use_gpu=true;
++    require(!detail::gun_cli_serial_screen(b3) && !detail::gun_cli_serial_screen(zero) &&
++             detail::gun_cli_serial_screen(tl) && detail::gun_cli_serial_screen(hl),"true topology guard");
++    for(const auto* rule:{&b3,&tl,&hl,&zero})require(
++        detail::supports_parallel_gun_device_paths(*rule)==
++        (cuda::build_gpu_rule_plan(*rule).tier==cuda::GpuRuleTier::B3S23Fast),"old device dispatch equivalence");
++    for(const char* v:{"","1","2","8","31"}){
++        setenv("CUDA_DEVICE_MAX_CONNECTIONS",v,1);
++        require(!req(),"explicit choices must bypass policy");
++        {detail::GunCliQueueScope guard(true);require(std::string(getenv("CUDA_DEVICE_MAX_CONNECTIONS"))==v,"external setting overwritten");}
++        require(std::string(getenv("CUDA_DEVICE_MAX_CONNECTIONS"))==v,"external setting removed");
++    }
++    unsetenv("CUDA_DEVICE_MAX_CONNECTIONS");
++    {detail::GunCliQueueScope guard(false);require(!getenv("CUDA_DEVICE_MAX_CONNECTIONS"),"library guard set env");}
++    try{
++        detail::GunCliQueueScope guard(true);
++        require(std::string(getenv("CUDA_DEVICE_MAX_CONNECTIONS"))=="1","wrong in-scope value");
++        throw 1;
++    }catch(int){}
++    require(!getenv("CUDA_DEVICE_MAX_CONNECTIONS"),"exception did not restore env");
++    const std::string notice="[golx] note: CUDA unavailable, falling back to CPU\n";
++    std::ostringstream warnings;
++    struct Capture { std::streambuf* orig; ~Capture(){std::cerr.rdbuf(orig);} } capture{std::cerr.rdbuf(warnings.rdbuf())};
++    const auto before=run_gun_search(c,other,tl);
++    require(warnings.str().empty()&&!getenv("CUDA_DEVICE_MAX_CONNECTIONS"),"embedded API changed");
++    const auto after=detail::run_standalone_serial_queue(c,other,tl,true);
++    require(warnings.str()==notice && !getenv("CUDA_DEVICE_MAX_CONNECTIONS"),"explicit fallback count or cleanup");
++    warnings.str("");warnings.clear();
++    const auto automatic=detail::run_standalone_serial_queue(c,other,tl,false);
++    require(warnings.str().empty() && !getenv("CUDA_DEVICE_MAX_CONNECTIONS"),"auto fallback should be quiet");
++    for(const auto* r:{&after,&automatic})require(
++        r->backend=="cpu"&&before.backend==r->backend&&r->rule==before.rule&&r->mode==before.mode&&
++        r->candidates_tested==before.candidates_tested&&r->candidates_screened_in==before.candidates_screened_in&&
++        r->exhausted==before.exhausted&&r->records.size()==before.records.size(),"CPU result changed");
++    std::printf("gun CLI context: option/legacy/topology/warning/restore checks, no-device CPU fallback exact\n");
++#else
++    std::printf("gun CLI context: Linux-only mechanism unavailable on this platform\n");
++#endif
++}
