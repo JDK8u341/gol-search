@@ -1,0 +1,405 @@
+diff --git a/src/cuda/soup_b2_thin.cuh b/src/cuda/soup_b2_thin.cuh
+new file mode 100644
+index 0000000..21ab552
+--- /dev/null
++++ b/src/cuda/soup_b2_thin.cuh
+@@ -0,0 +1,70 @@
++#pragma once
++// For one or two adjacent active 32-bit output words, the remaining six or
++// seven vertical sums cannot affect these outputs. Gather the selected centres
++// and two exterior seam bits (bit31 to the left; bit0 to the right) only.
++namespace golx::cuda::detail {
++struct ThinPair {uint32_t a,b,e;};
++template<int I> __device__ __forceinline__ uint32_t b2w(const uint4&l,const uint4&h){
++    if constexpr(I<0||I>=8)return 0u;
++    else if constexpr(I==0)return l.x;else if constexpr(I==1)return l.y;
++    else if constexpr(I==2)return l.z;else if constexpr(I==3)return l.w;
++    else if constexpr(I==4)return h.x;else if constexpr(I==5)return h.y;
++    else if constexpr(I==6)return h.z;else return h.w;
++}
++template<int I> __device__ __forceinline__ void b2put(uint4&l,uint4&h,uint32_t v){
++    if constexpr(I==0)l.x=v;else if constexpr(I==1)l.y=v;else if constexpr(I==2)l.z=v;
++    else if constexpr(I==3)l.w=v;else if constexpr(I==4)h.x=v;else if constexpr(I==5)h.y=v;
++    else if constexpr(I==6)h.z=v;else if constexpr(I==7)h.w=v;
++}
++template<int I> __device__ __forceinline__ ThinPair b2take(const uint4&l,const uint4&h,bool two){
++    uint32_t b=b2w<I+1>(l,h);
++    return {b2w<I>(l,h),b,(b2w<I-1>(l,h)&0x80000000u)|((two?b2w<I+2>(l,h):b)&1u)};
++}
++__device__ __forceinline__ ThinPair b2take(const uint4&l,const uint4&h,int i,bool two){
++#define B2_TAKE_CASE(k) case k:return b2take<k>(l,h,two)
++    switch(i){B2_TAKE_CASE(0);B2_TAKE_CASE(1);B2_TAKE_CASE(2);B2_TAKE_CASE(3);
++        B2_TAKE_CASE(4);B2_TAKE_CASE(5);B2_TAKE_CASE(6);default:return b2take<7>(l,h,two);}
++#undef B2_TAKE_CASE
++}
++template<bool Delta,int I> __device__ __forceinline__ uint2 b2write(uint4&l,uint4&h,bool two,uint32_t a,uint32_t b){
++    uint2 d{0,0};if constexpr(Delta){d.x=b2w<I>(l,h)^a;if(two)d.y=b2w<I+1>(l,h)^b;}
++    b2put<I>(l,h,a);if(two)b2put<I+1>(l,h,b);return d;
++}
++template<bool Delta> __device__ __forceinline__ uint2 b2write(uint4&l,uint4&h,int w,bool two,uint32_t a,uint32_t b){
++#define B2_WRITE_CASE(k) case k:return b2write<Delta,k>(l,h,two,a,b)
++    switch(w){B2_WRITE_CASE(0);B2_WRITE_CASE(1);B2_WRITE_CASE(2);B2_WRITE_CASE(3);
++        B2_WRITE_CASE(4);B2_WRITE_CASE(5);B2_WRITE_CASE(6);default:return b2write<Delta,7>(l,h,two,a,b);}
++#undef B2_WRITE_CASE
++}
++__device__ __forceinline__ uint2 b2triple(uint32_t n,uint32_t c,uint32_t s){
++    return make_uint2(lop3<0x96>(n,c,s),lop3<0xe8>(n,c,s));
++}
++__device__ __forceinline__ uint32_t b2join(uint32_t c,uint2 l,uint2 m,uint2 r){
++    return eval_b3s23_from_hshc(c,__funnelshift_l(l.x,m.x,1),m.x,__funnelshift_r(m.x,r.x,1),
++        __funnelshift_l(l.y,m.y,1),m.y,__funnelshift_r(m.y,r.y,1));
++}
++__device__ __forceinline__ uint32_t b2haloword(const uint4(*halo)[2],int slot,int w){
++    if(unsigned(w)>=8u)return 0;const auto&v=halo[slot][w>>2];
++    switch(w&3){case 0:return v.x;case 1:return v.y;case 2:return v.z;default:return v.w;}
++}
++__device__ __forceinline__ ThinPair b2boundary(const uint4(*halo)[2],int slot,int w,bool two){
++    return {b2haloword(halo,slot,w),two?b2haloword(halo,slot,w+1):0u,
++            (b2haloword(halo,slot,w-1)&0x80000000u)|(b2haloword(halo,slot,w+1+int(two))&1u)};
++}
++template<bool Delta> __device__ __forceinline__ uint2 b2thin(const uint4&lo,const uint4&hi,
++        const uint4(*halo)[2],int warp,int lane,int w,bool two,uint4&outlo,uint4&outhi){
++    const ThinPair c=b2take(lo,hi,w,two);
++    ThinPair n{__shfl_up_sync(0xffffffffu,c.a,1),0u,__shfl_up_sync(0xffffffffu,c.e,1)};
++    ThinPair s{__shfl_down_sync(0xffffffffu,c.a,1),0u,__shfl_down_sync(0xffffffffu,c.e,1)};
++    if(two){n.b=__shfl_up_sync(0xffffffffu,c.b,1);s.b=__shfl_down_sync(0xffffffffu,c.b,1);}
++    if(lane==0)n=warp?b2boundary(halo,2*warp-1,w,two):ThinPair{};
++    if(lane==31)s=warp<7?b2boundary(halo,2*warp+2,w,two):ThinPair{};
++    auto a=b2triple(n.a,c.a,s.a),e=b2triple(n.e,c.e,s.e);uint32_t x,y=0;
++    if(two){auto b=b2triple(n.b,c.b,s.b);x=b2join(c.a,e,a,b);y=b2join(c.b,a,b,e);}
++    else x=b2join(c.a,e,a,e);
++    return b2write<Delta>(outlo,outhi,w,two,x,y);
++}
++__device__ __forceinline__ uint32_t b2diff(const uint4&a,const uint4&b,const uint4&c,const uint4&d){
++    return (a.x^c.x)|(a.y^c.y)|(a.z^c.z)|(a.w^c.w)|(b.x^d.x)|(b.y^d.y)|(b.z^d.z)|(b.w^d.w);
++}
++} // namespace golx::cuda::detail
+diff --git a/src/cuda/soup_cuda.cu b/src/cuda/soup_cuda.cu
+index 31ae909..0275417 100644
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -14,6 +14,7 @@
+ #include "gpu_kernels_common.cuh"
+ #include "stream_parking.cuh"
+ #include "soup_vertical_life.cuh"
++#include "soup_b2_thin.cuh"
+ #include "soup_tile_wake.hpp"
+ #include "ash_translation.hpp"
+ #include "soup_ray_slack.hpp"
+@@ -1697,7 +1698,7 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
+ //   - Exact 8-shape GPU ash stripping & clean promotion to Stage B3 (512x512)
+ // -----------------------------------------------------------------------------
+ 
+-template <GpuRuleTier Tier>
++template <GpuRuleTier Tier, bool Thin = false>
+ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __restrict__ d_b_in_cur,
+                                     const uint64_t* __restrict__ d_b_in_prev,
+                                     const StageBMeta* __restrict__ d_b_in_meta,
+@@ -1926,12 +1927,21 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+             return detail::safe_four_checks(block_gap);
+         };
+ 
++        // If an entire warp sleeps, BOTH phases are unchanged. Its last
++        // two reduction bits (any live cell, any border cell) remain exact.
++        // Externally visible edits force all columns on the next pair.
++        uint32_t cached_presence=0u;
+         uint32_t awake_cols = 255u;
+         while (gen + 2 <= limit_gen) {
+             const uint32_t evolve = steps_since_peel == 0 ? 255u : awake_cols;
+             uint4 p1_new_lo = p1_lo, p1_new_hi = p1_hi;
+             uint4 cur_new_lo = cur_lo, cur_new_hi = cur_hi;
+-            if (evolve) eval_row_256_from_halo(cur_lo, cur_hi, 0, p1_new_lo, p1_new_hi, evolve);
++            int first=0;bool narrow=false,two=false;uint2 small_diff{0u,0u};
++            if constexpr(Thin){static_assert(Tier==GpuRuleTier::B3S23Fast);
++                if(evolve){first=__ffs(evolve)-1;uint32_t run=evolve>>first;
++                    two=run==3u;narrow=run==1u||two;}}
++            if(narrow)detail::b2thin<false>(cur_lo,cur_hi,s_halo[0],warp_id,lane,first,two,p1_new_lo,p1_new_hi);
++            else if (evolve) eval_row_256_from_halo(cur_lo, cur_hi, 0, p1_new_lo, p1_new_hi, evolve);
+             if (lane == 0) {
+                 s_halo[1][warp_id * 2 + 0][0] = p1_new_lo;
+                 s_halo[1][warp_id * 2 + 0][1] = p1_new_hi;
+@@ -1941,13 +1951,43 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+                 s_halo[1][warp_id * 2 + 1][1] = p1_new_hi;
+             }
+             __syncthreads();
+-            if (evolve) eval_row_256_from_halo(p1_new_lo, p1_new_hi, 1, cur_new_lo, cur_new_hi, evolve);
++            if(narrow)small_diff=detail::b2thin<true>(p1_new_lo,p1_new_hi,s_halo[1],warp_id,lane,first,two,cur_new_lo,cur_new_hi);
++            else if (evolve) eval_row_256_from_halo(p1_new_lo, p1_new_hi, 1, cur_new_lo, cur_new_hi, evolve);
+ 
+             const int fslot = (steps_in_b2 >> 1) & 1;
+             gen += 2;
+             steps_in_b2 += 2;
+             steps_since_peel += 2;
+ 
++            uint32_t d_lo_x=0u,d_hi_w=0u,diff2=0u,warp_bits=0u;
++            if constexpr(Thin){
++                uint32_t grouped=0;
++                if(evolve){
++                    d_lo_x=cur_new_lo.x^cur_lo.x;d_hi_w=cur_new_hi.w^cur_hi.w;
++                    uint32_t columns=0;
++                    if(narrow){
++                        const uint32_t bit=1u<<first;
++                        columns=detail::pair_column_wake(small_diff.x,bit)|detail::pair_column_wake(small_diff.y,bit<<1);
++                        diff2=small_diff.x|small_diff.y;
++                    }else{
++                        const uint32_t ds[8]={d_lo_x,cur_new_lo.y^cur_lo.y,cur_new_lo.z^cur_lo.z,cur_new_lo.w^cur_lo.w,
++                            cur_new_hi.x^cur_hi.x,cur_new_hi.y^cur_hi.y,cur_new_hi.z^cur_hi.z,d_hi_w};
++                        #pragma unroll
++                        for(unsigned w=0;w<8;w++){diff2|=ds[w];columns|=detail::pair_column_wake(ds[w],1u<<w);}
++                    }
++                    grouped=detail::pack_column_wake<8>(columns,unsigned(lane));
++                    #pragma unroll
++                    for(int d=16;d;d>>=1)grouped|=__shfl_down_sync(0xffffffffu,grouped,d);
++                    const uint32_t west=cur_new_lo.x|p1_new_lo.x,east=cur_new_hi.w|p1_new_hi.w;
++                    const uint32_t any=west|east|cur_new_lo.y|cur_new_lo.z|cur_new_lo.w|cur_new_hi.x|cur_new_hi.y|cur_new_hi.z|
++                                              p1_new_lo.y|p1_new_lo.z|p1_new_lo.w|p1_new_hi.x|p1_new_hi.y|p1_new_hi.z;
++                    const bool border=(west&kColBorderLo)||(east&kColBorderHi)||((y<=1||y>=254)&&any);
++                    cached_presence=(__any_sync(0xffffffffu,border)?1u:0u)|
++                        (__any_sync(0xffffffffu,any!=0u)?4u:0u);
++                }
++                warp_bits=cached_presence|((grouped&255u)?2u:0u);
++                if(lane==0)s_changed_cols[fslot][warp_id]=grouped;
++            }else{
+             const uint32_t b_lo_x = cur_new_lo.x | p1_new_lo.x;
+             const uint32_t b_hi_w = cur_new_hi.w | p1_new_hi.w;
+             const uint32_t both_or =
+@@ -1958,16 +1998,16 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+                 ((b_lo_x & kColBorderLo) != 0u) ||
+                 ((b_hi_w & kColBorderHi) != 0u) ||
+                 ((y <= 1 || y >= 254) && (both_or != 0u));
+-            const uint32_t d_lo_x = cur_new_lo.x ^ cur_lo.x;
+-            const uint32_t d_hi_w = cur_new_hi.w ^ cur_hi.w;
+-            const uint32_t diff2 =
++            d_lo_x = cur_new_lo.x ^ cur_lo.x;
++            d_hi_w = cur_new_hi.w ^ cur_hi.w;
++            diff2 =
+                 d_lo_x | (cur_new_lo.y ^ cur_lo.y) | (cur_new_lo.z ^ cur_lo.z) | (cur_new_lo.w ^ cur_lo.w) |
+                 (cur_new_hi.x ^ cur_hi.x) | (cur_new_hi.y ^ cur_hi.y) | (cur_new_hi.z ^ cur_hi.z) | d_hi_w;
+             const uint32_t diff_odd =
+                 (p1_new_lo.x ^ p1_lo.x) | (p1_new_lo.y ^ p1_lo.y) | (p1_new_lo.z ^ p1_lo.z) | (p1_new_lo.w ^ p1_lo.w) |
+                 (p1_new_hi.x ^ p1_hi.x) | (p1_new_hi.y ^ p1_hi.y) | (p1_new_hi.z ^ p1_hi.z) | (p1_new_hi.w ^ p1_hi.w);
+ 
+-            uint32_t warp_bits = 0u;
++
+             if (__any_sync(0xFFFFFFFFu, lane_border)) warp_bits |= 1u;
+             if constexpr (Tier == GpuRuleTier::B3S23Fast) {
+                 const uint32_t dv[8] = {d_lo_x, cur_new_lo.y ^ cur_lo.y, cur_new_lo.z ^ cur_lo.z,
+@@ -1987,6 +2027,7 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+             }
+             if (__any_sync(0xFFFFFFFFu, both_or != 0u)) warp_bits |= 4u;
+             if (__any_sync(0xFFFFFFFFu, diff_odd != 0u)) warp_bits |= 8u;
++            }
+             if (lane == 0) {
+                 s_halo[0][warp_id * 2 + 0][0] = cur_new_lo;
+                 s_halo[0][warp_id * 2 + 0][1] = cur_new_hi;
+@@ -2010,7 +2051,13 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+             border_256 = (bflags & 1u) != 0u;
+             p2_eq = (steps_since_peel >= 4) && ((bflags & 2u) == 0u);
+             empty_256 = ((bflags & 4u) == 0u) && !border_256;
+-            odd_phase = p2_eq && !border_256 &&
++            if constexpr(Thin){
++                // The previous odd comparison matters only at a terminal P2
++                // candidate. Its guard is block-uniform; all 256 lanes vote.
++                odd_phase=false;
++                if(p2_eq&&!border_256&&allow_odd_phase&&s_npeeled==0u&&gen>=4)
++                    odd_phase=!__syncthreads_or(detail::b2diff(p1_new_lo,p1_new_hi,p1_lo,p1_hi)!=0u);
++            }else odd_phase = p2_eq && !border_256 &&
+                         allow_odd_phase && (s_npeeled == 0u) &&
+                         (gen >= 4) && ((bflags & 8u) == 0u);
+ 
+@@ -3476,7 +3523,9 @@ bool launch_soup_tier(StreamSlot& sl,
+ 
+         if (enable_stage_b2 && b2_cap > 0u) {
+             const uint32_t b2_blocks = std::min<uint32_t>(b2_cap, 256u);
+-            stage_b2_256_kernel<Tier><<<b2_blocks, 256, dyn_bytes_256, sl.stream>>>(
++            auto start_b2=[&](auto mode){
++                constexpr bool thin=decltype(mode)::value;
++            stage_b2_256_kernel<Tier,thin><<<b2_blocks, 256, dyn_bytes_256, sl.stream>>>(
+                 sl.d_b_in_cur, sl.d_b_in_prev, sl.d_b_in_meta,
+                 sl.d_b2_in_cur, sl.d_b2_in_prev, sl.d_b2_in_meta, sl.d_b2_in_peeled, b2_cap,
+                 base_idx, sample_count, max_gen, limit_gen, ash_enable_mask, allow_odd_phase,
+@@ -3485,6 +3534,11 @@ bool launch_soup_tier(StreamSlot& sl,
+                 sl.d_b2_headers, sl.d_b2_payload,
+                 sl.d_b3_in_cur, sl.d_b3_in_prev, sl.d_b3_in_meta,
+                 sl.d_peeled_out, peeled_cap);
++            };
++            if constexpr(Tier==GpuRuleTier::B3S23Fast){
++                const char*flag=std::getenv("GOLX_GPU_B2_NARROW");
++                if(flag&&std::atoi(flag)>0)start_b2(std::true_type{});else start_b2(std::false_type{});
++            }else start_b2(std::false_type{});
+             if (cudaGetLastError() != cudaSuccess) return false;
+ 
+             if (enable_stage_b3 && b3_cap > 0u) {
+diff --git a/tests/b2_thin/instrument.py b/tests/b2_thin/instrument.py
+new file mode 100644
+index 0000000..7cabf29
+--- /dev/null
++++ b/tests/b2_thin/instrument.py
+@@ -0,0 +1,69 @@
++"""Disposable hardware correctness build only; never use timings from this tree.
++python tests/b2_thin/instrument.py /path/to/disposable_candidate_tree
++Run the complete G1 with GOLX_GPU_B2_NARROW=1, same other flags as the control.
++Require the live GOLX_B2_NARROW_ORACLE record: all four mask classes must be
++positive; stage=first/second, wake, presence/rim, diff, odd errors all zero.
++The normal Release tree must not contain these diagnostic hooks.
++"""
++from pathlib import Path
++import sys
++p=Path(sys.argv[1])/'src/cuda/soup_cuda.cu';s='#include <cstdio>\n'+p.read_text()
++a=s.index('template <GpuRuleTier Tier, bool Thin = false>');b=s.index('// Stage B3-GPU:',a)
++h,k,t=s[:a],s[a:b],s[b:]
++h+='__device__ unsigned long long b2_oracle_totals[10];\n'
++def put(key,v):
++ global k
++ assert k.count(key)==1,key
++ k=k.replace(key,v)
++key='    if (total_b2 == 0u) return;'
++put(key,key+'''\n    __shared__ unsigned qhist[8][4];
++    if constexpr(Thin){if(tid<32)qhist[tid>>2][tid&3]=0;__syncthreads();}''')
++key='            if(narrow)detail::b2thin<false>'
++put(key,'''            uint4 oracle_plo=p1_lo,oracle_phi=p1_hi;
++            if constexpr(Thin){if(!lane)++qhist[warp_id][!evolve?0:narrow?(two?2:1):3];
++                if(evolve)eval_row_256_from_halo(cur_lo,cur_hi,0,oracle_plo,oracle_phi,evolve);}
++'''+key)
++key='            else if (evolve) eval_row_256_from_halo(cur_lo, cur_hi, 0, p1_new_lo, p1_new_hi, evolve);'
++put(key,key+'''\n            if constexpr(Thin)if(detail::b2diff(oracle_plo,oracle_phi,p1_new_lo,p1_new_hi))atomicAdd(b2_oracle_totals+4,1ull);''')
++key='            if(narrow)small_diff=detail::b2thin<true>'
++put(key,'''            uint4 oracle_clo=cur_lo,oracle_chi=cur_hi;
++            if constexpr(Thin)if(evolve)eval_row_256_from_halo(p1_new_lo,p1_new_hi,1,oracle_clo,oracle_chi,evolve);
++'''+key)
++key='            else if (evolve) eval_row_256_from_halo(p1_new_lo, p1_new_hi, 1, cur_new_lo, cur_new_hi, evolve);'
++put(key,key+'''\n            if constexpr(Thin)if(detail::b2diff(oracle_clo,oracle_chi,cur_new_lo,cur_new_hi))atomicAdd(b2_oracle_totals+5,1ull);''')
++key='            if (lane == 0) {\n                s_halo[0][warp_id * 2 + 0][0] = cur_new_lo;'
++put(key,'''            if constexpr(Thin){
++                const uint32_t dc[8]={oracle_clo.x^cur_lo.x,oracle_clo.y^cur_lo.y,oracle_clo.z^cur_lo.z,oracle_clo.w^cur_lo.w,
++                    oracle_chi.x^cur_hi.x,oracle_chi.y^cur_hi.y,oracle_chi.z^cur_hi.z,oracle_chi.w^cur_hi.w};
++                const uint32_t wh=oracle_clo.x|oracle_plo.x,eh=oracle_chi.w|oracle_phi.w;
++                const uint32_t all=wh|eh|oracle_clo.y|oracle_clo.z|oracle_clo.w|oracle_chi.x|oracle_chi.y|oracle_chi.z|
++                    oracle_plo.y|oracle_plo.z|oracle_plo.w|oracle_phi.x|oracle_phi.y|oracle_phi.z;
++                const bool rim=(wh&3u)||(eh&0xc0000000u)||((y<2||y>=254)&&all);
++                uint32_t pr=(__any_sync(0xffffffffu,rim)?1u:0u)|(__any_sync(0xffffffffu,all!=0)?4u:0u);
++                uint32_t cols=0,dx=0;for(int i=0;i<8;i++){cols|=detail::pair_column_wake(dc[i],1u<<i);dx|=dc[i];}
++                cols=detail::pack_column_wake<8>(cols,unsigned(lane));
++                for(int j=16;j;j>>=1)cols|=__shfl_down_sync(0xffffffffu,cols,j);
++                if(!lane&&s_changed_cols[fslot][warp_id]!=cols)atomicAdd(b2_oracle_totals+6,1ull);
++                if(!lane&&((warp_bits&7u)!=(pr|((cols&255u)?2u:0u))))atomicAdd(b2_oracle_totals+7,1ull);
++                if(diff2!=dx||d_lo_x!=dc[0]||d_hi_w!=dc[7])atomicAdd(b2_oracle_totals+8,1ull);
++            }
++'''+key)
++key='            cur_lo = cur_new_lo; cur_hi = cur_new_hi;'
++put(key,'''            if constexpr(Thin){
++                const bool changed=__syncthreads_or(detail::b2diff(oracle_plo,oracle_phi,p1_lo,p1_hi)!=0u);
++                bool want=p2_eq&&!border_256&&allow_odd_phase&&!s_npeeled&&gen>=4&&!changed;
++                if(!tid&&want!=odd_phase)atomicAdd(b2_oracle_totals+9,1ull);}
++'''+key)
++i=k.rindex('\n}\n');k=k[:i]+'''
++    if constexpr(Thin){__syncthreads();if(tid<4){unsigned long long n=0;for(int w=0;w<8;++w)n+=qhist[w][tid];atomicAdd(b2_oracle_totals+tid,n);}}
++'''+k[i:]
++s=h+k+t
++a=s.index('bool eval_soups_pipeline_view_cuda(');b=s.index('    const uint32_t default_batch =',a)
++s=s[:b]+'''    struct B2LiveOracle {~B2LiveOracle(){if(!std::getenv("GOLX_GPU_B2_NARROW"))return;
++        unsigned long long c[10]{};auto er=cudaMemcpyFromSymbol(c,b2_oracle_totals,sizeof(c));
++        if(er!=cudaSuccess){std::fprintf(stderr,"GOLX_B2_NARROW_ORACLE ERROR=%s\\n",cudaGetErrorString(er));std::abort();}
++        std::fprintf(stderr,"GOLX_B2_NARROW_ORACLE empty=%llu one=%llu adjacent_two=%llu other=%llu first_errors=%llu second_errors=%llu wake_errors=%llu status_errors=%llu delta_errors=%llu odd_errors=%llu\\n",
++            c[0],c[1],c[2],c[3],c[4],c[5],c[6],c[7],c[8],c[9]);
++        if(!c[0]||!c[1]||!c[2]||!c[3]||c[4]||c[5]||c[6]||c[7]||c[8]||c[9])std::abort();
++    }} b2_live_oracle;
++'''+s[b:];p.write_text(s)
+diff --git a/tests/test_b2_narrow.cpp b/tests/test_b2_narrow.cpp
+new file mode 100644
+index 0000000..33760d2
+--- /dev/null
++++ b/tests/test_b2_narrow.cpp
+@@ -0,0 +1,92 @@
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <cstdio>
++#include <fstream>
++#include <random>
++#include <cstdlib>
++#define CHECK(x) do { if(!(x)){std::fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#x);std::abort();} }while(0)
++#include "../src/cuda/soup_tile_wake.hpp"
++using namespace std;
++using U=uint32_t; using Row=array<U,8>;using Board=array<Row,256>;using Mask=array<U,8>;
++struct V{U p,c;};
++static U maj(U a,U b,U c){return (a&b)|(b&c)|(c&a);}
++static V vertex(U a,U b,U c){return {a^b^c,maj(a,b,c)};}
++static U combine(U c,V n,V h,V s){
++ auto p=vertex(n.p,h.p,s.p), q=vertex(n.c,h.c,s.c);
++ return (p.p&~q.c&(p.c^q.p))|(~p.p&c&((~q.c&q.p&p.c)|(q.c&~(q.p|p.c))));
++}
++const Row zero{};
++static U hword(const Row&n,const Row&c,const Row&s,int w){auto h=[&](const Row&r){
++ U v=r[w],l=(v<<1)|(w?r[w-1]>>31:0),q=(v>>1)|(w<7?r[w+1]<<31:0);
++ return vertex(l,v,q);};
++ return combine(c[w],h(n),h(c),h(s));
++}
++static U seamword(const Row&n,const Row&c,const Row&s,int w){auto seam=[&](const Row&r){return (w?(r[w-1]&0x80000000u):0u)|(w<7?(r[w+1]&1u):0u);};
++ auto a=vertex(n[w],c[w],s[w]),q=vertex(seam(n),seam(c),seam(s));
++ V l={(a.p<<1)|(q.p>>31),(a.c<<1)|(q.c>>31)},r={(a.p>>1)|(q.p<<31),(a.c>>1)|(q.c<<31)};
++ return combine(c[w],l,a,r);
++}
++static U literal(const Row&n,const Row&c,const Row&s,int w){
++ U v=0;for(int b=0;b<32;b++){int x=32*w+b,sum=0;
++ for(int dx=-1;dx<=1;dx++)if(x+dx>=0&&x+dx<256)
++  sum+=((n[(x+dx)/32]>>((x+dx)&31))&1)+((c[(x+dx)/32]>>((x+dx)&31))&1)+((s[(x+dx)/32]>>((x+dx)&31))&1);
++ v|=U(sum==3||(sum==4&&((c[w]>>b)&1)))<<b;}return v;
++}
++static unsigned long long physical_words=0;
++static void step(const Board&b,Board&o,const Mask&m,Board&r,bool slow){
++ for(int y=0;y<256;y++)for(int w=0;w<8;w++){
++  auto&n=y?b[y-1]:zero;auto&c=b[y];auto&s=y<255?b[y+1]:zero;U h=hword(n,c,s,w);
++  if(m[y/32]&(1u<<w)){o[y][w]=seamword(n,c,s,w);physical_words++;}
++  if(slow)CHECK(h==literal(n,c,s,w));r[y][w]=h;
++ }
++ CHECK(o==r);
++}
++static Mask nextmask(const Board&old,const Board&now){
++ using namespace golx::cuda::detail;Mask m{},parts{};
++ for(int y=0;y<256;y++){U wake=0;for(int w=0;w<8;w++)wake|=pair_column_wake(old[y][w]^now[y][w],1u<<w);parts[y>>5]|=pack_column_wake<8>(wake,y&31);}
++ for(int i=0;i<8;i++)m[i]=merge_column_wake<8>(parts[i],i?parts[i-1]:0,i<7?parts[i+1]:0);
++ return m;
++}
++// The production fast flags cache only presence/border for a wholly sleeping
++// warp. Compare it with a full 64 KiBit census every pair, including forced
++// all-word rescans after arbitrary incoming edits to both phase boards.
++static U presence(const Board&c,const Board&p,int band){
++ U bits=0;for(int y=band*32;y<band*32+32;y++)for(int w=0;w<8;w++){
++  U v=c[y][w]|p[y][w];
++  if(v){bits|=4;if(y<2||y>=254||(w==0&&(v&3))||(w==7&&(v&0xc0000000u)))bits|=1;}
++ }return bits;
++}
++static unsigned long long reduced_pairs=0,halves=0;
++static void pairs(Board c,Board p,int n,bool slow){Mask m;m.fill(255);Mask cache{};
++ Board r{},odd{},backup;
++ for(int t=0;t<n;t++){
++  if(t==9){c[2][0]^=0xc0000001u;p[255][7]^=0x80000003u;m.fill(255);}
++  backup=c;step(c,p,m,odd,slow&&t<2);step(p,c,m,r,slow&&t<2);halves+=2;
++  for(int band=0;band<8;band++){U native=presence(c,p,band);if(m[band])cache[band]=native;
++   CHECK(cache[band]==native);int w=0;while(w<8&&!(m[band]&(1u<<w)))++w;
++   U run=m[band]>>w;bool two=run==3; if(run==1||two){
++    for(int y=band*32;y<band*32+32;y++){
++     U a=c[y][w]^backup[y][w],b=two?c[y][w+1]^backup[y][w+1]:0;
++     U g=golx::cuda::detail::pair_column_wake(a,1u<<w)|golx::cuda::detail::pair_column_wake(b,2u<<w),ref=0,d=0;
++     for(int x=0;x<8;x++){U v=c[y][x]^backup[y][x];d|=v;ref|=golx::cuda::detail::pair_column_wake(v,1u<<x);}
++     CHECK((a|b)==d);CHECK(g==ref);reduced_pairs++;
++    }
++   }
++  }
++  m=nextmask(backup,c);
++ }
++}
++int main(int argc,char**argv){CHECK(argc==1||argc==2);std::mt19937 rng(30884);
++ for(int pat=0;pat<512;pat++)for(int x:{0,31,32,63,64,127,128,254,255}){
++  Row r[3]{};int truth=0,j=0;for(int y=0;y<3;y++)for(int dx=-1;dx<=1;dx++,j++)if(x+dx>=0&&x+dx<256&&((pat>>j)&1))r[y][(x+dx)>>5]|=1u<<((x+dx)&31),truth++;
++  int want=truth==3||(truth==4&&(pat&16));CHECK(int((hword(r[0],r[1],r[2],x>>5)>>(x&31))&1)==want);
++  CHECK(int((seamword(r[0],r[1],r[2],x>>5)>>(x&31))&1)==want);
++ }
++ for(int k=0;k<160;k++){Board c{},p{};for(int y=0;y<256;y++)for(int w=0;w<8;w++){U mask=~U(0);
++   for(int d=0;d<k%5;d++)mask&=rng();c[y][w]=(k<80||rng()%5==0)?rng()&mask:0;p[y][w]=rng();}
++  pairs(c,p,16,k<8);}
++ int records=0; if(argc==2){std::ifstream f(argv[1],std::ios::binary);char magic[8];f.read(magic,8);CHECK(!memcmp(magic,"GLB2CA01",8));
++ while(f.peek()!=std::char_traits<char>::eof()){int32_t z[6];f.read((char*)z,sizeof z);Board c{},p{};for(int i=0;i<z[5];i++)f.read((char*)&c[z[2]+i],32);for(int i=0;i<z[5];i++)f.read((char*)&p[z[2]+i],32);f.seekg(28*z[4],std::ios::cur);CHECK(f);pairs(c,p,64,true);records++;}}
++ printf("neighborhoods=4608 random_boards=160 actual_B2_EXIT_handoff_boards=%d sparse_halves=%llu physically_selected_word_computations=%llu reduced_delta_rows=%llu all_open_boundary_full_states_exact=1\n",records,halves,physical_words,reduced_pairs);
++}
