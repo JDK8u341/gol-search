@@ -1,0 +1,416 @@
+diff --git a/include/golx/cuda/soup_cuda.hpp b/include/golx/cuda/soup_cuda.hpp
+index 2edd43c..68e81a1 100644
+--- a/include/golx/cuda/soup_cuda.hpp
++++ b/include/golx/cuda/soup_cuda.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <cstddef>
+ #include <cstdint>
+ #include <functional>
+ #include <string>
+@@ -171,13 +172,23 @@ bool hashsoup_batch_cuda(const std::string& prefix,
+                          uint32_t count,
+                          std::vector<SoupSeed>& out_seeds);
+ 
++// Optional host scheduling hooks. ready(end) publishes an immutable contiguous
++// D2H-complete prefix. A smaller chunk changes only exact GPU/CPU dispatch, not
++// the simulation bounds or result semantics. Neither hook uses CUDA.
++struct GpuAshScreenHooks {
++    uint32_t max_batch = 0;
++    std::function<void(std::size_t)> ready;
++    std::function<bool()> help_while_pending;
++};
++
+ // Exact GPU ash-component period/pathological batch screener (64^2 -> 256^2 -> 512^2).
+ // Sets out_pathological[i] = 1 iff candidate i is mathematically proven PATHOLOGICAL
+ // (died out or ran full max_period without border touch, gen0 translation match, or zz_LINEAR).
+ bool screen_ash_periods_cuda(const GpuRulePlan& plan,
+                              int max_period,
+                              const std::vector<const Pattern2D*>& cands,
+-                             std::vector<uint8_t>& out_pathological);
++                             std::vector<uint8_t>& out_pathological,
++                             const GpuAshScreenHooks* hooks = nullptr);
+ 
+ #ifndef GOLX_HAS_CUDA
+ inline bool is_cuda_available() {
+@@ -227,7 +238,8 @@ inline bool hashsoup_batch_cuda(const std::string&,
+ inline bool screen_ash_periods_cuda(const GpuRulePlan&,
+                                     int,
+                                     const std::vector<const Pattern2D*>&,
+-                                    std::vector<uint8_t>&) {
++                                    std::vector<uint8_t>&,
++                                    const GpuAshScreenHooks*) {
+     return false;
+ }
+ #endif
+diff --git a/src/cuda/soup_cuda.cu b/src/cuda/soup_cuda.cu
+index c6769cd..448d817 100644
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -5016,7 +5016,8 @@ bool launch_ash_screen_tier(AshScreenWorkspace& ws,
+ bool screen_ash_periods_cuda(const GpuRulePlan& plan,
+                              int max_period,
+                              const std::vector<const Pattern2D*>& cands,
+-                             std::vector<uint8_t>& out_pathological) {
++                             std::vector<uint8_t>& out_pathological,
++                             const GpuAshScreenHooks* hooks) {
+     out_pathological.assign(cands.size(), 0u);
+     if (cands.empty() || !is_cuda_available()) return false;
+     if ((plan.lut_words[0] & 1u) != 0u) return false;
+@@ -5032,8 +5033,10 @@ bool screen_ash_periods_cuda(const GpuRulePlan& plan,
+     }
+ 
+     const int limit = std::max(1, max_period);
+-    for (size_t base = 0; base < cands.size(); base += kMaxAshBatch) {
+-        const uint32_t chunk_n = static_cast<uint32_t>(std::min<size_t>(kMaxAshBatch, cands.size() - base));
++    const uint32_t batch = hooks && hooks->max_batch
++                         ? std::min(kMaxAshBatch, hooks->max_batch) : kMaxAshBatch;
++    for (size_t base = 0; base < cands.size(); base += batch) {
++        const uint32_t chunk_n = static_cast<uint32_t>(std::min<size_t>(batch, cands.size() - base));
+         uint32_t n_s1 = 0u;
+         uint32_t n_s2 = 0u;
+         uint32_t n_s3 = 0u;
+@@ -5094,7 +5097,10 @@ bool screen_ash_periods_cuda(const GpuRulePlan& plan,
+             }
+         }
+ 
+-        if (n_s1 == 0u && n_s2 == 0u && n_s3 == 0u) continue;
++        if (n_s1 == 0u && n_s2 == 0u && n_s3 == 0u) {
++            if (hooks && hooks->ready) hooks->ready(base + chunk_n);
++            continue;
++        }
+ 
+         AshScreenCounters init_cnt{0u, n_s2, n_s3, 0u, 0u, 0u, 0u, 0u};
+         if (cudaMemcpyAsync(ws.d_cnt, &init_cnt, sizeof(AshScreenCounters), cudaMemcpyHostToDevice, ws.stream) != cudaSuccess ||
+@@ -5143,11 +5149,22 @@ bool screen_ash_periods_cuda(const GpuRulePlan& plan,
+         if (!ok) return false;
+ 
+         if (cudaMemcpyAsync(ws.h_out_patho, ws.d_out_patho, chunk_n * sizeof(uint8_t),
+-                            cudaMemcpyDeviceToHost, ws.stream) != cudaSuccess ||
+-            cudaStreamSynchronize(ws.stream) != cudaSuccess) {
++                            cudaMemcpyDeviceToHost, ws.stream) != cudaSuccess) {
+             return false;
+         }
++        // The producer remains one of the configured CPU workers. It may work
++        // on a previously published prefix until this concrete stream finishes.
++        if (hooks && hooks->help_while_pending) {
++            for (;;) {
++                const cudaError_t state = cudaStreamQuery(ws.stream);
++                if (state == cudaSuccess) break;
++                if (state != cudaErrorNotReady) return false;
++                if (!hooks->help_while_pending()) break;
++            }
++        }
++        if (cudaStreamSynchronize(ws.stream) != cudaSuccess) return false;
+         std::memcpy(out_pathological.data() + base, ws.h_out_patho, chunk_n);
++        if (hooks && hooks->ready) hooks->ready(base + chunk_n);
+     }
+     return true;
+ }
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index 73af6a7..9e8b22e 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -30,6 +30,7 @@
+ #include "golx/core/bit_sim.hpp"
+ #include "golx/cuda/gpu_rule_plan.hpp"
+ #include "golx/cuda/soup_cuda.hpp"
++#include "soup_published_work.hpp"
+ 
+ namespace golx {
+ namespace {
+@@ -7258,6 +7259,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+         std::condition_variable cv_work;
+         std::condition_variable cv_done;
+         const cuda::GpuSoupChunkView* cur_view = nullptr;
++        const std::function<void(int)>* ash_job = nullptr;
+         std::vector<uint32_t> order;
+         std::atomic<size_t> next_item{0};
+         uint64_t epoch = 0;
+@@ -7277,9 +7279,12 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+                         if (stop) break;
+                         my_epoch = epoch;
+                         const auto* view_ptr = cur_view;
++                        const auto* run_ash = ash_job;
+                         lk.unlock();
+ 
+-                        if (view_ptr) {
++                        if (run_ash) {
++                            (*run_ash)(t);
++                        } else if (view_ptr) {
+                             ctx.process_gpu_view(*view_ptr, next_item, order.empty() ? nullptr : order.data());
+                         }
+ 
+@@ -7342,55 +7347,102 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+ 
+             const int max_p = (cfg.max_gen >= 1024) ? 4096 : 1024;
+             std::vector<uint8_t> is_patho(unique_ptrs.size(), 0u);
+-            if (unique_ptrs.size() >= 8) {
+-                cuda::screen_ash_periods_cuda(plan, max_p, unique_ptrs, is_patho);
+-            }
+-
+             std::vector<std::string> unique_codes(unique_ptrs.size());
+-            std::vector<uint32_t> todo_cpu;
+-            todo_cpu.reserve(unique_ptrs.size());
+-            for (uint32_t u = 0; u < static_cast<uint32_t>(unique_ptrs.size()); ++u) {
++            auto encode_one = [&](WorkerContext& ctx, uint32_t u) {
+                 if (is_patho[u] == 1u) {
+                     unique_codes[u] = "PATHOLOGICAL";
++                } else if (is_patho[u] == 2u) {
++                    const Pattern2D& p = *unique_ptrs[u];
++                    const std::string w = encode_wechsler(p, rule.sym);
++                    unique_codes[u] = (w == "#")
++                        ? ("ov_s" + std::to_string(p.cells.size()))
++                        : ("xs" + std::to_string(p.cells.size()) + "_" + w);
+                 } else {
+-                    todo_cpu.push_back(u);
++                    unique_codes[u] = ctx.ash_cache.get_or_encode(
++                        *unique_ptrs[u], rule, &compiled, max_p);
+                 }
+-            }
++            };
+ 
+-            if (!todo_cpu.empty()) {
+-                auto encode_one = [&](WorkerContext& ctx, uint32_t u) {
+-                    if (is_patho[u] == 2u) {
+-                        const Pattern2D& p = *unique_ptrs[u];
+-                        const std::string w = encode_wechsler(p, rule.sym);
+-                        unique_codes[u] = (w == "#")
+-                            ? ("ov_s" + std::to_string(p.cells.size()))
+-                            : ("xs" + std::to_string(p.cells.size()) + "_" + w);
+-                    } else {
+-                        unique_codes[u] = ctx.ash_cache.get_or_encode(
+-                            *unique_ptrs[u], rule, &compiled, max_p);
++            if (n_threads > 1 && unique_ptrs.size() >= 8192) {
++                // Reuse the existing n_threads-1 workers. The calling thread
++                // submits the GPU work and helps encode too; no oversubscription.
++                detail::SoupPublishedWork work;
++                auto consume = [&](int tid, bool wait) {
++                    try {
++                        size_t lo, hi;
++                        if (!work.take(lo, hi, wait)) return false;
++                        for (size_t u = lo; u < hi; ++u) {
++                            encode_one(*workers[static_cast<size_t>(tid)], static_cast<uint32_t>(u));
++                        }
++                        return true;
++                    } catch (...) {
++                        work.cancel(std::current_exception());
++                        return false;
+                     }
+                 };
+-                if (todo_cpu.size() < 16 || n_threads == 1) {
+-                    for (uint32_t u : todo_cpu) {
+-                        encode_one(*workers[0], u);
++                const std::function<void(int)> job = [&](int tid) {
++                    while (consume(tid, true)) {}
++                };
++                cuda::GpuAshScreenHooks hooks;
++                hooks.max_batch = 4096;
++                hooks.ready = [&](size_t end) { work.publish(end); };
++                hooks.help_while_pending = [&] { return consume(0, false); };
++                {
++                    std::lock_guard<std::mutex> lk(mtx);
++                    ash_job = &job;
++                    active_workers = n_threads - 1;
++                    ++epoch;
++                    cv_work.notify_all();
++                }
++                try {
++                    cuda::screen_ash_periods_cuda(plan, max_p, unique_ptrs, is_patho, &hooks);
++                    work.finish(unique_ptrs.size());
++                    job(0);
++                } catch (...) {
++                    work.cancel(std::current_exception());
++                }
++                {
++                    std::unique_lock<std::mutex> lk(mtx);
++                    cv_done.wait(lk, [&]{ return active_workers == 0; });
++                    ash_job = nullptr;
++                }
++                work.rethrow_if_error();
++            } else {
++                if (unique_ptrs.size() >= 8) {
++                    cuda::screen_ash_periods_cuda(plan, max_p, unique_ptrs, is_patho);
++                }
++                std::vector<uint32_t> todo_cpu;
++                todo_cpu.reserve(unique_ptrs.size());
++                for (uint32_t u = 0; u < static_cast<uint32_t>(unique_ptrs.size()); ++u) {
++                    if (is_patho[u] == 1u) {
++                        unique_codes[u] = "PATHOLOGICAL";
++                    } else {
++                        todo_cpu.push_back(u);
+                     }
+-                } else {
+-                    std::atomic<size_t> next_todo{0};
+-                    const int nt = static_cast<int>(std::min<size_t>(
+-                        static_cast<size_t>(n_threads), todo_cpu.size()));
+-                    auto run_tail = [&](int tid) {
+-                        WorkerContext& ctx = *workers[static_cast<size_t>(tid)];
+-                        while (true) {
+-                            const size_t i = next_todo.fetch_add(1, std::memory_order_relaxed);
+-                            if (i >= todo_cpu.size()) break;
+-                            encode_one(ctx, todo_cpu[i]);
++                }
++                if (!todo_cpu.empty()) {
++                    if (todo_cpu.size() < 16 || n_threads == 1) {
++                        for (uint32_t u : todo_cpu) {
++                            encode_one(*workers[0], u);
+                         }
+-                    };
+-                    std::vector<std::thread> tpool;
+-                    tpool.reserve(static_cast<size_t>(nt - 1));
+-                    for (int t = 1; t < nt; ++t) tpool.emplace_back(run_tail, t);
+-                    run_tail(0);
+-                    for (auto& th : tpool) th.join();
++                    } else {
++                        std::atomic<size_t> next_todo{0};
++                        const int nt = static_cast<int>(std::min<size_t>(
++                            static_cast<size_t>(n_threads), todo_cpu.size()));
++                        auto run_tail = [&](int tid) {
++                            WorkerContext& ctx = *workers[static_cast<size_t>(tid)];
++                            while (true) {
++                                const size_t i = next_todo.fetch_add(1, std::memory_order_relaxed);
++                                if (i >= todo_cpu.size()) break;
++                                encode_one(ctx, todo_cpu[i]);
++                            }
++                        };
++                        std::vector<std::thread> tpool;
++                        tpool.reserve(static_cast<size_t>(nt - 1));
++                        for (int t = 1; t < nt; ++t) tpool.emplace_back(run_tail, t);
++                        run_tail(0);
++                        for (auto& th : tpool) th.join();
++                    }
+                 }
+             }
+ 
+diff --git a/src/engines/soup_published_work.hpp b/src/engines/soup_published_work.hpp
+new file mode 100644
+index 0000000..c098be6
+--- /dev/null
++++ b/src/engines/soup_published_work.hpp
+@@ -0,0 +1,63 @@
++#pragma once
++
++#include <algorithm>
++#include <condition_variable>
++#include <cstddef>
++#include <exception>
++#include <mutex>
++
++namespace golx::detail {
++
++// One producer publishes immutable, consecutive result prefixes. Workers never
++// touch the unpublished suffix (including a cudaMemcpy destination).
++class SoupPublishedWork {
++public:
++    void publish(std::size_t end) {
++        {
++            std::lock_guard<std::mutex> lk(m_);
++            if (closed_) return;
++            ready_ = end;
++        }
++        cv_.notify_all();
++    }
++    // If screening is unavailable or failed mid-batch, the unscreened suffix
++    // is still all zero ("unknown") and must be handled by the real CPU encoder.
++    void finish(std::size_t end) {
++        {
++            std::lock_guard<std::mutex> lk(m_);
++            if (!closed_) ready_ = end;
++            closed_ = true;
++        }
++        cv_.notify_all();
++    }
++    void cancel(std::exception_ptr e) {
++        {
++            std::lock_guard<std::mutex> lk(m_);
++            if (!error_) error_ = e;
++            closed_ = true;
++        }
++        cv_.notify_all();
++    }
++    void rethrow_if_error() {
++        std::lock_guard<std::mutex> lk(m_);
++        if (error_) std::rethrow_exception(error_);
++    }
++    bool take(std::size_t& lo, std::size_t& hi, bool wait) {
++        std::unique_lock<std::mutex> lk(m_);
++        if (wait) cv_.wait(lk, [&]{ return closed_ || next_ < ready_; });
++        if (error_ || next_ == ready_) return false;
++        lo = next_;
++        // Short claims let the producer return quickly to a completed stream,
++        // and avoid leaving a whole block of hard patterns on one worker.
++        hi = next_ = std::min(ready_, next_ + 8u);
++        return true;
++    }
++private:
++    std::mutex m_;
++    std::condition_variable cv_;
++    std::size_t next_ = 0, ready_ = 0;
++    bool closed_ = false;
++    std::exception_ptr error_;
++};
++
++}  // namespace golx::detail
+diff --git a/tests/test_soup_published_work.cpp b/tests/test_soup_published_work.cpp
+new file mode 100644
+index 0000000..33ed8fd
+--- /dev/null
++++ b/tests/test_soup_published_work.cpp
+@@ -0,0 +1,54 @@
++// One producer also acts as worker zero. Other workers share disjoint claims.
++// This does not require CUDA and exercises early returns as well as full batches.
++#include "../src/engines/soup_published_work.hpp"
++#include <atomic>
++#include <cstdint>
++#include <iostream>
++#include <stdexcept>
++#include <thread>
++#include <vector>
++
++int main() {
++    using golx::detail::SoupPublishedWork;
++    for (int nt = 1; nt <= 7; ++nt) for (size_t n : {0u, 1u, 7u, 8u, 9u, 301u, 40001u}) {
++        for (int mode = 0; mode < 3; ++mode) {
++            SoupPublishedWork work;
++            std::vector<uint8_t> state(n, 0); // 0 = unknown, CPU fallback
++            std::vector<std::atomic<unsigned>> seen(n);
++            std::vector<unsigned> result(n, 0);
++            const size_t screened = mode == 0 ? n : (mode == 1 ? n/2 : 0);
++            auto consume = [&](bool wait) {
++                size_t lo, hi;
++                if (!work.take(lo, hi, wait)) return false;
++                for (size_t u = lo; u < hi; ++u) {
++                    if (seen[u].fetch_add(1) != 0) std::terminate();
++                    result[u] = state[u];
++                }
++                return true;
++            };
++            std::vector<std::thread> pool;
++            for (int i = 1; i < nt; ++i) pool.emplace_back([&]{ while (consume(true)) {} });
++            for (size_t begin = 0; begin < screened;) {
++                const size_t end = std::min(screened, begin + 67u);
++                for (size_t i = begin; i < end; ++i) state[i] = 1 + i % 2;
++                work.publish(end);
++                consume(false);
++                begin = end;
++            }
++            work.finish(n);
++            while (consume(true)) {}
++            for (auto& t : pool) t.join();
++            for (size_t i = 0; i < n; ++i) {
++                if (seen[i].load() != 1 || result[i] != (i < screened ? 1u+i%2u : 0u)) return 1;
++            }
++            work.rethrow_if_error();
++        }
++    }
++    SoupPublishedWork broken;
++    std::thread t([&] { size_t lo, hi; if (broken.take(lo, hi, true)) std::terminate(); });
++    broken.cancel(std::make_exception_ptr(std::runtime_error("injected")));
++    broken.finish(32); // must not republish a cancelled batch
++    t.join();
++    try { broken.rethrow_if_error(); return 2; } catch (const std::runtime_error&) {}
++    std::cout << "published-prefix and fallback tests passed\n";
++}
