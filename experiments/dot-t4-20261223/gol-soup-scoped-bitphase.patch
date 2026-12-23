@@ -1,0 +1,251 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0420fca..d74250c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -141,7 +141,7 @@ endif()
+ enable_testing()
+ 
+ set(GOLX_REGISTERED_TESTS)
+-foreach(test_name test_rules test_core_solver test_engines test_cuda_and_gun test_gpu_gun_checkpoints)
++foreach(test_name test_rules test_core_solver test_engines test_cuda_and_gun test_gpu_gun_checkpoints test_deferred_phase_layout)
+     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${test_name}.cpp")
+         add_executable(${test_name} "tests/${test_name}.cpp")
+         target_link_libraries(${test_name} PRIVATE golx_lib Threads::Threads)
+diff --git a/include/golx/core/apgcode.hpp b/include/golx/core/apgcode.hpp
+index a2dfcce..ad851ad 100644
+--- a/include/golx/core/apgcode.hpp
++++ b/include/golx/core/apgcode.hpp
+@@ -18,6 +18,10 @@ namespace golx {
+ // Returns "#" if the pattern exceeds apgmera's Wechsler bounds.
+ std::string encode_wechsler(const Pattern2D& pat, const RuleSymmetry& sym);
+ 
++// For objects already routed to deferred compact-ash classification. The
++// result is identical to the general coordinate-list encoder.
++std::string encode_deferred_wechsler(const Pattern2D& pat, const RuleSymmetry& sym);
++
+ // Simulates `obj` under `rule` to detect exact period & displacement and
+ // produces standard Catagolue apgcode (xs/xp/xq/ov_/zz_LINEAR/PATHOLOGICAL).
+ std::string encode_apgcode(const Pattern2D& obj,
+@@ -56,10 +60,20 @@ public:
+                                      const CompiledRule* compiled = nullptr,
+                                      int max_period = 1048576);
+ 
++    // Deferred batches already have compact phase boards; only this entry
++    // point opts in to the transposed-bitboard short-cycle encoder.
++    const std::string& get_or_encode_deferred(const Pattern2D& pat,
++                                              const RuleSpec& rule,
++                                              const CompiledRule& compiled,
++                                              int max_period);
++
+     size_t hits() const { return hits_; }
+     size_t misses() const { return misses_; }
+ 
+ private:
++    const std::string& get_or_encode_impl(const Pattern2D& pat, const RuleSpec& rule,
++                                          const CompiledRule* compiled, int max_period,
++                                          bool deferred_boards);
+     struct Entry {
+         uint64_t hash1 = 0;
+         uint64_t hash2 = 0;
+diff --git a/src/core/apgcode.cpp b/src/core/apgcode.cpp
+index 2be2395..e7a2813 100644
+--- a/src/core/apgcode.cpp
++++ b/src/core/apgcode.cpp
+@@ -363,6 +363,7 @@ std::string periodic_code(int period, bool ship, const std::string& w) {
+ // phases as bitmaps so we need neither a sparse grid nor a second traversal
+ // of the cycle. A translated copy cannot precede an exact return to the
+ // original bitmap: every repetition would have the same displacement.
++template<bool DeferredBoards>
+ std::optional<std::string> short_cycle(const Pattern2D& obj, const CompiledRule& rule, int limit) {
+     constexpr int max_steps = 12;
+     int min_x = obj.cells[0].first, max_x = min_x;
+@@ -385,7 +386,7 @@ std::optional<std::string> short_cycle(const Pattern2D& obj, const CompiledRule&
+     for (int t = 1; t <= std::min(limit, max_steps); ++t) {
+         rule.step_64x64(boards[t - 1], boards[t]);
+         if (std::memcmp(boards[t], boards[0], sizeof(boards[0])) == 0) {
+-            if (allowed_d8_mask(rule.spec().sym) == 0xff) {
++            if (DeferredBoards && allowed_d8_mask(rule.spec().sym) == 0xff) {
+                 std::string best = "#";
+                 for (int phase = 0; phase < t; ++phase) encode_board64(boards[phase], best);
+                 if (t == 1) {
+@@ -427,7 +428,8 @@ std::optional<std::string> short_cycle(const Pattern2D& obj, const CompiledRule&
+ 
+ }  // namespace
+ 
+-std::string encode_wechsler(const Pattern2D& pat, const RuleSymmetry& sym) {
++template<bool DeferredBoards>
++static std::string encode_phase_layout(const Pattern2D& pat, const RuleSymmetry& sym) {
+     if (pat.cells.empty()) return "0";
+ 
+     int min_x = pat.cells[0].first;
+@@ -448,7 +450,7 @@ std::string encode_wechsler(const Pattern2D& pat, const RuleSymmetry& sym) {
+     const int w = static_cast<int>(width), h = static_cast<int>(height);
+     const int nx = (w + 4) / 5, ny = (h + 4) / 5;
+     const auto mask = allowed_d8_mask(sym);
+-    if (w <= 64 && h <= 64 && mask == 0xff) {
++    if (DeferredBoards && w <= 64 && h <= 64 && mask == 0xff) {
+         uint64_t rows[64]{}, cols[64]{};
+         for (auto [px, py] : pat.cells) {
+             const int x = px - min_x, y = py - min_y;
+@@ -489,20 +491,28 @@ std::string encode_wechsler(const Pattern2D& pat, const RuleSymmetry& sym) {
+     return best;
+ }
+ 
++std::string encode_wechsler(const Pattern2D& pat, const RuleSymmetry& sym) {
++    return encode_phase_layout<false>(pat, sym);
++}
++std::string encode_deferred_wechsler(const Pattern2D& pat, const RuleSymmetry& sym) {
++    return encode_phase_layout<true>(pat, sym);
++}
++
+ std::string encode_apgcode(const Pattern2D& obj, const RuleSpec& rule, int max_period) {
+     CompiledRule compiled(rule);
+     return encode_apgcode(obj, compiled, max_period);
+ }
+ 
+-std::string encode_apgcode(const Pattern2D& obj,
+-                           const CompiledRule& compiled,
+-                           int max_period) {
++template<bool DeferredBoards>
++static std::string encode_apg_layout(const Pattern2D& obj,
++                                     const CompiledRule& compiled,
++                                     int max_period) {
+     if (obj.cells.empty()) return "xs0_0";
+ 
+     const RuleSpec& rule = compiled.spec();
+     if (!rule.lut[0] && detail::fixed_kernels(compiled.cpu()) &&
+         (compiled.tier() == KernelTier::B3S23Fast || compiled.orbit_table())) {
+-        if (auto code = short_cycle(obj, compiled, std::max(1, max_period))) return std::move(*code);
++        if (auto code = short_cycle<DeferredBoards>(obj, compiled, std::max(1, max_period))) return std::move(*code);
+     }
+     SparseTileGrid grid(&compiled);
+     grid.load_pattern(obj, 0, 0);
+@@ -616,19 +626,29 @@ std::string encode_apgcode(const Pattern2D& obj,
+ 
+     // Current `grid` state is guaranteed to be on the periodic cycle!
+     if (period == 1 && dx == 0 && dy == 0) {
+-        return still_code(gen0.pattern, rule.sym);
++        if constexpr (DeferredBoards) {
++            auto w = encode_phase_layout<true>(gen0.pattern, rule.sym);
++            return (w == "#" ? "ov_s" : "xs") + std::to_string(gen0.pattern.cells.size()) +
++                   (w == "#" ? "" : "_" + w);
++        } else {
++            return still_code(gen0.pattern, rule.sym);
++        }
+     }
+ 
+     std::string best_rep = "#";
+     for (int phase = 0; phase < period; ++phase) {
+         if (phase > 0) grid.step(1);
+         Pattern2D p = grid.to_pattern();
+-        std::string w = encode_wechsler(p, rule.sym);
++        std::string w = encode_phase_layout<DeferredBoards>(p, rule.sym);
+         best_rep = comprep(best_rep, w);
+     }
+ 
+     return periodic_code(period, dx != 0 || dy != 0, best_rep);
+ }
++std::string encode_apgcode(const Pattern2D& obj, const CompiledRule& compiled, int max_period) {
++    return encode_apg_layout<false>(obj, compiled, max_period);
++}
++
+ 
+ // =============================================================================
+ // FastAshCache
+@@ -696,6 +716,16 @@ const std::string& FastAshCache::get_or_encode(const Pattern2D& pat,
+                                                const RuleSpec& rule,
+                                                const CompiledRule* compiled,
+                                                int max_period) {
++    return get_or_encode_impl(pat, rule, compiled, max_period, false);
++}
++const std::string& FastAshCache::get_or_encode_deferred(const Pattern2D& pat, const RuleSpec& rule,
++                                                       const CompiledRule& compiled, int max_period) {
++    return get_or_encode_impl(pat, rule, &compiled, max_period, true);
++}
++
++const std::string& FastAshCache::get_or_encode_impl(const Pattern2D& pat, const RuleSpec& rule,
++                                                   const CompiledRule* compiled, int max_period,
++                                                   bool deferred_boards) {
+     uint64_t h1 = 0, h2 = 0;
+     uint32_t pop = 0;
+     compute_canon_hashes(pat, rule.sym, h1, h2, pop);
+@@ -711,8 +741,9 @@ const std::string& FastAshCache::get_or_encode(const Pattern2D& pat,
+     }
+ 
+     ++misses_;
+-    std::string code = compiled ? encode_apgcode(pat, *compiled, max_period)
+-                                : encode_apgcode(pat, rule, max_period);
++    std::string code = !compiled ? encode_apgcode(pat, rule, max_period) :
++        deferred_boards ? encode_apg_layout<true>(pat, *compiled, max_period) :
++                          encode_apg_layout<false>(pat, *compiled, max_period);
+ 
+     size_t dst = base;
+     if (slots_[base].occupied && !(slots_[base].hash1 == h1 && slots_[base].hash2 == h2)) {
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index 42bb266..cc56af9 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -7371,13 +7371,13 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+                 auto encode_one = [&](WorkerContext& ctx, uint32_t u) {
+                     if (is_patho[u] == 2u) {
+                         const Pattern2D& p = *unique_ptrs[u];
+-                        const std::string w = encode_wechsler(p, rule.sym);
++                        const std::string w = encode_deferred_wechsler(p, rule.sym);
+                         unique_codes[u] = (w == "#")
+                             ? ("ov_s" + std::to_string(p.cells.size()))
+                             : ("xs" + std::to_string(p.cells.size()) + "_" + w);
+                     } else {
+-                        unique_codes[u] = ctx.ash_cache.get_or_encode(
+-                            *unique_ptrs[u], rule, &compiled, max_p);
++                        unique_codes[u] = ctx.ash_cache.get_or_encode_deferred(
++                            *unique_ptrs[u], rule, compiled, max_p);
+                     }
+                 };
+                 if (todo_cpu.size() < 16 || n_threads == 1) {
+diff --git a/tests/test_deferred_phase_layout.cpp b/tests/test_deferred_phase_layout.cpp
+new file mode 100644
+index 0000000..0d7bbf2
+--- /dev/null
++++ b/tests/test_deferred_phase_layout.cpp
+@@ -0,0 +1,41 @@
++// General coordinate-list and deferred compact-phase routes must agree,
++// including cases where short-cycle simulation falls back to the sparse grid.
++#include "golx/common/rle.hpp"
++#include "golx/core/apgcode.hpp"
++#include <algorithm>
++#include <cstdio>
++#include <random>
++using namespace golx;
++int main() {
++    const auto life=parse_rule("B3/S23"), other=parse_rule("B3/S2-i34q");
++    const CompiledRule lr(life), tr(other);
++    std::mt19937 rng(463472);
++    unsigned nphase=0,ncycles=0;
++    for(int i=0;i<1400;++i) {
++        Pattern2D p; const int w=1+rng()%85,h=1+rng()%79,scale=2+rng()%37;
++        for(int y=0;y<h;++y)for(int x=0;x<w;++x)if(rng()%scale==0)p.cells.emplace_back(x-40,y-38);
++        RuleSymmetry sym=life.sym;
++        if(i%3==0) sym={};
++        if(i%3==1){sym={};sym.rot180=true;}
++        if(encode_wechsler(p,sym)!=encode_deferred_wechsler(p,sym)) return 1;
++        ++nphase;
++    }
++    for (const auto* r : {&lr,&tr}) {
++        for (const char* s : {"2o$2o!","3o!","bo$2bo$3o!","bo$2o!","o!","!",
++                                "2b3o3b3o2b2$o4bobo4bo$o4bobo4bo$o4bobo4bo$2b3o3b3o2b2$2b3o3b3o2b$o4bobo4bo$o4bobo4bo$o4bobo4bo2$2b3o3b3o!",
++                                "2o59b2o$2o59b2o!","2o66b2o$2o66b2o!",
++                                "64o4b2o$70b2o!"}) {
++            Pattern2D p=parse_rle(s);
++            for(int t=0;t<8;++t) {
++                for(auto& [x,y]:p.cells){std::swap(x,y); x=-x+27; if(t==3)y=-y;}
++                // Fresh caches force each layout to actually perform encoding.
++                FastAshCache a(16),b(16);
++                const auto actual=a.get_or_encode(p,r->spec(),r,96);
++                const auto other=b.get_or_encode_deferred(p,r->spec(),*r,96);
++                if(actual!=other){std::fprintf(stderr,"%s vs %s\n",actual.c_str(),other.c_str());return 2;}
++                ++ncycles;
++            }
++        }
++    }
++    std::printf("%u phase encodings, %u fresh-cache complete ash encodings agree\n",nphase,ncycles);
++}
