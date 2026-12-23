@@ -1,0 +1,348 @@
+--- a/include/golx/cuda/soup_cuda.hpp
++++ b/include/golx/cuda/soup_cuda.hpp
+@@ -119,6 +119,8 @@
+     bool enable_stage_b2_256 = true;
+     bool enable_stage_b3_512 = false;
+     bool allow_stage_b_odd_phase = false;
++    // Bounded driver lookahead; zero preserves the synchronous schedule.
++    uint32_t cpu_view_lookahead = 0;
+ };
+ 
+ using GpuSoupChunkCallback = std::function<void(
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -13,6 +13,7 @@
+ #include "golx/common/hashsoup.hpp"
+ #include "gpu_kernels_common.cuh"
+ #include "stream_parking.cuh"
++#include "soup_lookahead.hpp"
+ #include "soup_vertical_life.cuh"
+ #include "soup_tile_wake.hpp"
+ #include "ash_translation.hpp"
+@@ -3968,44 +3969,68 @@
+         return true;
+     };
+ 
+-    // Launch batch 0 on stream 0
+-    {
+-        const uint32_t cnt0 = static_cast<uint32_t>(std::min<uint64_t>(max_batch, cfg.total_soups));
+-        if (!launch_batch(0, 0ULL, cnt0)) return false;
+-    }
+-
+-    for (uint64_t b = 1; b < num_batches; ++b) {
+-        const int cur_s = static_cast<int>(b & 1ULL);
+-        const int prev_s = cur_s ^ 1;
+-        const uint64_t prev_base = (b - 1ULL) * max_batch;
+-        const uint64_t cur_base = b * max_batch;
+-        const uint32_t cur_cnt = static_cast<uint32_t>(std::min<uint64_t>(max_batch, cfg.total_soups - cur_base));
+-
+-        if (ws.slots[prev_s].parking.wait(ws.slots[prev_s].stream) != cudaSuccess) return false;
+-        if (!issue_payload_d2h(prev_s)) return false;
+-
+-        // Launch next batch on cur_s while prev_s D2H completes & CPU processes prev_s
+-        if (!launch_batch(cur_s, cur_base, cur_cnt)) return false;
+-
+-        if (ws.slots[prev_s].parking.wait(ws.slots[prev_s].stream) != cudaSuccess) return false;
+-        if (on_chunk_view) {
+-            on_chunk_view(make_chunk_view(ws.slots[prev_s], prev_base, ws.cap_peeled));
++    auto drive_batches = [&](auto&& publish) -> bool {
++        // Launch batch 0 on stream 0
++        {
++            const uint32_t cnt0 = static_cast<uint32_t>(std::min<uint64_t>(max_batch, cfg.total_soups));
++            if (!launch_batch(0, 0ULL, cnt0)) return false;
++        }
++
++        for (uint64_t b = 1; b < num_batches; ++b) {
++            const int cur_s = static_cast<int>(b & 1ULL);
++            const int prev_s = cur_s ^ 1;
++            const uint64_t prev_base = (b - 1ULL) * max_batch;
++            const uint64_t cur_base = b * max_batch;
++            const uint32_t cur_cnt = static_cast<uint32_t>(std::min<uint64_t>(max_batch, cfg.total_soups - cur_base));
++
++            if (ws.slots[prev_s].parking.wait(ws.slots[prev_s].stream) != cudaSuccess) return false;
++            if (!issue_payload_d2h(prev_s)) return false;
++
++            // Launch next batch on cur_s while prev_s D2H completes & CPU processes prev_s
++            if (!launch_batch(cur_s, cur_base, cur_cnt)) return false;
++
++            if (ws.slots[prev_s].parking.wait(ws.slots[prev_s].stream) != cudaSuccess) return false;
++            if (!publish(ws.slots[prev_s], prev_base)) return false;
++        }
++
++        // Drain final batch
++        {
++            const int last_s = static_cast<int>((num_batches - 1ULL) & 1ULL);
++            const uint64_t last_base = (num_batches - 1ULL) * max_batch;
++            if (ws.slots[last_s].parking.wait(ws.slots[last_s].stream) != cudaSuccess) return false;
++            if (!issue_payload_d2h(last_s)) return false;
++            if (ws.slots[last_s].parking.wait(ws.slots[last_s].stream) != cudaSuccess) return false;
++            if (!publish(ws.slots[last_s], last_base)) return false;
+         }
+-    }
+ 
+-    // Drain final batch
+-    {
+-        const int last_s = static_cast<int>((num_batches - 1ULL) & 1ULL);
+-        const uint64_t last_base = (num_batches - 1ULL) * max_batch;
+-        if (ws.slots[last_s].parking.wait(ws.slots[last_s].stream) != cudaSuccess) return false;
+-        if (!issue_payload_d2h(last_s)) return false;
+-        if (ws.slots[last_s].parking.wait(ws.slots[last_s].stream) != cudaSuccess) return false;
+-        if (on_chunk_view) {
+-            on_chunk_view(make_chunk_view(ws.slots[last_s], last_base, ws.cap_peeled));
+-        }
++        return true;
++    };
++    // The producer only stages data and drives primary kernels; the existing
++    // on_chunk_view stays on its original thread. Custom host-side seed
++    // callbacks are not moved across threads. All launches still run inside
++    // the original search timer and use the caller's selected CUDA device.
++    if (cfg.cpu_view_lookahead && num_batches > 1 && !use_host_seeds && on_chunk_view) {
++        int device=0;
++        if (cudaGetDevice(&device)!=cudaSuccess) return false;
++        const size_t depth=std::min<size_t>(4,cfg.cpu_view_lookahead);
++        return detail::run_ordered_lookahead<detail::OwnedSoupChunk>(depth,
++            [&](auto&& publish) {
++                if (cudaSetDevice(device)!=cudaSuccess) return false;
++                return drive_batches([&](const StreamSlot& sl,uint64_t base) {
++                    const BatchCounters& c=*sl.h_counts;
++                    const std::array<size_t,4> words={
++                        size_t(c.n_a_u64),size_t(c.n_b_u128)*2,
++                        size_t(c.n_b2_u256)*4,size_t(c.n_b3_u512)*8};
++                    return publish([&](detail::OwnedSoupChunk& dst) {
++                        dst.capture(make_chunk_view(sl,base,ws.cap_peeled),words);
++                    });
++                });
++            }, [&](detail::OwnedSoupChunk& chunk){on_chunk_view(chunk.view);});
+     }
+-
+-    return true;
++    return drive_batches([&](const StreamSlot& sl,uint64_t base) {
++        if (on_chunk_view) on_chunk_view(make_chunk_view(sl,base,ws.cap_peeled));
++        return true;
++    });
+ }
+ 
+ bool eval_soups_pipeline_cuda(const GpuRulePlan& plan,
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -7398,6 +7398,10 @@
+         const bool use_gpu_ash_screen =
+             (plan.tier == cuda::GpuRuleTier::Robdd3Lut) ||
+             (plan.tier != cuda::GpuRuleTier::B3S23Fast && cfg.max_gen <= 2048);
++        if (!use_gpu_ash_screen) {
++            if (const char* ahead = std::getenv("GOLX_GPU_SOUP_LOOKAHEAD"))
++                bcfg.cpu_view_lookahead = static_cast<uint32_t>(std::clamp(std::atoi(ahead), 0, 4));
++        }
+         std::vector<std::unique_ptr<WorkerContext>> workers;
+         workers.reserve(static_cast<size_t>(n_threads));
+         for (int t = 0; t < n_threads; ++t) {
+--- /dev/null
++++ b/src/cuda/soup_lookahead.hpp
+@@ -0,0 +1,95 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <exception>
++#include <mutex>
++#include <stdexcept>
++#include <thread>
++#include <vector>
++#include "golx/cuda/soup_cuda.hpp"
++
++namespace golx::cuda::detail {
++
++// Own exactly the live parts of the compacted D2H buffers. Header offsets
++// and peel ranges are preserved without interpreting a rule or phase.
++// Empty vectors may have null data; zero-count pointers are never read.
++struct OwnedSoupChunk {
++    GpuSoupChunkView view{};
++    std::vector<GpuSoupCompactHeader> headers[4];
++    std::vector<uint64_t> payload[4];
++    std::vector<GpuExportedShip> ships;
++    template<typename T>
++    static void copy(std::vector<T>& dst,const T* src,size_t n) {
++        if (n) dst.assign(src,src+n);
++        else dst.clear();
++    }
++    // Each size is in raw uint64_t words (not rows) as copied by D2H.
++    void capture(const GpuSoupChunkView& src,const std::array<size_t,4>& nwords) {
++        view=src;
++        const GpuSoupCompactHeader* hs[]={src.a_headers,src.b_headers,src.b2_headers,src.b3_headers};
++        const uint32_t ns[]={src.n_a_items,src.n_b_items,src.n_b2_items,src.n_b3_items};
++        const uint64_t* ps[]={src.a_payload,src.b_payload,src.b2_payload,src.b3_payload};
++        for (int i=0;i<4;++i) { copy(headers[i],hs[i],ns[i]); copy(payload[i],ps[i],nwords[i]); }
++        copy(ships,src.peeled_ships,src.n_peeled_ships);
++        view.a_headers=headers[0].data(); view.b_headers=headers[1].data();
++        view.b2_headers=headers[2].data(); view.b3_headers=headers[3].data();
++        view.a_payload=payload[0].data(); view.b_payload=payload[1].data();
++        view.b2_payload=payload[2].data(); view.b3_payload=payload[3].data();
++        view.peeled_ships=ships.data();
++    }
++};
++
++// One staging/driver thread, no extra simulation workers. Input is published
++// strictly in order. A slot remains live until its consumer callback RETURNS:
++// this includes any worker fanout and return barrier inside that callback.
++template<typename Packet, typename Producer, typename Consumer>
++bool run_ordered_lookahead(size_t capacity, Producer&& produce, Consumer&& consume) {
++    if (!capacity) throw std::invalid_argument("empty soup lookahead ring");
++    std::vector<Packet> slots(capacity);
++    size_t head=0,tail=0;
++    bool stop=false,done=false,producer_ok=false;
++    std::exception_ptr error;
++    std::mutex mutex;
++    std::condition_variable changed;
++    std::thread driver([&] {
++        auto publish=[&](auto&& fill) {
++            std::unique_lock<std::mutex> lk(mutex);
++            changed.wait(lk,[&]{return stop || tail-head<capacity;});
++            if(stop) return false;
++            Packet& slot=slots[tail%capacity];
++            lk.unlock();
++            fill(slot); // Slot exclusively owned by this producer.
++            lk.lock();
++            if(stop) return false;
++            ++tail;
++            lk.unlock(); changed.notify_one(); return true;
++        };
++        try {producer_ok=produce(publish);} catch(...) {error=std::current_exception();}
++        { std::lock_guard<std::mutex> lk(mutex); done=true; }
++        changed.notify_one();
++    });
++    try {
++        for(;;) {
++            std::unique_lock<std::mutex> lk(mutex);
++            changed.wait(lk,[&]{return head<tail || done;});
++            if(head==tail) break;
++            Packet& slot=slots[head%capacity];
++            lk.unlock();
++            consume(slot);
++            lk.lock(); ++head;
++            lk.unlock(); changed.notify_one();
++        }
++    } catch(...) {
++        { std::lock_guard<std::mutex> lk(mutex); stop=true; }
++        changed.notify_one(); driver.join(); throw;
++    }
++    driver.join();
++    if(error) std::rethrow_exception(error);
++    return producer_ok;
++}
++
++} // namespace golx::cuda::detail
+--- /dev/null
++++ b/tests/test_soup_lookahead.cpp
+@@ -0,0 +1,109 @@
++#include "../src/cuda/soup_lookahead.hpp"
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <iostream>
++#include <stdexcept>
++
++namespace {
++using namespace golx::cuda;
++using namespace golx::cuda::detail;
++void check(bool ok) { if (!ok) throw std::runtime_error("lookahead fixture mismatch"); }
++constexpr int N=91;
++uint64_t init_word(size_t i,int group,int seq) {
++    return (uint64_t(seq)<<48) ^ (uint64_t(group)<<39) ^ (0x9e3779b97f4a7c15ULL * (i+11));
++}
++void owned_and_ordered(size_t depth) {
++    int got=0;
++    const auto caller=std::this_thread::get_id();
++    std::atomic<int> allocated{0},returned{0};
++    auto nh=[](int n,int g){return size_t((n*7+g*13)%29);};
++    auto nw=[](int n,int g){return size_t((n*17+g*5)%43)*(1u<<g);};
++    bool ok=run_ordered_lookahead<OwnedSoupChunk>(depth,[&](auto&& push){
++        check(std::this_thread::get_id()!=caller);
++        for(int n=0;n<N;++n) {
++            std::array<std::vector<GpuSoupCompactHeader>,4> hs;
++            std::array<std::vector<uint64_t>,4> ps;
++            std::array<size_t,4> words{};
++            GpuSoupChunkView v{};
++            v.base_soup_idx=1000*n; v.empty_stage_a=n%13; v.empty_maxgen_a=n; v.empty_stage_b=6*n;
++            for(size_t j=0;j<std::size(v.ash_counts);++j) v.ash_counts[j]=n*(j+1);
++            for(size_t j=0;j<std::size(v.ship_counts);++j) v.ship_counts[j]=2*n+j;
++            for(int g=0;g<4;++g){
++                hs[g].resize(nh(n,g));
++                for(size_t i=0;i<hs[g].size();++i) {
++                    auto& h=hs[g][i];
++                    h.local_idx=17*n+g+i; h.flags=1u<<((i+g)%15); h.gen=n+i;
++                    h.min_y=n%7; h.max_y=int(i)-1; h.payload_off=3*i; h.peeled_off=n; h.peeled_cnt=i%4;
++                }
++                words[g]=nw(n,g); ps[g].resize(words[g]);
++                for(size_t i=0;i<words[g];++i) ps[g][i]=init_word(i,g,n);
++            }
++            std::vector<GpuExportedShip> ships(n%9);
++            for(size_t j=0;j<ships.size();++j) {ships[j].gen_peeled=int(j)-n;ships[j].dx=-1;ships[j].x0=15*n;}
++            v.n_a_items=hs[0].size();v.a_headers=hs[0].data();v.a_payload=ps[0].data();
++            v.n_b_items=hs[1].size();v.b_headers=hs[1].data();v.b_payload=ps[1].data();
++            v.n_b2_items=hs[2].size();v.b2_headers=hs[2].data();v.b2_payload=ps[2].data();
++            v.n_b3_items=hs[3].size();v.b3_headers=hs[3].data();v.b3_payload=ps[3].data();
++            v.n_peeled_ships=ships.size();v.peeled_ships=ships.data();
++            if(!push([&](OwnedSoupChunk& x){
++                check(++allocated-returned.load()<=int(depth)); x.capture(v,words);
++            })) return false;
++            for(auto& p:ps) std::fill(p.begin(),p.end(),0);
++            for(auto& h:hs) std::fill(h.begin(),h.end(),GpuSoupCompactHeader{});
++            std::fill(ships.begin(),ships.end(),GpuExportedShip{});
++        }
++        return true;
++    },[&](const OwnedSoupChunk& x){
++        check(std::this_thread::get_id()==caller);
++        const auto& v=x.view;
++        const int n=got++;
++        check(v.base_soup_idx==uint64_t(1000*n) && v.empty_stage_a==uint64_t(n%13) &&
++              v.empty_maxgen_a==uint64_t(n) && v.empty_stage_b==uint64_t(6*n));
++        for(size_t j=0;j<std::size(v.ash_counts);++j) check(v.ash_counts[j]==n*(j+1));
++        for(size_t j=0;j<std::size(v.ship_counts);++j) check(v.ship_counts[j]==2*n+j);
++        std::array<const GpuSoupCompactHeader*,4> h={v.a_headers,v.b_headers,v.b2_headers,v.b3_headers};
++        std::array<const uint64_t*,4> p={v.a_payload,v.b_payload,v.b2_payload,v.b3_payload};
++        std::array<size_t,4> count={v.n_a_items,v.n_b_items,v.n_b2_items,v.n_b3_items};
++        for(int g=0;g<4;++g) {
++            check(count[g]==nh(n,g));
++            for(size_t i=0;i<count[g];++i) {
++                const auto& a=h[g][i];
++                check(a.local_idx==17*n+g+i && a.flags==(1u<<((i+g)%15)) && a.gen==int(n+i) &&
++                      a.min_y==n%7 && a.max_y==int(i)-1 && a.payload_off==3*i &&
++                      a.peeled_off==unsigned(n) && a.peeled_cnt==i%4);
++            }
++            for(size_t i=0;i<nw(n,g);++i) check(p[g][i]==init_word(i,g,n));
++        }
++        check(v.n_peeled_ships==unsigned(n%9));
++        for(size_t j=0;j<v.n_peeled_ships;++j) check(v.peeled_ships[j].gen_peeled==int(j)-n &&
++                                                     v.peeled_ships[j].dx==-1 && v.peeled_ships[j].x0==15*n);
++        if(n%3==0) std::this_thread::yield();
++        ++returned;
++    });
++    check(ok && got==N);
++}
++void stops(size_t depth) {
++    int got=0;
++    check(!run_ordered_lookahead<int>(depth,[&](auto&& push){
++        for(int i=0;i<9;++i)check(push([&](int& v){v=i;}));return false;
++    },[&](int x){check(x==got++);}));
++    check(got==9);
++    for(int f=0;f<2;++f){
++        bool threw=false;got=0;
++        try{
++            run_ordered_lookahead<int>(depth,[&](auto&& push){
++                for(int i=0;i<20;++i){
++                    if(!push([&](int& v){if(!f&&i==7)throw 17;v=i;}))return false;
++                }
++                return true;
++            },[&](int x){check(x==got++);if(f&&x==7)throw 17;});
++        }catch(int n){check(n==17);threw=true;}
++        check(threw && got==7+f);
++    }
++}
++}
++int main(){
++    for(size_t d=1;d<=4;++d) for(int i=0;i<20;++i){owned_and_ordered(d);stops(d);}
++    std::cout<<"Owned views, original callback thread, bounded FIFO, exact ranges, faults and cancellation OK\n";
++}
