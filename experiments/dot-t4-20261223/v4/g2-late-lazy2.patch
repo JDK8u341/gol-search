@@ -1,0 +1,135 @@
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -1,5 +1,8 @@
+ // Modified for Gol Desktop: opt-in progress counters.
+ #include "golx/progress.hpp"
++#if defined(GOLX_HAS_CUDA)
++#include "../cuda/runtime_profile.hpp"
++#endif
+ #include "golx/engines/soup_engine.hpp"
+ #include "packed_soup_components.hpp"
+ #include "center_orbit_tile48.hpp"
+@@ -7256,6 +7259,9 @@
+                            const CompiledRule& compiled) {
+     desktop::reset();
+     const auto t0 = std::chrono::steady_clock::now();
++#if defined(GOLX_HAS_CUDA)
++    if (cfg.use_gpu || cfg.use_baseline_cuda) cuda::detail::apply_lazy2_runtime_profile();
++#endif
+ 
+     if (rule.lut[0] != 0) {
+         throw std::invalid_argument("run_soup_search does not support B0 rules (alternating vacuum): " + rule.canonical_name);
+--- a/src/engines/gun_engine.cpp
++++ b/src/engines/gun_engine.cpp
+@@ -1,4 +1,7 @@
+ #include "golx/progress.hpp"
++#if defined(GOLX_HAS_CUDA)
++#include "../cuda/runtime_profile.hpp"
++#endif
+ #include "gun_compact_motion.hpp"
+ #include "golx/engines/gun_engine.hpp"
+ 
+@@ -1923,6 +1926,9 @@
+ 
+     desktop::reset();
+     const auto t_start = std::chrono::steady_clock::now();
++#if defined(GOLX_HAS_CUDA)
++    if (cfg.use_gpu) cuda::detail::apply_lazy2_runtime_profile();
++#endif
+     desktop::report("search", true);
+ 
+     GunResult result;
+--- /dev/null
++++ b/src/cuda/runtime_profile.hpp
+@@ -0,0 +1,35 @@
++#pragma once
++#include <cstdlib>
++#include <mutex>
++#include <stdexcept>
++#include <string>
++
++namespace golx::cuda::detail {
++
++// An explicit, process-local preference. No CUDA work is performed here.
++inline void apply_lazy2_runtime_profile() {
++    const char* requested = std::getenv("GOLX_CUDA_LAZY2");
++    if (!requested || requested[0] != '1' || requested[1] != '\0') return;
++    static std::once_flag once;
++    std::call_once(once, [] {
++        const char* const defaults[][2] = {
++            {"CUDA_FORCE_PRELOAD_LIBRARIES", "0"},
++            {"CUDA_MODULE_LOADING", "LAZY"},
++            {"CUDA_MODULE_DATA_LOADING", "LAZY"},
++            {"CUDA_DEVICE_MAX_CONNECTIONS", "2"},
++        };
++        for (const auto& pair : defaults) {
++            if (std::getenv(pair[0]) != nullptr) continue;
++#ifdef _WIN32
++            const int rc = ::_putenv_s(pair[0], pair[1]);
++#else
++            const int rc = ::setenv(pair[0], pair[1], 0);
++#endif
++            if (rc != 0) {
++                throw std::runtime_error(std::string("failed to apply opt-in CUDA preference: ") + pair[0]);
++            }
++        }
++    });
++}
++
++} // namespace golx::cuda::detail
+--- /dev/null
++++ b/tests/cuda_cold/check.cpp
+@@ -0,0 +1,20 @@
++// Build as a separate small process; no CUDA/GPU resources are acquired.
++#include "../../src/cuda/runtime_profile.hpp"
++#include <cstring>
++#include <iostream>
++int main(int argc, char** argv) {
++    if (argc != 2) return 2;
++    golx::cuda::detail::apply_lazy2_runtime_profile();
++    golx::cuda::detail::apply_lazy2_runtime_profile();
++    bool opt_in = std::strcmp(argv[1], "on") == 0;
++    const char* const keys[][2] = {
++        {"CUDA_FORCE_PRELOAD_LIBRARIES", "0"}, {"CUDA_MODULE_LOADING", "EAGER"},
++        {"CUDA_MODULE_DATA_LOADING", "LAZY"}, {"CUDA_DEVICE_MAX_CONNECTIONS", "11"},
++    };
++    for (unsigned i = 0; i < 4; ++i) {
++        const char* value = std::getenv(keys[i][0]);
++        const bool expected = opt_in || i == 1 || i == 3;
++        if ((value != nullptr) != expected || (expected && std::strcmp(value, keys[i][1]))) return 1;
++    }
++    std::cout << "profile and existing override preservation checked.\n";
++}
+--- /dev/null
++++ b/tests/cuda_cold/README.md
+@@ -0,0 +1,30 @@
++# Optional cold CUDA profile (GOLX_CUDA_LAZY2=1)
++
++The default is unchanged. In the soup and gun engines the explicit opt-in sets
++only missing process-local NVIDIA environment variables immediately after the
++original engine timer starts, before the engine acquires a GPU context. It
++requests lazy kernel/data/JIT-library loading and up to two device work queues
++for our two streams. Existing CUDA settings win, including an explicitly empty
++variable. The helper does not start a device, create a context or warm anything.
++There is no new background task, system setting or persistent file.
++
++The CLI's original CUDA availability preflight precedes its engine timer. This
++patch does not move or duplicate it. A driver may read these hints during that
++preflight, so setting them later may have little or no effect. Both time inside
++the original engine and full fresh process wall must be measured. In an
++embedded program set preferences in the launcher rather than changing the
++process environment after unrelated threads have started.
++
++For a fair deployment comparison, benchmark both the historical and candidate
++executable in the same externally configured environment as well:
++
++    CUDA_FORCE_PRELOAD_LIBRARIES=0 CUDA_MODULE_LOADING=LAZY CUDA_MODULE_DATA_LOADING=LAZY CUDA_DEVICE_MAX_CONNECTIONS=2
++
++Never report one-sided external configuration as a code-only speedup.
++NVIDIA documents [CUDA Environment Variables](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-c-programming-guide/index.html#env-vars).
++
++Standalone no-device validation:
++
++    c++ -std=c++17 -O2 tests/cuda_cold/check.cpp -pthread -o /tmp/check-profile
++    env -u CUDA_FORCE_PRELOAD_LIBRARIES -u CUDA_MODULE_DATA_LOADING GOLX_CUDA_LAZY2=0 CUDA_MODULE_LOADING=EAGER CUDA_DEVICE_MAX_CONNECTIONS=11 /tmp/check-profile off
++    env -u CUDA_FORCE_PRELOAD_LIBRARIES -u CUDA_MODULE_DATA_LOADING GOLX_CUDA_LAZY2=1 CUDA_MODULE_LOADING=EAGER CUDA_DEVICE_MAX_CONNECTIONS=11 /tmp/check-profile on
