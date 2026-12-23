@@ -1,0 +1,460 @@
+diff --git a/include/golx/cuda/gun_cuda.hpp b/include/golx/cuda/gun_cuda.hpp
+index 933a395..3aece36 100644
+--- a/include/golx/cuda/gun_cuda.hpp
++++ b/include/golx/cuda/gun_cuda.hpp
+@@ -28,6 +28,19 @@ bool exact_gun_checkpoint_cuda(const GpuRulePlan& plan,
+                                const std::vector<std::array<uint64_t, 64>>& seeds,
+                                int steps, std::vector<CudaGunCheckpoint>& out);
+ 
++// Ordered, guarded exact snapshots from one seed trajectory. A snapshot
++// after any touched boundary is never published; valid_count is a prefix.
++// Histories are defined through times[valid_count-1], not after it.
++struct CudaGunSeries {
++    static constexpr int max_count=6, max_steps=800;
++    uint32_t rows[max_count][256][8];
++    uint32_t population[max_steps+1];
++    int times[max_count], valid_count;
++};
++bool exact_gun_series_cuda(const GpuRulePlan&,
++                          const std::vector<std::array<uint64_t,64>>&,
++                          const std::vector<int>& times,std::vector<CudaGunSeries>&);
++
+ // Prepare the reusable stream without allocating a speculative workspace.
+ void prepare_gun_reaction_stream();
+ 
+@@ -84,6 +97,9 @@ bool screen_guns_reaction_cuda(const GpuRulePlan& plan,
+                                const GpuShipPeelTable* ship_table = nullptr);
+ 
+ #ifndef GOLX_HAS_CUDA
++inline bool exact_gun_series_cuda(const GpuRulePlan&,
++                                  const std::vector<std::array<uint64_t,64>>&,
++                                  const std::vector<int>&, std::vector<CudaGunSeries>&) {return false;}
+ inline bool possible_wide_gun_core_cuda(const GpuRulePlan&, const std::vector<CudaWideFixedGunCore>&, int,int,std::vector<uint8_t>&) { return false; }
+ inline int gun_probe_device() { return -1; }
+ inline bool possible_gun_core_cuda(const GpuRulePlan&, const std::vector<CudaFixedGunCore>&, int,int,std::vector<uint8_t>&) { return false; }
+diff --git a/src/cuda/gun_cuda.cu b/src/cuda/gun_cuda.cu
+index d97dddb..0c9587e 100644
+--- a/src/cuda/gun_cuda.cu
++++ b/src/cuda/gun_cuda.cu
+@@ -1001,15 +1001,18 @@ __global__ void gun_stage_c_256_kernel(const uint32_t* __restrict__ d_c_indices,
+ // For the expensive CPU verification path, batch exact first checkpoints.
+ // No candidate decision is made here. If the state ever approaches the
+ // finite window edges, the verifier repeats its original unbounded evolution.
+-template <GpuRuleTier Tier>
++struct CheckpointSchedule { int count=0, at[CudaGunSeries::max_count]{}; };
++
++template <GpuRuleTier Tier, typename Out>
+ __global__ void exact_checkpoint_kernel(const detail::DeviceRulePlan* plan,
+                                         const uint64_t* seeds, int steps,
+-                                        CudaGunCheckpoint* output) {
++                                        Out* output, CheckpointSchedule schedule) {
+     __shared__ uint32_t plane[2][258][9];
+     __shared__ uint32_t counts[2][4];
+     const int tid=threadIdx.x, y0=2*tid, y1=y0+1, lane=tid&31, warp=tid>>5;
+     const size_t id=blockIdx.x;
+     auto& out=output[id];
++    constexpr bool series=std::is_same_v<Out,CudaGunSeries>;
+     uint32_t a[8]{}, b[8]{};
+     if (y0>=96 && y0<160) {
+         const uint64_t x=seeds[id*64+y0-96], y=seeds[id*64+y1-96];
+@@ -1027,10 +1030,12 @@ __global__ void exact_checkpoint_kernel(const detail::DeviceRulePlan* plan,
+     #pragma unroll
+     for (int off=16;off;off>>=1) initial_pop+=__shfl_down_sync(0xffffffffu,initial_pop,off);
+     if (!lane) counts[0][warp]=initial_pop;
+-    for (int g=steps+1+tid;g<=256;g+=128) out.population[g]=0;
++    if constexpr (!series) {
++        for (int g=steps+1+tid;g<=256;g+=128) out.population[g]=0;
++    }
+     __syncthreads();
+     if (!tid) out.population[0]=counts[0][0]+counts[0][1]+counts[0][2]+counts[0][3];
+-    bool touched=false;
++    bool touched=false; int next=0;
+     for (int g=1;g<=steps;++g) {
+         const int dst=g&1, src=dst^1;
+         uint32_t c[8],d[8];
+@@ -1053,11 +1058,27 @@ __global__ void exact_checkpoint_kernel(const detail::DeviceRulePlan* plan,
+         if (!lane) counts[dst][warp]=pop;
+         __syncthreads();
+         if (!tid) out.population[g]=counts[dst][0]+counts[dst][1]+counts[dst][2]+counts[dst][3];
++        if constexpr (series) {
++            if (g==schedule.at[next]) {
++                // Every lane has checked its rows after each generation since
++                // the initial seed. No later state can validate this prefix
++                // after any first edge contact, even if it moves inward.
++                if (__syncthreads_or(touched)) break;
++                #pragma unroll
++                for (int w=0;w<8;++w) {
++                    out.rows[next][y0][w]=a[w]; out.rows[next][y1][w]=b[w];
++                }
++                if(!tid){out.times[next]=g;out.valid_count=next+1;}
++                if(++next==schedule.count)break;
++            }
++        }
++    }
++    if constexpr (!series) {
++        #pragma unroll
++        for (int w=0;w<8;++w) {out.rows[y0][w]=a[w];out.rows[y1][w]=b[w];}
++        const int any=__syncthreads_or(touched);
++        if (!tid) out.valid=!any;
+     }
+-    #pragma unroll
+-    for (int w=0;w<8;++w) {out.rows[y0][w]=a[w];out.rows[y1][w]=b[w];}
+-    const int any=__syncthreads_or(touched);
+-    if (!tid) out.valid=!any;
+ }
+ 
+ // Reject only if *every* unbounded phase is known to fail the CPU's
+@@ -1460,12 +1481,14 @@ bool upload_gun_constants(cudaStream_t stream,
+ 
+ }  // namespace
+ 
+-bool exact_gun_checkpoint_cuda(const GpuRulePlan& plan,
++template<typename Out>
++static bool run_gun_checkpoints(const GpuRulePlan& plan,
+                                const std::vector<std::array<uint64_t,64>>& seeds,
+-                               int steps, std::vector<CudaGunCheckpoint>& out) {
++                               int steps, std::vector<Out>& out, CheckpointSchedule sched) {
+     out.clear();
+-    if (seeds.empty() || steps<=0 || steps>256 ||
+-        seeds.size()>(128u<<20)/sizeof(CudaGunCheckpoint) || (plan.lut_words[0]&1u)) return false;
++    constexpr bool series=std::is_same_v<Out,CudaGunSeries>;
++    if (seeds.empty() || steps<=0 || steps>(series?CudaGunSeries::max_steps:256) ||
++        seeds.size()>(128u<<20)/sizeof(Out) || (plan.lut_words[0]&1u)) return false;
+     const auto dp=detail::make_device_plan(plan);
+     if (dp.tier!=GpuRuleTier::B3S23Fast && dp.tier!=GpuRuleTier::IntPatch) return false;
+     GunWorkspaceLease lease;
+@@ -1474,21 +1497,28 @@ bool exact_gun_checkpoint_cuda(const GpuRulePlan& plan,
+     // Keep the rule plan private to this kernel/lease instead of altering a
+     // constant symbol while another CPU worker could be using the GPU.
+     constexpr size_t header=(sizeof(detail::DeviceRulePlan)+511)/512;
+-    if (!ws.ensure(std::max<size_t>(header+1, std::min<size_t>(512,seeds.size())*5),1,0)) return false;
+-    const size_t batch=std::min(ws.chunk_cap-header,ws.chunk_cap*128*sizeof(uint4)/sizeof(CudaGunCheckpoint));
++    constexpr size_t chunks_per=(sizeof(Out)+128*sizeof(uint4)-1)/(128*sizeof(uint4));
++    const size_t extent=std::min<size_t>(series?128u:512u,seeds.size());
++    if (!ws.ensure(std::max<size_t>(header+1,extent*chunks_per),1,0)) return false;
++    const size_t batch=std::min(ws.chunk_cap-header,ws.chunk_cap*128*sizeof(uint4)/sizeof(Out));
+     if (!batch) return false;
+     auto* dplan=reinterpret_cast<detail::DeviceRulePlan*>(ws.d_b_rows);
+     uint64_t* din=ws.d_b_rows+header*64;
+-    auto* dout=reinterpret_cast<CudaGunCheckpoint*>(ws.d_c_rows);
++    auto* dout=reinterpret_cast<Out*>(ws.d_c_rows);
+     if (cudaMemcpyAsync(dplan,&dp,sizeof(dp),cudaMemcpyHostToDevice,ws.stream)!=cudaSuccess) return false;
+     out.resize(seeds.size());
+     for (size_t off=0;off<seeds.size();off+=batch) {
+         const size_t n=std::min(batch,seeds.size()-off);
+         if (cudaMemcpyAsync(din,seeds[off].data(),n*64*sizeof(uint64_t),cudaMemcpyHostToDevice,ws.stream)!=cudaSuccess) return false;
++        if constexpr (series) {
++            // Invalid rows and uncomputed population tails must not expose
++            // stale storage from the preceding screen/previous CUDA batch.
++            if(cudaMemsetAsync(dout,0,n*sizeof(Out),ws.stream)!=cudaSuccess)return false;
++        }
+         if (dp.tier==GpuRuleTier::B3S23Fast)
+-            exact_checkpoint_kernel<GpuRuleTier::B3S23Fast><<<n,128,0,ws.stream>>>(dplan,din,steps,dout);
++            exact_checkpoint_kernel<GpuRuleTier::B3S23Fast><<<n,128,0,ws.stream>>>(dplan,din,steps,dout,sched);
+         else
+-            exact_checkpoint_kernel<GpuRuleTier::IntPatch><<<n,128,0,ws.stream>>>(dplan,din,steps,dout);
++            exact_checkpoint_kernel<GpuRuleTier::IntPatch><<<n,128,0,ws.stream>>>(dplan,din,steps,dout,sched);
+         if (cudaGetLastError()!=cudaSuccess ||
+             cudaMemcpyAsync(out.data()+off,dout,n*sizeof(*dout),cudaMemcpyDeviceToHost,ws.stream)!=cudaSuccess ||
+             cudaStreamSynchronize(ws.stream)!=cudaSuccess) return false;
+@@ -1496,6 +1526,23 @@ bool exact_gun_checkpoint_cuda(const GpuRulePlan& plan,
+     return true;
+ }
+ 
++bool exact_gun_checkpoint_cuda(const GpuRulePlan& p,const std::vector<std::array<uint64_t,64>>& seeds,
++                               int steps,std::vector<CudaGunCheckpoint>& out) {
++    return run_gun_checkpoints(p,seeds,steps,out,{});
++}
++bool exact_gun_series_cuda(const GpuRulePlan& p,const std::vector<std::array<uint64_t,64>>& seeds,
++                          const std::vector<int>& times,std::vector<CudaGunSeries>& out) {
++    out.clear();
++    if(times.empty() || times.size()>CudaGunSeries::max_count)return false;
++    CheckpointSchedule sched{};int previous=0;
++    for(int time:times) {
++        if(time<=previous || time>CudaGunSeries::max_steps)return false;
++        sched.at[sched.count++]=time;previous=time;
++    }
++    if(!run_gun_checkpoints(p,seeds,previous,out,sched)){out.clear();return false;}
++    return true;
++}
++
+ int gun_probe_device() {
+     int dev=-1;
+     return cudaGetDevice(&dev)==cudaSuccess ? dev : -1;
+diff --git a/src/engines/gun_engine.cpp b/src/engines/gun_engine.cpp
+index e6f3484..a7d7d12 100644
+--- a/src/engines/gun_engine.cpp
++++ b/src/engines/gun_engine.cpp
+@@ -1091,6 +1091,25 @@ struct GunProbeContinuation {
+     bool result() const{if(h.promise().exception)std::rethrow_exception(h.promise().exception);return h.promise().result;}
+ };
+ 
++std::vector<int> gun_checkpoint_times(GunMode mode,int max_gen) {
++    // Checkpoints across [0..max_gen]
++    std::vector<int> checkpoints;
++    if (mode == GunMode::Reaction) {
++        for (int g : {64, 192, 384, 640, 1024, 1536, 2048, 3072, 4096}) {
++            if (g <= max_gen) checkpoints.push_back(g);
++        }
++    } else {
++        for (int g : {256, 512, 768, 1024, 1536, 2048, 3072, 4096}) {
++            if (g <= max_gen) checkpoints.push_back(g);
++        }
++    }
++    if (checkpoints.empty() || checkpoints.back() != max_gen) {
++        checkpoints.push_back(max_gen);
++    }
++
++    return checkpoints;
++}
++
+ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
+                             uint64_t source_index,
+                             const GunConfig& cfg,
+@@ -1099,7 +1118,8 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
+                             const char* backend_name,
+                             std::chrono::steady_clock::time_point t_start,
+                             MotionCache& motions, GunRecord& out_record,
+-                            const cuda::CudaGunCheckpoint* checkpoint = nullptr) {
++                            const cuda::CudaGunCheckpoint* checkpoint = nullptr,
++                            const cuda::CudaGunSeries* snapshots = nullptr) {
+     SparseTileGrid sim(&compiled);
+     sim.load_64x64(init_rows.data());
+     if (sim.population() == 0) co_return false;
+@@ -1108,20 +1128,7 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
+     const int max_p = std::max(min_p, cfg.max_period);
+     const int max_gen = std::max(min_p * 3, cfg.max_gen);
+ 
+-    // Checkpoints across [0..max_gen]
+-    std::vector<int> checkpoints;
+-    if (cfg.mode == GunMode::Reaction) {
+-        for (int g : {64, 192, 384, 640, 1024, 1536, 2048, 3072, 4096}) {
+-            if (g <= max_gen) checkpoints.push_back(g);
+-        }
+-    } else {
+-        for (int g : {256, 512, 768, 1024, 1536, 2048, 3072, 4096}) {
+-            if (g <= max_gen) checkpoints.push_back(g);
+-        }
+-    }
+-    if (checkpoints.empty() || checkpoints.back() != max_gen) {
+-        checkpoints.push_back(max_gen);
+-    }
++    const auto checkpoints=gun_checkpoint_times(cfg.mode,max_gen);
+ 
+     const bool use_compact_motion = rule.kind==RuleKind::B3S23 &&
+         [] {const char* e=std::getenv("GOLX_GUN_COMPACT_MOTION");return e&&std::string_view(e)=="1";}();
+@@ -1439,7 +1446,30 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
+         return false;
+     };
+ 
++    enum class Jump { Missing, Ready, Stop };
++    auto advance_snapshot = [&](int target,bool check_between) {
++        if(!snapshots || target<=cur_g)return Jump::Missing;
++        int slot=0;
++        while(slot<snapshots->valid_count && snapshots->times[slot]!=target)++slot;
++        if(slot==snapshots->valid_count)return Jump::Missing;
++        // Replay every population observation at the same generation as
++        // the unbounded loop, including its intermediate 64-step exits.
++        for(int g=cur_g+1; g<=target; ++g) {
++            const auto pop=snapshots->population[g];
++            if(!pop)return Jump::Stop;
++            pop_hist.push_back(pop);
++            if(check_between && g<target && (g&63)==0 && is_pop_settled())return Jump::Stop;
++        }
++        sim.clear();
++        for(int y=0;y<256;++y)for(int w=0;w<8;++w)
++            for(uint32_t bits=snapshots->rows[slot][y][w];bits;bits&=bits-1)
++                sim.set_cell(32*w+std::countr_zero(bits)-96,y-96,true);
++        cur_g=target;
++        return Jump::Ready;
++    };
++
+     for (int cp : checkpoints) {
++        if(advance_snapshot(cp,true)==Jump::Stop)co_return false;
+         while (cur_g < cp) {
+             sim.step(1);
+             ++cur_g;
+@@ -1474,7 +1504,10 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
+         if (!defer_probe && !(co_yield base_core) && probe_core(base_core, first_gen)) co_return true;
+ 
+         if (has_later) {
+-            for (int i = 0; i < delay; ++i) {
++            const int later_gen=cur_g+delay;
++            if(advance_snapshot(later_gen,false)==Jump::Stop)
++                co_return defer_probe && !(co_yield base_core) && probe_core(base_core,first_gen);
++            while (cur_g<later_gen) {
+                 sim.step();
+                 ++cur_g;
+                 const uint64_t p = sim.population();
+@@ -1500,8 +1533,9 @@ bool extract_and_verify_gun(const std::array<uint64_t,64>& input,uint64_t index,
+                             const GunConfig& cfg,const RuleSpec& rule,const CompiledRule& cr,
+                             const char* backend,std::chrono::steady_clock::time_point start,
+                             MotionCache& motions,GunRecord& record,
+-                            const cuda::CudaGunCheckpoint* checkpoint=nullptr) {
+-    auto task=make_gun_probe(input,index,cfg,rule,cr,backend,start,motions,record,checkpoint);
++                            const cuda::CudaGunCheckpoint* checkpoint=nullptr,
++                            const cuda::CudaGunSeries* snapshots=nullptr) {
++    auto task=make_gun_probe(input,index,cfg,rule,cr,backend,start,motions,record,checkpoint,snapshots);
+     while(!task.done()) task.resume();  // No certificate: exact original path.
+     return task.result();
+ }
+@@ -2001,7 +2035,8 @@ GunResult run_gun_search(const GunConfig& cfg,
+         const int fixed_bound=use_wide?248:120;
+         const int original_device=use_fixed_batch ? cuda::gun_probe_device() : -1;
+         auto verify = [&](const Indices& hits, bool gpu,
+-                          const std::vector<cuda::CudaGunCheckpoint>& state) {
++                          const std::vector<cuda::CudaGunCheckpoint>& state,
++                          const std::vector<cuda::CudaGunSeries>& series) {
+             if (hits.empty()) return;
+             if (gpu && use_fixed_batch && hits.size()>=8 && original_device>=0 &&
+                 cuda::gun_probe_device()==original_device) {
+@@ -2012,7 +2047,8 @@ GunResult run_gun_search(const GunConfig& cfg,
+                 for(size_t i=0;i<hits.size();++i) {
+                     const auto idx=hits[i];
+                     tasks.emplace_back(make_gun_probe(load_rows(idx,seed),idx,cfg,rule,compiled,"gpu",
+-                        t_start,motions[i%size_t(nthreads)],outputs[i],state.empty()?nullptr:&state[i]));
++                        t_start,motions[i%size_t(nthreads)],outputs[i],state.empty()?nullptr:&state[i],
++                        series.empty()?nullptr:&series[i]));
+                 }
+                 for(;;) {
+                     // Fixed ownership of each MotionCache across every wave.
+@@ -2082,7 +2118,8 @@ GunResult run_gun_search(const GunConfig& cfg,
+                     const uint64_t idx = hits[h];
+                     GunRecord rec;
+                     if (extract_and_verify_gun(load_rows(idx, rows), idx, cfg, rule, compiled,
+-                                               gpu ? "gpu" : "cpu", t_start, motions[tid], rec, state.empty() ? nullptr : &state[h])) {
++                                               gpu ? "gpu" : "cpu", t_start, motions[tid], rec, state.empty() ? nullptr : &state[h],
++                                               series.empty() ? nullptr : &series[h])) {
+                         records[tid].push_back(std::move(rec));
+                     }
+                 }
+@@ -2109,6 +2146,7 @@ GunResult run_gun_search(const GunConfig& cfg,
+                 Indices hits;
+                 gpu = screen_gpu(base + offset, n, hits);
+                 std::vector<cuda::CudaGunCheckpoint> checkpoints;
++                std::vector<cuda::CudaGunSeries> series;
+                 const int first = cfg.mode==GunMode::Reaction ? 64 : 256;
+                 if (gpu && !hits.empty() && cfg.max_time_sec<=0 && cfg.max_gen>=first &&
+                     cfg.max_period>=first && !desktop::enabled.load(std::memory_order_relaxed)) {
+@@ -2116,7 +2154,26 @@ GunResult run_gun_search(const GunConfig& cfg,
+                     inputs.reserve(hits.size());
+                     Rows tmp;
+                     for (auto h : hits) inputs.push_back(load_rows(h,tmp));
+-                    if (!cuda::exact_gun_checkpoint_cuda(gpu_plan,inputs,first,checkpoints)) checkpoints.clear();
++                    // Over a bounded prefix (max 6 snapshots per selected seed,
++                    // capped to 128 MiB in the CUDA API), keep the ordinary
++                    // checkpoint and +16 probe schedule, not workload-specific
++                    // rules, seeds, or counts. The original verifier decides.
++                    const char* series_flag=std::getenv("GOLX_GPU_GUN_SERIES");
++                    if(series_flag && std::string_view(series_flag)=="1") {
++                        std::vector<int> schedule;
++                        const int limit=std::max(std::max(cfg.min_period,1)*3,cfg.max_gen);
++                        for(int cp:gun_checkpoint_times(cfg.mode,limit)) {
++                            if(cp>cuda::CudaGunSeries::max_steps)break;
++                            for(int time:{cp,cp+16}) {
++                                if(time<=limit && time<=cuda::CudaGunSeries::max_steps &&
++                                   (schedule.empty() || time>schedule.back()) &&
++                                   schedule.size()<cuda::CudaGunSeries::max_count)schedule.push_back(time);
++                            }
++                        }
++                        if(schedule.size()>1 && !cuda::exact_gun_series_cuda(gpu_plan,inputs,schedule,series))
++                            series.clear();
++                    }
++                    if (series.empty() && !cuda::exact_gun_checkpoint_cuda(gpu_plan,inputs,first,checkpoints)) checkpoints.clear();
+                 }
+                 // At most one CPU task owns the per-worker caches and records.
+                 if (pending.valid()) pending.get();
+@@ -2124,9 +2181,10 @@ GunResult run_gun_search(const GunConfig& cfg,
+                 screened += hits.size();
+                 if (offset + n == count) {
+                     desktop::visit(count);
+-                    verify(hits, true, checkpoints);
++                    verify(hits, true, checkpoints,series);
+                 } else if (!hits.empty()) {
+-                    pending = std::async([&, part = std::move(hits), state = std::move(checkpoints)] { verify(part, true, state); });
++                    pending = std::async([&, part = std::move(hits), state = std::move(checkpoints),
++                                          trace = std::move(series)] { verify(part, true, state,trace); });
+                 }
+             }
+         }
+@@ -2156,7 +2214,7 @@ GunResult run_gun_search(const GunConfig& cfg,
+                 if (flags[i]) hits.push_back(base + i);
+             }
+             screened = hits.size();
+-            verify(hits, false, {});
++            verify(hits, false, {},{});
+         }
+         result.candidates_tested += count;
+         result.candidates_screened_in += screened;
+diff --git a/tests/test_gpu_gun_series.cpp b/tests/test_gpu_gun_series.cpp
+new file mode 100644
+index 0000000..9a95759
+--- /dev/null
++++ b/tests/test_gpu_gun_series.cpp
+@@ -0,0 +1,66 @@
++// CPU reference is unbounded and never consumes a device result.
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <cstdint>
++#include <cstring>
++#include <iostream>
++#include <random>
++#include <stdexcept>
++#include <vector>
++#include "golx/core/bit_sim.hpp"
++#include "golx/common/rle.hpp"
++#include "golx/cuda/gun_cuda.hpp"
++#include "golx/cuda/soup_cuda.hpp"
++
++static void require(bool v,const char* w){if(!v)throw std::runtime_error(w);}
++using Rows=std::array<uint64_t,64>;
++using Series=golx::cuda::CudaGunSeries;
++int main() {
++    if(!golx::cuda::is_cuda_available()){std::cout<<"SKIP: no CUDA device\n";return 0;}
++    std::vector<Rows> inputs(18);
++    std::mt19937_64 rng(0x19dce12);
++    for(int i=0;i<12;++i)for(int y=0;y<8+(i%7);++y)inputs[i][(3*i+y)%64]=(rng()&0xfffu)<<((i*3)%50);
++    auto ship=golx::parse_rle("bo2bo$o4b$o3bo$4o!");
++    for(auto [x,y]:ship.cells){inputs[12][12+y]|=uint64_t(1)<<x;inputs[13][40+y]|=uint64_t(1)<<(63-x);}
++    inputs[14][17]=31;inputs[15][40]=uint64_t(1)<<40;inputs[16][31]=uint64_t(7)<<31;
++    auto gun=golx::parse_rle("24bo$22bobo$12b2o6b2o12b2o$11bo3bo4b2o12b2o$2o8bo5bo3b2o$2o8bo3bob2o4bobo$10bo5bo7bo$11bo3bo$12b2o!");
++    for(auto [x,y]:gun.cells)inputs[17][y+13]|=uint64_t(1)<<(x+4);
++    size_t rows_checked=0,hist_checked=0,partial=0,all=0;
++    for(const char* name:{"B3/S23","B3/S2-i34q"}) {
++        const auto spec=golx::parse_rule(name);const golx::CompiledRule rule(spec);
++        const auto plan=golx::cuda::build_gpu_rule_plan(rule);
++        for(const auto& sched:std::vector<std::vector<int>>{
++                {1,7,16,17,83,256},{64,80,192,208,384,400},{256,272,512,528,768,784}}) {
++            std::vector<Series> out;require(golx::cuda::exact_gun_series_cuda(plan,inputs,sched,out),"CUDA failed");
++            require(out.size()==inputs.size(),"size");
++            for(size_t i=0;i<inputs.size();++i) {
++                const auto& a=out[i];golx::SparseTileGrid ref(&rule);ref.load_64x64(inputs[i].data());
++                bool interior=true;int found=0;
++                std::vector<uint32_t> pops{static_cast<uint32_t>(ref.population())};
++                for(int g=1;g<=sched.back();++g) {
++                    ref.step();pops.push_back(static_cast<uint32_t>(ref.population()));
++                    int64_t x0,y0,x1,y1;
++                    if(ref.bounding_box(x0,y0,x1,y1)&&(x0<-94||y0<-94||x1>157||y1>157))interior=false;
++                    if(!interior)break;
++                    if(found==int(sched.size())||sched[found]!=g)continue;
++                    require(found<a.valid_count && a.times[found]==g,"missing exact slot");
++                    uint32_t gold[256][8]{};
++                    int64_t ox=0,oy=0;const auto p=ref.to_pattern(&ox,&oy);
++                    for(auto [xx,yy]:p.cells){const int x=int(ox)+xx+96,y=int(oy)+yy+96;require(x>=0&&x<256&&y>=0&&y<256,"off-grid");gold[y][x/32]|=uint32_t(1)<<(x%32);}
++                    require(std::memcmp(gold,a.rows[found],sizeof(gold))==0,"row mismatch");
++                    ++found;++rows_checked;
++                }
++                require(a.valid_count==found,"edge guard didn't stop at first contact");
++                if(found){const int last=a.times[found-1];for(int g=0;g<=last;++g){require(a.population[g]==pops[g],"history mismatch");++hist_checked;}}
++                partial+=found>0&&found<int(sched.size());all+=found==int(sched.size());
++            }
++        }
++        for(const auto& bad:std::vector<std::vector<int>>{{},{0},{-1},{1,1},{10,8},{801},{1,2,3,4,5,6,7}}) {
++            std::vector<Series> out;require(!golx::cuda::exact_gun_series_cuda(plan,inputs,bad,out)&&out.empty(),"invalid schedule accepted");
++        }
++    }
++    require(partial>0 && all>0,"no boundary/interior coverage");
++    std::cout<<"Validated "<<rows_checked<<" full snapshots and "<<hist_checked<<" generation populations; "<<partial
++             <<" conservative partial prefixes / "<<all<<" complete; structured, random, translated and boundary seeds.\n";
++}
