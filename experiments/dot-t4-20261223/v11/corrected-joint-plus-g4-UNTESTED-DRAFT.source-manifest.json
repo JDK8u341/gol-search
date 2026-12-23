@@ -1,0 +1,274 @@
+{
+  "known_constituents": {
+    "aa1520_motion_correctness_only": "aa1520bec6db0bbf234d86b23fa87eb32ebba329",
+    "base_V6A": "56d0150cce44cc727a0abcfe21a5131dd5bbab51",
+    "constituent_source_patch_sha256": {
+      "fix": "1f088574683dbd652eb95704af0b5acda3ae3624fb25f4ae93f7f3e4ba3ad335",
+      "g4": "c30ac6983a87eb5ce9aa1913f232075a9adef9f74c6f3e0457723580a3c4ddab",
+      "joint": "afcaf76de1ed22f2d1ed53b138880fee71c31bb7dd9969b4e72c3c769d7ef71c"
+    },
+    "g4_five_blob_checkpoint": "486dfd722bbdbdf7015b06a5ce8368b339902d7a",
+    "independently_T4_tested_joint_recipe": "fa9742fd4570db4c7c7fe773f971c14caaa39e3b"
+  },
+  "local_QA_only": {
+    "CLI": "30 cases per binary: CPU build and real SM75 no-device fallback compared to matching corrected joint; exit status/stderr and stdout excluding time/rate. Separate strict timer observer CPU-control charged first probe and restored environment; ineligible gun B3 and soup preserved unset queue. Hardware wrapper separately linked, not run here.",
+    "CPU_release": {
+      "CTest": "22/22",
+      "full_original_six": "normalized complete native outputs match corrected joint; no timings published",
+      "literal_and_procedural_ash_cache": "native full bounds and cold/primed output agree"
+    },
+    "SM75_release": {
+      "CTest_without_device": "22/22",
+      "SM75_kernel_instructions_vs_corrected_joint": {
+        "note": "NVCC anonymous-namespace source-path salt in symbol names normalized; whole fatbins with embedding metadata are not expected identical.",
+        "per_CUDA_translation_unit": {
+          "catalyst_cuda.cu.o": {
+            "kernel_name_bytes_sha256": "e3285de9e8e75f8c710c00b14a0e2a8f37ce407159fe6cec447f99154936c3f9",
+            "kernels": 1,
+            "sass_bytes": 37376,
+            "whole_fatbin_equal": false
+          },
+          "gun_cuda.cu.o": {
+            "kernel_name_bytes_sha256": "4f87ebc5b2b8e9e5ea8bf09d7f7c1e954a9d0995f7a82c8e7c28bda56cec97b4",
+            "kernels": 26,
+            "sass_bytes": 1595264,
+            "whole_fatbin_equal": false
+          },
+          "resident24/pool24.cu.o": {
+            "kernel_name_bytes_sha256": "8232fc2e8a5b2c7b8645b27d1402b0374fc88eb7a160b04f916ee2ddcc9d1059",
+            "kernels": 7,
+            "sass_bytes": 371328,
+            "whole_fatbin_equal": true
+          },
+          "resident24/producer_prefix.cu.o": {
+            "kernel_name_bytes_sha256": "a665c2e2fac63b61bd8dbd6c26f44222ec5cd86048508d1a6f997ed55a8c6cc4",
+            "kernels": 1,
+            "sass_bytes": 153216,
+            "whole_fatbin_equal": true
+          },
+          "soup_cuda.cu.o": {
+            "kernel_name_bytes_sha256": "d1b97cc4b0accdd6a1d78530f04451d68dd51635e91bc2aff14d52904899c89d",
+            "kernels": 49,
+            "sass_bytes": 3030144,
+            "whole_fatbin_equal": false
+          },
+          "soup_cuda_baseline.cu.o": {
+            "kernel_name_bytes_sha256": "67db3d701fe777477a60f66e51aff0344a37cd0a4a64f126d41fa7061b3a2dd9",
+            "kernels": 1,
+            "sass_bytes": 12544,
+            "whole_fatbin_equal": false
+          }
+        },
+        "total_kernels_matching_by_name_and_all_instruction_bytes": 85
+      },
+      "compiler": "NVCC 12.8.93 sm_75, Release, experimental resident24=ON"
+    },
+    "joint_mixed_transport": "22 portable cases plus 4 references: every one of 373 per-source native wave counts and complete original output; both sampling modes with genuine acquired-but-lost pool/producer/cap cases, prior committed prefix survives ordinary loss. This is a CPU mock, not a physical CUDA run."
+  },
+  "patch": {
+    "base": "56d0150cce44cc727a0abcfe21a5131dd5bbab51",
+    "bytes": 153990,
+    "file": "corrected-joint-plus-g4-UNTESTED-DRAFT.patch",
+    "forward_and_reverse_match_entire_non_experiment_source_tree_with_git_modes": true,
+    "git_blob_sha1": "48e8dc342a414da8d0665c8dbf07cc3795fdd7a9",
+    "sha256": "a4eeecc5078f910b93a21e901135b8c17d0a71927ba8e9f4a8ce14ebf6ae5006"
+  },
+  "physical_gate_required": "Do not score from CPU/no-device/mock data. Full fresh corrected releases, normal T4 reported backend, six full normalized outputs and original complete reason/seed vectors, mixed-input CUDA first-event/phase/rollback audits, authentic G4 clock/queue controls, full original balanced cold engine and wall. Independently corrected old43 reference, both feature groups switchable.",
+  "policy": "No preprobe/G2 queue or new scheduler. No experiments directory applied to product, no data uploads, normal source/CLI timer. Untouched cold score requires a separate hardware comparison to old43 plus the identical correction; do not reuse or multiply historical results.",
+  "status": "UNTESTED-DRAFT: combined candidate only; no dedicated T4 run or throughput claim at packaging",
+  "tree_evidence": {
+    "all_171_files_and_modes_canonical_sha256": "1aeac664ac7c0870b63f761292a2ac95d8722003b16b61e198bbcdda0a332a3a",
+    "base_files": 143,
+    "base_git_tree_no_experiments": "448b103080708eb4c8a51e084c08cb390b6cfeee",
+    "changed": 34,
+    "combined_files": 171,
+    "dual_projections": [
+      "all files+exec bits return corrected joint",
+      "all files+exec bits return canonical V6A+G4"
+    ],
+    "g4_soup_files_disjoint": true,
+    "scored_corrected_V9_remove_G4_projection": {
+      "all_38_genuine_measured_file_sha256_map_compact": "d8b7a97073cf8ea5239016bf1e7a47dd79dd8d5e9601062de8fa6c3813fc4868"
+    },
+    "source_git_tree_no_experiments": "d41cc8d3a804a238d684136d881ff6af24d12639",
+    "source_order_independent": true,
+    "touched_files": {
+      "CMakeLists.txt": [
+        "100644",
+        "30c5938662a6a04c693e71d861d19dcfde8afa4d",
+        "9645f7e52252aa06293d5516b9ddb73b51c34c88bf9a1cd70591000280eb9755"
+      ],
+      "docs/GUN_CLI_SINGLE_QUEUE.md": [
+        "100644",
+        "1fb08f53d4968a6596e5f752bba4f24ac391de2b",
+        "6daed6a7dcf87b04d73438768528cdfb300f261adcd3ee63a323deee719b078d"
+      ],
+      "docs/ash-motion-envelope-correctness.md": [
+        "100644",
+        "4f15745f2c472751c8bd1f61fb0477e81db77a47",
+        "a5ef8afa9726b412df21262a0aa8392833d48c1a7f10dbbb2fcab80846f8e2a4"
+      ],
+      "include/golx/cuda/soup_cuda.hpp": [
+        "100644",
+        "85e8687ce14b025a7cb681bf5ffb19f13c881111",
+        "f21701d38eb86520fb24136b6c0935f3930d6c22c1c087b2c34412d0dc2afc93"
+      ],
+      "scripts/check-ash-motion-native.py": [
+        "100644",
+        "6f573f314831f2655e6c1c966a38bd2588fd936a",
+        "a8ab2dee04350e46be66c43378b32be40d37ff525d899e37dd8de59b813dee3e"
+      ],
+      "src/cli/main.cpp": [
+        "100644",
+        "f4f1e6a27ae2a3084aea5c0159544caf6675ba18",
+        "5fde36e6f294534977ad4184b4e8a9edbb4e4b76a6568f9c593c299185ac3bd8"
+      ],
+      "src/cuda/resident24/producer_prefix.cu": [
+        "100644",
+        "a47792b889e7d38a28c4115f3112b89a7fb349d9",
+        "035b93074ba7dfb641543539fdbe3668b619fc4861196f04f88ee17f00610d8f"
+      ],
+      "src/cuda/resident24/producer_prefix.hpp": [
+        "100644",
+        "5ce141db691cab93b39bf6499c747870a0d8d15a",
+        "68ec8e6f190dc895d2ad467bda66eeadf3420844501da4ccbfe0b1667caa760e"
+      ],
+      "src/cuda/soup_cuda.cu": [
+        "100644",
+        "dde9716d6c2f9b96186d17ca19e30ffa7a15d802",
+        "d18e81b4e414b11eac3ba55150f93deab5b7f010e3d4127c5828d0c77894ddac"
+      ],
+      "src/engines/gun_cli_context.hpp": [
+        "100644",
+        "8ffeff7fc55875e062db528fa13d9bed5dbdc16d",
+        "976af7eab6f297a4c5753aade2597b10824c9dedbd256cf4fe4e1315eaa8cdbf"
+      ],
+      "src/engines/gun_engine.cpp": [
+        "100644",
+        "75707321eb63da6d0c6ea988d859f1426a76e818",
+        "b554b0dc3815bd087226448fe04f0b6bf0862cc4a4a1ebebf8184fb8e5d07827"
+      ],
+      "src/engines/soup_engine.cpp": [
+        "100644",
+        "dd99fce6ca315bbc5bdd01e358585c477e996062",
+        "2bc11233b99ffccd868fd8eecd88b9d00f2234edbb9d768d36fc19e5890e5f5d"
+      ],
+      "tests/ash-motion/native-envelope.inc": [
+        "100644",
+        "c67d0cc274a9e0004d3e217f0c652a39ef41cbc2",
+        "86c19094435626ccd9091dd1758a666451f02a751f84c5d2274d40a3df0fb741"
+      ],
+      "tests/ash-motion/procedural-seed.inc": [
+        "100644",
+        "c5db414d34225cfe7d7bb2a552a0f2b6b040f427",
+        "b8ab15866315f7498204643108b83368c478c8909d5134d617baaf7e62e270c6"
+      ],
+      "tests/resident24_cpu64/README.md": [
+        "100644",
+        "91427c662010dc9e9ab23530cdb9152c8dd7a308",
+        "5d4ec24e3fa44db6351699557e5e0eec3df06651ad86f157e969c1198a88ec6f"
+      ],
+      "tests/resident24_cpu64/check_cpu64.py": [
+        "100644",
+        "f2e295d8ef6c10a205e5377643b9a2484c8b5e0f",
+        "3bfaa87a286f560e682d4c1483b844dd71408fdc5cf79bc683b58bc357bd57a7"
+      ],
+      "tests/resident24_cpu64/r64_first.inc": [
+        "100644",
+        "5972a266ffa7d2060ca7e05ff57adac49bd057fd",
+        "9af562f75b9d4e4cd495fe317ad1b320a95dcfa08d3027be7145bccbf5ed1502"
+      ],
+      "tests/resident24_cpu64/r64_observe.cuh": [
+        "100644",
+        "300ebe9f0c1480ef5f7f81360d2b7286e078b690",
+        "56554496b593594447eed92c3828d9a99ba403f987a14e00f58dbb8bd6b9c408"
+      ],
+      "tests/resident24_cpu64/r64_observe_wrap.cu": [
+        "100644",
+        "5b28dc1d7157f70eafccb759ab128fd555ffd1c4",
+        "7b03f45deb97a48846649aa94900032fb571d8d5b57b8a3bd67892190cbc5b85"
+      ],
+      "tests/resident24_forward/README.md": [
+        "100644",
+        "1af9e715274dadd44c698241789385c394aa7b32",
+        "f38e0df0b9426bfce0928e44f80d1d4bdb58e40737e4635b969491b569a5b363"
+      ],
+      "tests/resident24_forward/check.py": [
+        "100644",
+        "f843eb4a1805ad39f7eed993546e1acfd4c49f86",
+        "1cc3ceb8fe3f6f75fda58512970cc64576c2e8dba591ea4b661b3b71033bf298"
+      ],
+      "tests/resident24_forward/check_cpu_transport.py": [
+        "100644",
+        "f70839b6bfcca584054df712cc23007c40039a89",
+        "f7514e5f13eb295320a611e06502e70939d493fe611e218ab49249b81fc550f6"
+      ],
+      "tests/resident24_forward/native_expected.cpp": [
+        "100644",
+        "11e4d04a8a79a5c6a194d46a2cb77853f8433a29",
+        "65f930ec7608639e314d55542e84850035cafc4446582382613becd47e2fc5e9"
+      ],
+      "tests/resident24_forward/native_expected.hpp": [
+        "100644",
+        "3975d519dc44b26e32484a65ceea99f7ab025355",
+        "c3b80677775c62a6c5c7a10609c676062d21e38388406c22e8f1ab844edff1d7"
+      ],
+      "tests/resident24_forward/oracle.cpp": [
+        "100644",
+        "76843d9e437576396d94c7d5481c451a2dd4666b",
+        "dc2d40a9e6876f0bb68130efb86359191d9dc7f6f9a4d15b7bf14ce0327d2a86"
+      ],
+      "tests/resident24_forward/qa_provider.cu": [
+        "100644",
+        "10058e4d2451f7e7226e47cdfe29a831dfcc2b55",
+        "0c75f7be1dd1258e9562a19dfa2edab1b4617d53d1f6c373a2a552e30781e451"
+      ],
+      "tests/resident24_forward/qa_provider.hpp": [
+        "100644",
+        "55a5b72c2a79776209650a7adb1b2aa7c63f0c0f",
+        "105693372337e1544a79435dd35cfac876c31fc1a49af26c178f4b54eafca308"
+      ],
+      "tests/resident24_forward/qa_provider_cpu.cpp": [
+        "100644",
+        "6a56c9f8bf9c42ee291962ef3201f0a75561af0c",
+        "009b113052236b6f57408881beffc65103ca683b538a577d3aac9f7678eb80b2"
+      ],
+      "tests/resident24_joint/README.md": [
+        "100644",
+        "6269c3e45751369141a135f66781c03001014a22",
+        "940a6f58af9b014550f0ad3fe971e762dacff36b16f18ec19398523e303aaabd"
+      ],
+      "tests/resident24_joint/verify_projection.py": [
+        "100644",
+        "a67565c7e80a959783e41e9b7aad8814c944df2c",
+        "f98b632f19eda41f485fe80c2fafd759fd07083c1d57a158320d9dc8f86d6342"
+      ],
+      "tests/resident24_mixed/README.md": [
+        "100644",
+        "8b1f71c9043e42f44c5796944cc012038ee1439f",
+        "e6cb49294449f3c19dfd11c0c200397db5f4f6720ad0bb4c614eba03e2871a27"
+      ],
+      "tests/resident24_mixed/check_mixed.py": [
+        "100644",
+        "968d5293c80348bafbfce05d927b17a2fc3013bc",
+        "8a496dedfbd17b0da6d8da0975d0b8ef1b1730e17aaa2a5e5e3dddbb891c3976"
+      ],
+      "tests/resident24_mixed/mixed-replay.cpp": [
+        "100644",
+        "ece39b09d3fa6ca355b9d48cd89a0f10be568d12",
+        "88447ec3748b456f6ed4997fd1663f1bc5d5463bdfbc79567f4ea7b1b666dd2c"
+      ],
+      "tests/test_gun_cli_queue.cpp": [
+        "100644",
+        "c5a7fc388ebb3ae403c9b572bf767b8338310a50",
+        "81e391832f084f931df5df5dd213850fa0696f2c448b649e2b56069573c7a09b"
+      ]
+    },
+    "whole_G4_native_tree_independently_remote_verified": {
+      "GitHub_tree_truncated": false,
+      "all_git_blob_shas_and_modes_match": true,
+      "revision": "486dfd722bbdbdf7015b06a5ce8368b339902d7a",
+      "source_file_count": 146
+    }
+  }
+}
