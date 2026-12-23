@@ -1,0 +1,55 @@
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index 7d9b960..e83e507 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -11,6 +11,8 @@
+ #include <condition_variable>
+ #include <cstdint>
+ #include <cstring>
++#include <cstdlib>
++#include <cstdio>
+ #include <limits>
+ #include <mutex>
+ #include <stdexcept>
+@@ -3071,6 +3073,11 @@ inline bool eval_tile24_4gen_inplace_4ymm_avx2(Tile24& __restrict t,
+ // =============================================================================
+ 
+ struct WorkerContext {
++    // Explicitly selected diagnostic index; no sample/count logic changes.
++    const uint64_t inspect_soup = []() -> uint64_t {
++        const char* v = std::getenv("GOLX_CARRY_INSPECT");
++        return v ? std::strtoull(v, nullptr, 10) : UINT64_MAX;
++    }();
+     const SoupConfig& cfg;
+     const RuleSpec& rule;
+     const CompiledRule& compiled;
+@@ -5613,6 +5620,8 @@ struct WorkerContext {
+     }
+ 
+     void reload_seed_grid24(FastSparseGrid24& g, uint64_t soup_idx) {
++        if (soup_idx == inspect_soup) std::fprintf(stderr, "GOLX_CARRY_CPU reload idx=%llu g=%d\n",
++            (unsigned long long)soup_idx, g.total_gen());
+         SoupSeed seed;
+         make_seed(soup_idx, seed);
+         uint64_t rows[64]{};
+@@ -5631,6 +5640,9 @@ struct WorkerContext {
+         g.next_ray_gen = 0;
+         for (uint32_t i = 0u; i < h.peeled_cnt; ++i) {
+             const cuda::GpuExportedShip& es = view.peeled_ships[h.peeled_off + i];
++            if (g.soup_idx == inspect_soup) std::fprintf(stderr,
++                "GOLX_CARRY_CPU handoff idx=%llu gen=%d shift=%d x=%d y=%d dx=%d dy=%d peeled_at=%d\n",
++                (unsigned long long)g.soup_idx, g.start_gen, coordinate_shift, es.x0, es.y0, es.dx, es.dy, es.gen_peeled);
+             g.peeled_gliders.push_back(PeeledGlider{
+                 static_cast<int64_t>(es.x0) + coordinate_shift,
+                 static_cast<int64_t>(es.y0) + coordinate_shift,
+@@ -5673,6 +5685,10 @@ struct WorkerContext {
+ 
+     void finish_stage_b_grid24(FastSparseGrid24& g, bool already_extracted = false) {
+         const uint64_t soup_idx = g.soup_idx;
++        if (soup_idx == inspect_soup) std::fprintf(stderr,
++            "GOLX_CARRY_CPU finish24 idx=%llu from=%d to=%d residue3=%d pop=%lld active=%zu peeled=%zu odd=%d already=%d\n",
++            (unsigned long long)soup_idx, g.start_gen, g.total_gen(), g.total_gen() % 3,
++            (long long)g.live_pop, g.active_tiles.size(), g.peeled_gliders.size(), int(g.last_stab_odd), int(already_extracted));
+         const bool is_sample = (soup_idx < actual_samples);
+         const size_t n_peeled = g.peeled_gliders.size();
+ 
