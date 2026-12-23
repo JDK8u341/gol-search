@@ -1,0 +1,675 @@
+diff --git a/docs/P3_STATIONARY_COMPANIONS.md b/docs/P3_STATIONARY_COMPANIONS.md
+new file mode 100644
+index 0000000..d47e226
+--- /dev/null
++++ b/docs/P3_STATIONARY_COMPANIONS.md
+@@ -0,0 +1,37 @@
++# Narrow census correction: a stationary period-three oscillator with still companions
++
++This is a **census change**, not a change to the automaton, simulation clock or performance target. It implements one bounded part of the pseudo-object separation described in [ALGORITHM.md](ALGORITHM.md). It does **not** globally split secondary objects of every period or claim that other periods have a schedule-independent census.
++
++## Why the same soup could have two answers
++
++A compact GPU tier may have room to promote a soup, or may instead hand its exact current and previous phases to the native solver. Those are both valid routes. Native stability checks may consequently finish on different phases of the same settled period-three orbit. The stage-C radius-two component graph can connect an oscillator to a nearby still life in one phase and disconnect them in the other two.
++
++A public procedural example is the zero-based soup 46417 with seed prefix `gpubench_b3s23_`, rule B3/S23, symmetry C1. A 128-square handoff at generation 368 reached its first native finish at 432; a 256-square handoff at 624 reached it at 656. Both peeled two gliders. The historical radius-two census returned 12 or 13 objects respectively. The pulsar and block return to their own original patterns, remain disjoint, and reproduce every cell in all three phases when evolved separately. Both routes should therefore count the block and pulsar individually: 13 objects including five blocks. No code, seed, shape name or workload selector is used to identify this case in production.
++
++## What is allowed to change
++
++Only a **previously unseen stationary `xp3_` census ID** is eligible. Starting with its canonical APG spelling, decode a position with a blank border, evolve the supplied rule, require a literal minimal three-tick return, and re-encode the parent under the rule's actual symmetry group. In every phase, radius-two islands are only proposals; they never suffice to accept a split.
++
++For an accepted partition:
++
++1. At the initial phase, the parts are nonempty and pairwise disjoint and their union is the parent.
++2. At **each** of the three ticks, evolve **each** part independently. Their disjoint union must equal the entire original phase point for point.
++3. On the third tick, every individual part must return to its initial **position and cells**. A transient that is absorbed by another part does not qualify.
++4. Use certified child APGs and recursively flatten evidenced proper child partitions before counting cores. There must be **exactly one** resulting stationary P3 core and at least one constituent of period one. One or multiple genuinely independent static companions qualify; two independently resolved oscillators do not. A possible disconnected static *remainder of this proof* is split only if each proposed island itself remains fixed and reproduces the precise whole. An ordinary stand-alone `xs` ID is never rewritten or globally memoized as a compound.
++
++Canonical input, ordering and budgets are fixed independent of worker, timing or extraction route. Recursion terminates: with nonempty independent children and a quiescent vacuum, maximum population over a full common orbit strictly decreases for each proper child. For bounded storage, require a canonical spelling at most 512 characters, initial extent at most 60 by 60, no occupied border across the three 64-by-64 planes, at most 512 live cells, and at most 32 proposal islands. Try the complete candidate partition at each phase before single-island vs remainder cuts (at most 99 candidate tests per node). Birth in vacuum, movement, other periods, unsupported geometry, bounded misses or absence of proof retain the original label. This is a sound certificate **when admitted**, not a complete classifier for every possible arrangement. Counters for ordinary, sampled and bulk observations credit only the certified leaves; the original ID remains available to preexisting motion and stop logic.
++
++## Independent controls
++
++`test_p3_stationary_companions` checks pointwise literal evolution, translating and changing phase/orientation, multiple still companions, opaque multi-core cases and exclusions including P2. It includes a genuine negative under B2e3-jnq8/S2-k34cijrty: the joined P3, its candidate P3 actor, and its candidate static companion all return after three ticks. Yet on the second intermediate phase the independent union differs in **one** cell. The whole stays one object. This rules out using endpoint-only closure as a shortcut.
++
++With a CPU-only CMake build, run:
++
++```sh
++ctest --test-dir BUILD --output-on-failure
++python3 scripts/check-periodic-parts-native.py BUILD
++```
++
++The second command instruments only a disposable test translation unit. It regenerates the example from the public seed with independent unbounded sparse Life. It checks authentic 64/128/256/512 native handoff geometries, untouched first finish generations 432/432/656/1168, the complete per-object histogram and sample count for each, as well as both cache-interning orders and weighted bulk counters. No captured board or runtime-only switch is needed.
++
++Performance comparisons must apply this same correction (and the earlier motion-envelope correction, if used) to **both** reference and candidate. Separately label the old, first-corrected and second-corrected data; do not present the changed counts as bit-identical to the historical taxonomy.
+diff --git a/scripts/check-periodic-parts-native.py b/scripts/check-periodic-parts-native.py
+new file mode 100644
+index 0000000..f7c0fd6
+--- /dev/null
++++ b/scripts/check-periodic-parts-native.py
+@@ -0,0 +1,23 @@
++#!/usr/bin/env python3
++"""Check the real worker's two interning orders and both bulk/sample census paths."""
++import argparse
++import os
++from pathlib import Path
++import subprocess
++from tempfile import TemporaryDirectory
++p=argparse.ArgumentParser(description=__doc__)
++p.add_argument('build',type=Path,help='CPU-only CMake tree containing libgolx_lib.a')
++p.add_argument('--cxx',default=os.getenv('CXX','c++'));a=p.parse_args()
++r=Path(__file__).resolve().parents[1];lib=a.build.resolve()/'libgolx_lib.a'
++if not lib.is_file():p.error('build the CPU-only golx_lib target first')
++with TemporaryDirectory() as tmp:
++    t=Path(tmp);src=t/'check.cpp';exe=t/'check'
++    # Count the real termination invocation; query no private byte buffers.
++    # This disposable test TU is not the release or timed executable.
++    worker=(r/'src/engines/soup_engine.cpp').read_text()
++    label='    void finish_stage_b_grid24(FastSparseGrid24& g, bool already_extracted = false) {'
++    assert worker.count(label)==1
++    worker=worker.replace(label,label+' ++p3_test_finishes; p3_test_generation=g.total_gen(); p3_test_peeled=int(g.peeled_gliders.size());')
++    src.write_text('static thread_local int p3_test_finishes=0,p3_test_generation=-1,p3_test_peeled=-1;\n'+worker+'\n#include "'+str(r/'tests/periodic-parts/native_worker.inc')+'"\n')
++    subprocess.run([a.cxx,'-std=c++20','-O1','-pthread','-I'+str(r/'include'),'-I'+str(r/'src/engines'),str(src),str(lib),'-o',str(exe)],check=True)
++    subprocess.run([str(exe)],check=True)
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index 88c3459..d44ea34 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -29,4 +29,5 @@
+ #include "golx/core/apgcode.hpp"
+ #include "golx/core/bit_sim.hpp"
++#include "soup_p3_companions.hpp"
+ #include "golx/cuda/gpu_rule_plan.hpp"
+ #include "golx/cuda/soup_cuda.hpp"
+@@ -3171,4 +3172,7 @@ struct WorkerContext {
+     std::vector<uint32_t> sleep24_tids;
+ 
++    // A compound id remains available for motion classification/cache checks.
++    // Only census recording expands it, for both total and per-soup counts.
++    std::vector<std::vector<uint32_t>> certified_parts;
+     std::vector<std::string> id_to_code;
+     std::unordered_map<std::string, uint32_t> code_to_id;
+@@ -3243,8 +3247,35 @@ struct WorkerContext {
+         id_counts.push_back(0);
+         code_to_id.emplace(code, id);
++        if (code.starts_with("xp3_")) {
++            // Compute on the new canonical orbit before recursively interning;
++            // neither observed phase nor prior cache insert order selects it.
++            const auto parts = soup_p3_companions::p3_with_still_companions(code,compiled);
++            if (!parts.empty()) {
++                std::vector<uint32_t> leaves;
++                for (const auto& child : parts) {
++                    const uint32_t cid=intern_code(child);
++                    if (cid<certified_parts.size() && !certified_parts[cid].empty()) {
++                        const auto& more=certified_parts[cid];
++                        leaves.insert(leaves.end(),more.begin(),more.end());
++                    } else leaves.push_back(cid);
++                }
++                if (certified_parts.size()<=id) certified_parts.resize(size_t(id)+1);
++                certified_parts[id]=std::move(leaves);
++            }
++        }
+         return id;
+     }
+ 
++    inline void record_code_count(uint32_t id, uint64_t count) {
++        if (id<certified_parts.size() && !certified_parts[id].empty()) {
++            for (uint32_t leaf:certified_parts[id]) id_counts[leaf]+=count;
++        } else id_counts[id]+=count;
++    }
+     inline void record_code_id(uint32_t id, uint64_t soup_idx, bool is_sample) {
++        if (id<certified_parts.size() && !certified_parts[id].empty()) {
++            for (uint32_t leaf:certified_parts[id]) record_atomic_id(leaf,soup_idx,is_sample);
++        } else record_atomic_id(id,soup_idx,is_sample);
++    }
++    inline void record_atomic_id(uint32_t id, uint64_t soup_idx, bool is_sample) {
+         ++id_counts[id];
+         if (is_sample) {
+@@ -7420,10 +7451,10 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+                 for (int s = 0; s < cuda::GpuAshStripPlan::kNumShapes; ++s) {
+                     if (view.ash_counts[s] > 0 && ash_code_ids[s] != UINT32_MAX) {
+-                        workers[0]->id_counts[ash_code_ids[s]] += view.ash_counts[s];
++                        workers[0]->record_code_count(ash_code_ids[s], view.ash_counts[s]);
+                     }
+                 }
+                 for (size_t k = 0; k < ship_code_ids.size(); ++k) {
+                     if (view.ship_counts[k] > 0 && ship_code_ids[k] != UINT32_MAX) {
+-                        workers[0]->id_counts[ship_code_ids[k]] += view.ship_counts[k];
++                        workers[0]->record_code_count(ship_code_ids[k], view.ship_counts[k]);
+                     }
+                 }
+diff --git a/src/engines/soup_p3_companions.hpp b/src/engines/soup_p3_companions.hpp
+new file mode 100644
+index 0000000..d71721f
+--- /dev/null
++++ b/src/engines/soup_p3_companions.hpp
+@@ -0,0 +1,256 @@
++#pragma once
++
++// An APG spelling alone identifies an orbit, not necessarily an indivisible
++// object. A phase-dependent Moore-halo join must not depend on which GPU tier
++// happened to hand a soup to its CPU owner. This incremental correction applies ONLY to one exact stationary
++// period-three oscillator and one or more independent still companions.
++// An individual static label, moving object or other period keeps its identity.
++// This does NOT claim a universal phase convention or solve the separate
++// general pseudo-oscillator taxonomy. Check only on first interning a label.
++// encode_apgcode only normalizes over symmetries actually permitted by the rule.
++#include "golx/core/apgcode.hpp"
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <cstdint>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++namespace golx::soup_p3_companions {
++using Board = std::array<uint64_t, 64>;
++inline constexpr int max_period = 3;
++inline constexpr int max_population = 512;
++inline constexpr int max_islands = 32;
++inline constexpr int max_trials = max_period * (1 + max_islands);
++
++inline int digit(char c) {
++    if (c >= '0' && c <= '9') return c - '0';
++    if (c >= 'a' && c <= 'z') return 10 + c - 'a';
++    return -1;
++}
++
++// Wechsler strips encode five vertically consecutive cells per digit. 'y'
++// consumes the NEXT character (including 'z'); an unescaped 'z' starts a strip.
++// The input must decode to a nonempty compact board with a live-cell guard
++// margin. Exceeding any bound retains the original single-object code.
++inline bool decode(std::string_view s, Board& board, int& period) {
++    if (s.size() < 5 || s.size() > 512 || !(s.starts_with("xp3_") || s.starts_with("xs"))) return false;
++    const bool fixed=s[1]=='s';
++    size_t i = 2;
++    int p = 0;
++    if (s[i] < '1' || s[i] > '9') return false;
++    while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
++        p = p * 10 + s[i++] - '0';
++        if (p > (fixed?max_population:max_period)) return false;
++    }
++    if ((!fixed && p != 3) || i >= s.size() || s[i++] != '_') return false;
++    int x = 0, y = 0, w = 0, h = 0, population = 0;
++    Board tmp{};
++    for (; i < s.size(); ++i) {
++        char c = s[i];
++        if (c == 'z') { x = 0; y += 5; if (y >= 60) return false; continue; }
++        if (c == 'w' || c == 'x' || c == 'y') {
++            int d = c == 'w' ? 2 : 3;
++            if (c == 'y') {
++                if (++i >= s.size() || digit(s[i]) < 0) return false;
++                d = digit(s[i]) + 4;
++            }
++            x += d;
++            if (x >= 60) return false;
++            continue;
++        }
++        int v = digit(c);
++        if (v < 0 || v > 31 || x >= 60) return false;
++        for (int j = 0; j < 5; ++j) if ((v >> j) & 1) {
++            if (y + j >= 60 || ++population > max_population) return false;
++            tmp[y+j] |= uint64_t(1) << x;
++            w = std::max(w,x+1); h = std::max(h,y+j+1);
++        }
++        ++x;
++    }
++    if (!population || (fixed && population!=p)) return false;
++    board = {};
++    for (int j=0; j<h; ++j) board[j+(64-h)/2] = tmp[j] << ((64-w)/2);
++    period = fixed ? 1 : p;
++    return true;
++}
++
++inline bool interior(const Board& b) {
++    if (b.front() || b.back()) return false;
++    for (auto r:b) if (r & 0x8000000000000001ULL) return false;
++    return true;
++}
++inline int population(const Board& b) {
++    int n=0; for (auto r:b) n+=std::popcount(r); return n;
++}
++inline Pattern2D pattern(const Board& b) {
++    Pattern2D p;
++    int ly = 64, hy = -1, lx = 64, hx = -1;
++    for (int y=0; y<64; ++y) if (b[y]) {
++        ly=std::min(ly,y); hy=y;
++        lx=std::min(lx,std::countr_zero(b[y]));
++        hx=std::max(hx,63-std::countl_zero(b[y]));
++    }
++    if (hy < ly) return p;
++    p.width=hx-lx+1; p.height=hy-ly+1;
++    for (int y=ly; y<=hy; ++y) for (auto r=b[y]; r; r&=r-1)
++        p.cells.emplace_back(std::countr_zero(r)-lx,y-ly);
++    return p;
++}
++
++// Candidate blocks are the SAME radius-two islands used by stage C. They are
++// hypotheses only: separation in one phase is never itself an independence proof.
++inline std::vector<Board> islands(Board rem) {
++    std::vector<Board> out;
++    for (int y=0; y<64; ++y) while(rem[y]) {
++        Board part{};
++        std::vector<int> q;
++        int x=std::countr_zero(rem[y]);
++        q.push_back(y*64+x); rem[y]&=rem[y]-1; part[y]|=uint64_t(1)<<x;
++        for (size_t i=0; i<q.size(); ++i) {
++            int cx=q[i]&63, cy=q[i]>>6;
++            uint64_t bit=uint64_t(1)<<cx, mask=bit|(bit<<1)|(bit>>1)|(bit<<2)|(bit>>2);
++            for (int ny=std::max(0,cy-2); ny<=std::min(63,cy+2); ++ny) {
++                uint64_t v=rem[ny]&mask;
++                rem[ny]&=~v; part[ny]|=v;
++                while (v) { q.push_back(ny*64+std::countr_zero(v)); v&=v-1; }
++            }
++        }
++        out.push_back(part);
++    }
++    return out;
++}
++
++inline bool verifies_all(const std::vector<Board>& orbit, int t, const std::vector<Board>& parts,
++                        const CompiledRule& cr) {
++    if (parts.size()<2 || parts.size()>max_islands || orbit.empty()) return false;
++    const int p=static_cast<int>(orbit.size());
++    Board initial_union{};
++    for(const auto& a:parts) {
++        if (!population(a)) return false;
++        for(int y=0;y<64;++y) {
++            if(initial_union[y]&a[y]) return false;
++            initial_union[y]|=a[y];
++        }
++    }
++    if(initial_union!=orbit[t]) return false;
++    std::vector<Board> now=parts;
++    Board next{};
++    for(int k=1;k<=p;++k) {
++        // Each accepted input plane is a subset of this strictly interior
++        // original phase, hence no outside birth can be lost when lut[0]==0.
++        Board joint{};
++        for(auto& a:now) {
++            cr.step_64x64_scalar(a.data(),next.data());
++            for(int y=0;y<64;++y) {
++                if(joint[y]&next[y]) return false;
++                joint[y]|=next[y];
++            }
++            a=next;
++        }
++        if(joint!=orbit[(t+k)%p]) return false;
++    }
++    // Whole closure does not imply actor closure (an L triplet can become
++    // a block at exactly the time its separate fourth cell disappears).
++    return now==parts;
++}
++inline bool verifies(const std::vector<Board>& orbit,int t,const Board& a,const Board& b,
++                     const CompiledRule& cr) {
++    return verifies_all(orbit,t,{a,b},cr);
++}
++// Returns two or more positive certified child codes or an empty vector meaning no
++// change. The canonical input fixes the reference phase, orientation, search
++// order and budget, independent of worker schedule and absolute generation.
++inline std::vector<std::string> split(std::string_view code,const CompiledRule& cr) {
++    Board initial{}; int p=0;
++    if (cr.spec().lut[0] || !decode(code,initial,p)) return {};
++    std::vector<Board> orbit; orbit.reserve(p);
++    Board cur=initial, next{};
++    for (int i=0; i<p; ++i) {
++        if (!interior(cur) || population(cur)>max_population) return {};
++        if (i && cur==initial) return {};
++        orbit.push_back(cur);
++        cr.step_64x64_scalar(cur.data(),next.data()); cur=next;
++    }
++    if (cur!=initial) return {}; // exact original orbit, never an eventual cycle
++    // First seek the finest *actual* phase partition. If some islands are
++    // coupled (e.g. phases of a pentadecathlon), try one island vs the rest;
++    // every branch still passes the full independent-orbit proof. A static
++    // complement is recursively considered by the same routine with P=1:
++    // otherwise a binary split can manufacture one disconnected xs code for
++    // two ordinary still lifes which direct phase extraction reports separately.
++    std::vector<std::pair<int,int>> order;
++    for (int t=0;t<p;++t) {
++        auto n=islands(orbit[t]).size();
++        if(n>1 && n<=max_islands) order.emplace_back(-int(n),t);
++    }
++    std::sort(order.begin(),order.end());
++    int trials=0;
++    auto codes=[&](const std::vector<Board>& parts) -> std::vector<std::string> {
++        if(encode_apgcode(pattern(initial),cr,p)!=code) return {};
++        std::vector<std::string> r;
++        for(const auto& part:parts) {
++            auto name=encode_apgcode(pattern(part),cr,p);
++            if(!(name.starts_with("xs")||name.starts_with("xp")) || name==code) return {};
++            r.push_back(std::move(name));
++        }
++        std::sort(r.begin(),r.end());return r;
++    };
++    for(auto [neg,t]:order) {
++        auto pieces=islands(orbit[t]);
++        if(++trials>max_trials) return {};
++        if(verifies_all(orbit,t,pieces,cr)) return codes(pieces);
++    }
++    for(auto [neg,t]:order) {
++        if(neg==-2) continue; // already tried exactly these two together
++        const auto pieces=islands(orbit[t]);
++        for(const auto& a:pieces) {
++            if(++trials>max_trials) return {};
++            Board b{};for(int y=0;y<64;++y)b[y]=orbit[t][y]^a[y];
++            if(verifies(orbit,t,a,b,cr)) return codes({a,b});
++        }
++    }
++    return {};
++}
++// Keep a stand-alone static census label unchanged. Only a proper static
++// remainder made while proving an oscillator may itself split into certified
++// independently quiescent islands. Do this before looking anything up in the
++// Worker's intern table: an earlier unqualified occurrence of that same static
++// label must not affect the result, nor vice versa. For each recursive proper
++// split the mean population over a full common period strictly decreases,
++// because the other constituent is nonempty in every phase (quiescent vacuum).
++inline std::vector<std::string> p3_with_still_companions(std::string_view code,const CompiledRule& cr) {
++    if (!code.starts_with("xp3_")) return {};
++    auto pending=split(code,cr);
++    std::vector<std::string> result;
++    while (!pending.empty()) {
++        std::string child=std::move(pending.back()); pending.pop_back();
++        if (child.starts_with("xs") || child.starts_with("xp3_")) {
++            // A binary cut may leave a compound P3 remainder. Follow *all*
++            // certified cuts before counting cores, not just the static ones:
++            // a multi-P3 remainder must not be mistaken for one oscillator.
++            auto parts=split(child,cr);
++            if (!parts.empty()) {
++                for (auto& part:parts) pending.push_back(std::move(part));
++                continue;
++            }
++        }
++        result.push_back(std::move(child));
++    }
++    // A stationary parent of minimal period three can only have closed
++    // children of period one or three. Deliberately do not reclassify
++    // multiple independently resolved oscillators. This is a bounded
++    // decomposition under the proposed radius-two partitions, not a claim
++    // that every possible exotic factorization is discovered.
++    if (result.size()<2 || std::count_if(result.begin(),result.end(),[](const auto& c){
++            return c.starts_with("xp3_");
++        })!=1 || std::any_of(result.begin(),result.end(),[](const auto& c){
++            return !c.starts_with("xp3_") && !c.starts_with("xs");
++        })) return {};
++    std::sort(result.begin(),result.end());
++    return result;
++}
++} // namespace golx::soup_p3_companions
+diff --git a/tests/periodic-parts/native_worker.inc b/tests/periodic-parts/native_worker.inc
+new file mode 100644
+index 0000000..1f63cc2
+--- /dev/null
++++ b/tests/periodic-parts/native_worker.inc
+@@ -0,0 +1,92 @@
++// Included after the production host engine, so this exercises the genuine
++// intern table / bulk total / sample paths without a production-only test hook.
++#include <map>
++#include <stdexcept>
++#include <set>
++#include <vector>
++namespace golx {
++bool check_census_context(bool parent_first) {
++    const auto rule=parse_rule("B3/S23"); CompiledRule cr(rule); SoupConfig cfg;
++    WorkerContext w(cfg,rule,cr,cr.cpu(),2);
++    const std::string core="xp3_co9nas0san9oczgoldlo0oldlogz1047210127401";
++    const std::string parent="xp3_255208ogxgo8zx36ada707ada63zxc65rle0elr56cz4aa4011y111";
++    // Build the bare code of its two static companions independently from
++    // the actual separated phase. Do not manufacture a cache entry by hand.
++    namespace q=soup_p3_companions;
++    q::Board board{};int period=0;if(!q::decode(parent,board,period)||period!=3)return false;
++    std::string bare;
++    for(int t=0;t<3 && bare.empty();++t){
++        auto parts=q::islands(board);q::Board stat{};int n=0;
++        for(const auto& one:parts){q::Board next{};cr.step_64x64_scalar(one.data(),next.data());if(next!=one)continue;
++            for(int y=0;y<64;++y)stat[y]|=one[y];++n;}
++        if(n==2)bare=encode_apgcode(q::pattern(stat),cr,1);
++        q::Board next{};cr.step_64x64_scalar(board.data(),next.data());board=next;
++    }
++    if(!bare.starts_with("xs12_"))return false;
++    uint32_t bare_id=0,parent_id=0;
++    if (parent_first) {parent_id=w.intern_code(parent);bare_id=w.intern_code(bare);}
++    else {bare_id=w.intern_code(bare);parent_id=w.intern_code(parent);}
++    if(w.intern_code(bare)!=bare_id || w.intern_code(parent)!=parent_id) return false;
++    w.record_code_id(parent_id,0,true);w.record_code_id(bare_id,0,true);
++    w.record_code_id(parent_id,1,true);w.record_code_id(parent_id,0,false);
++    w.record_code_count(parent_id,11);w.record_code_count(bare_id,7);
++    std::map<std::string,uint64_t> totals, sampled0, sampled1;
++    for(size_t i=0;i<w.id_counts.size();++i) if(w.id_counts[i])totals[w.id_to_code[i]]+=w.id_counts[i];
++    for(auto[id,n]:w.sample_local_counts[0])sampled0[w.id_to_code[id]]+=n;
++    for(auto[id,n]:w.sample_local_counts[1])sampled1[w.id_to_code[id]]+=n;
++    const std::map<std::string,uint64_t> want_total={{bare,8},{core,14},{"xs6_696",28}};
++    const std::map<std::string,uint64_t> want0={{bare,1},{core,1},{"xs6_696",2}};
++    const std::map<std::string,uint64_t> want1={{core,1},{"xs6_696",2}};
++    return totals==want_total && sampled0==want0 && sampled1==want1;
++}
++// No captured board: regenerate the public procedural case using unbounded,
++// literal signed-coordinate Life (independent of native accelerated evolution).
++using P3Cell=std::pair<int,int>;using P3Cells=std::set<P3Cell>;
++P3Cells p3_literal_next(const P3Cells& world) {
++    std::map<P3Cell,int> sums;for(auto[x,y]:world)
++        for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx)if(dx||dy)++sums[{x+dx,y+dy}];
++    P3Cells r;for(const auto&[pos,n]:sums)if(n==3||(n==2&&world.count(pos)))r.insert(pos);
++    return r;
++}
++bool check_p3_native_routes() {
++    const auto seed=hashsoup("gpubench_b3s23_46417","C1");P3Cells cur,prev;
++    for(int y=0;y<seed.height;++y)for(int x=0;x<seed.width;++x)
++        if((seed.rows[y]>>x)&1)cur.emplace(x,y);
++    prev=cur;const auto rule=parse_rule("B3/S23");CompiledRule cr(rule);
++    struct Route {int n,cut,finish;};
++    const Route route[]={{64,160,432},{128,368,432},{256,624,656},{512,1136,1168}};
++    const std::map<std::string,uint64_t> want={{"xp2_7",2},{"xp3_co9nas0san9oczgoldlo0oldlogz1047210127401",1},
++        {"xq4_153",2},{"xs4_33",5},{"xs6_25a4",1},{"xs7_2596",1},{"xs9_3308kc",1}};
++    for(int t=0;t<=1136;++t){
++        for(auto[n,cut,finish]:route)if(t==cut) {
++            auto rows=[&](const P3Cells& b){
++                std::vector<uint64_t> out(size_t(n)*n/64);
++                for(auto[x,y]:b){x+=(n-16)/2;y+=(n-16)/2;
++                    if(x<0||x>=n||y<0||y>=n)throw std::runtime_error("actual route did not fit");
++                    out[size_t(y)*(n/64)+x/64]|=1ULL<<(x%64);}
++                return out;};
++            auto even=rows(cur),odd=rows(prev);
++            SoupConfig cfg;cfg.threads=1;cfg.soups=100000;cfg.max_gen=25000;cfg.sample_count=100000;
++            cfg.seed="gpubench_b3s23_";WorkerContext w(cfg,rule,cr,cr.cpu(),100000);auto& g=w.stage_b_grid24;
++            constexpr unsigned ix=46417;
++            if(n==64)g.load_64x64(even.data(),odd.data(),cut,ix);
++            if(n==128)g.load_128x128(even.data(),odd.data(),cut,ix);
++            if(n==256)g.load_256x256(even.data(),odd.data(),0,255,cut,ix);
++            if(n==512)g.load_512x512(even.data(),odd.data(),0,511,cut,ix);
++            p3_test_finishes=0;p3_test_generation=-1;p3_test_peeled=-1;w.run_stage_b_grid24();
++            std::map<std::string,uint64_t> global,sample;
++            for(size_t i=0;i<w.id_counts.size();++i)if(w.id_counts[i])global[w.id_to_code[i]]+=w.id_counts[i];
++            for(auto[id,nr]:w.sample_local_counts[ix])sample[w.id_to_code[id]]+=nr;
++            if(g.in_use||p3_test_finishes!=1||p3_test_generation!=finish||p3_test_peeled!=2||
++                global!=want||sample!=want)return false;
++            std::printf("P3_NATIVE_ROUTING width=%d start=%d first_native_finish=%d peeled=2 independent_objects=13 block=5 global_and_sample=exact\n",n,cut,finish);
++        }
++        if(t<1136){prev=cur;cur=p3_literal_next(cur);}
++    }
++    return true;
++}
++} // namespace golx
++int main(){
++    if(!golx::check_census_context(false)||!golx::check_census_context(true)||!golx::check_p3_native_routes()) return 1;
++    std::puts("PERIODIC_PARTS_NATIVE opposite_cache_orders=2 bare_static=opaque totals=50 sampled=7 bulk=40 exact");
++}
+diff --git a/tests/test_p3_stationary_companions.cpp b/tests/test_p3_stationary_companions.cpp
+new file mode 100644
+index 0000000..659440c
+--- /dev/null
++++ b/tests/test_p3_stationary_companions.cpp
+@@ -0,0 +1,170 @@
++#include "../src/engines/soup_p3_companions.hpp"
++#include "golx/common/hashsoup.hpp"
++#include <cstdio>
++#include <map>
++#include <set>
++#include <stdexcept>
++using namespace golx;
++namespace p = golx::soup_p3_companions;
++namespace {
++using Cell=std::pair<int,int>;using Cells=std::set<Cell>;using Histogram=std::map<std::string,int>;
++void check(bool x,const char*what){if(!x)throw std::runtime_error(what);}
++Cells literal(const Cells&c){
++    std::map<Cell,int> n; for(auto[x,y]:c)for(int dx=-1;dx<=1;++dx)for(int dy=-1;dy<=1;++dy)if(dx||dy)++n[{x+dx,y+dy}];
++    Cells out;for(auto&[q,k]:n)if(k==3||(k==2&&c.count(q)))out.insert(q);return out;
++}
++std::vector<Cells> components(Cells remaining){
++    std::vector<Cells> out;
++    while(!remaining.empty()){
++        std::vector<Cell> q{*remaining.begin()};remaining.erase(remaining.begin());
++        for(size_t i=0;i<q.size();++i){auto[x,y]=q[i];for(int dy=-2;dy<=2;++dy)for(int dx=-2;dx<=2;++dx)
++            if(remaining.erase({x+dx,y+dy}))q.emplace_back(x+dx,y+dy);}
++        out.emplace_back(q.begin(),q.end());
++    }
++    return out;
++}
++Pattern2D pos(const Cells&c){
++    Pattern2D r;int lx=c.begin()->first,hx=lx,ly=c.begin()->second,hy=ly;
++    for(auto[x,y]:c){lx=std::min(lx,x);hx=std::max(hx,x);ly=std::min(ly,y);hy=std::max(hy,y);}
++    r.width=hx-lx+1;r.height=hy-ly+1;
++    for(auto[x,y]:c)r.cells.emplace_back(x-lx,y-ly);return r;
++}
++Cells plus(Cells a,const Cells&b){a.insert(b.begin(),b.end());return a;}
++Cells moved(const Cells&a,int dx,int dy){Cells b;for(auto[x,y]:a)b.emplace(x+dx,y+dy);return b;}
++std::string code(const Cells&a,const CompiledRule&cr){return encode_apgcode(pos(a),cr,64);}
++void count(const std::string&c,const CompiledRule&cr,Histogram&h){auto k=p::p3_with_still_companions(c,cr);if(k.empty())++h[c];else for(const auto&s:k)count(s,cr,h);}
++void synthetic(const CompiledRule&cr) {
++    Cells blink={{-1,0},{0,0},{1,0}}, block={{0,0},{1,0},{0,1},{1,1}};
++    int valid=0;
++    for(int dx=-5;dx<=5;++dx)for(int dy=-5;dy<=5;++dy){
++        auto b=moved(block,dx,dy);auto joint=plus(blink,b);
++        if(joint.size()!=7||literal(joint)!=plus(literal(blink),b)||literal(literal(joint))!=joint)continue;
++        auto g0=components(joint).size(),g1=components(literal(joint)).size();
++        if(g0==g1||std::max(g0,g1)!=2||std::min(g0,g1)!=1)continue;
++        auto names=p::p3_with_still_companions(code(joint,cr),cr);
++        check(names.empty(),"out-of-scope P2 convention unchanged even on known pseudo-oscillators");++valid;
++    }
++    check(valid>0,"structurally distinct P2 witnesses");
++    // L-tromino and singleton, taken apart from a block: the L becomes the
++    // full block and the singleton vanishes. Add a distant blinker. Disjoint
++    // union is right at EACH tick of P2, but pieces do not return individually.
++    p::Board a{},b{};a[20]=(3ULL<<20);a[21]=(1ULL<<20);b[21]=(1ULL<<21);a[31]=(7ULL<<30);
++    p::Board full=a;full[21]|=b[21];p::Board next{};cr.step_64x64_scalar(full.data(),next.data());
++    p::Board valid0=full,valid1=next;check(!p::verifies({valid0,valid1},0,a,b,cr),"disappearing constituent");
++    check(p::split("xp15_4r4z4r4",cr).empty(),"coupled pentadecathlon must remain intact");
++    check(p::split("xp15_sksy3vtvzvnvy3757",cr).empty(),"coupled period-15 pair, both children close but intervening union fails");
++    check(p::split("xp15_uquy3vtvzfbfy3757",cr).empty(),"second joined period-15 counterexample");
++    auto xs=p::split("xs11_33zy04a96",cr);
++    check(xs==std::vector<std::string>{"xs4_33","xs7_2596"},"proper disconnected static remainder");
++    check(p::p3_with_still_companions("xs11_33zy04a96",cr).empty(),"standalone static taxonomy unchanged");
++    auto compare=[&](std::string parent, Histogram expected) {
++        Histogram h;count(parent,cr,h);check(h==expected,"compound remainder leaf multiset");
++        p::Board b{};int period=0;check(p::decode(parent,b,period),"decode real orbit");
++        for(int t=0;t<period;++t) {
++            Cells abs;for(int y=0;y<64;++y)for(auto row=b[y];row;row&=row-1)abs.emplace(std::countr_zero(row),y);
++            for(int rot=0;rot<4;++rot) {
++                for(int flip=0;flip<2;++flip) {
++                    Cells geo;for(auto[x,y]:abs)geo.emplace(flip?-x:x,y);
++                    Histogram z;for(const auto& island:components(geo)) count(code(island,cr),cr,z);
++                    check(z==expected,"independent leaf multiset for every phase/orientation");
++                }
++                Cells turn;for(auto[x,y]:abs)turn.emplace(-y,x);abs=std::move(turn);
++            }
++            p::Board next{};cr.step_64x64_scalar(b.data(),next.data());b=next;
++        }
++    };
++    const std::string pulsar="xp3_co9nas0san9oczgoldlo0oldlogz1047210127401";
++    check(p::p3_with_still_companions(pulsar,cr).empty(),"a genuine single coupled pulsar is not replaced");
++    p::Board core_board{};int p0=0;check(p::decode(pulsar,core_board,p0)&&p0==3,"P3 control decode");
++    auto core_pat=p::pattern(core_board);Cells core(core_pat.cells.begin(),core_pat.cells.end());
++    auto two_plus_block=plus(plus(core,moved(core,20,0)),moved(block,-8,0));
++    check(literal(literal(literal(two_plus_block)))==two_plus_block,"synthetic two-core exact P3");
++    auto multi_code=code(two_plus_block,cr);
++    check(p::split(multi_code,cr).size()>=3,"underlying independent multi-core certificate exists");
++    check(p::p3_with_still_companions(multi_code,cr).empty(),"two independent P3s plus block deliberately retain identity");
++
++    compare("xp3_co9nas0san9oczgoldlo0oldlogw33z1047210127401",{{pulsar,1},{"xs4_33",1}});
++    compare("xp3_255208ogxgo8zx36ada707ada63zxc65rle0elr56cz4aa4011y111",{{pulsar,1},{"xs6_696",2}});
++    check(p::p3_with_still_companions("xp2_0s01110cczcik8",cr).empty(),"known independent P2 compound retains legacy identity");
++    check(p::p3_with_still_companions("xp3_co9nas0san9oczgoldlo0oldlogw33z1047210127401",
++          CompiledRule(parse_rule("B0/S"))).empty(),"nonquiescent vacuum");
++    check(p::p3_with_still_companions("xp3_7",cr).empty(),"reported P3 fails complete orbit");
++    check(p::p3_with_still_companions("xp3_33",cr).empty(),"wrong nonminimal P3");
++    check(p::split("xs4_33",cr).empty(),"elementary still life");
++    check(p::split("xs3_33",cr).empty(),"incorrect static pop");
++    check(p::split("xp2_7",cr).empty(),"simple blinker");
++    check(p::split("xq4_153",cr).empty(),"moving object");
++    check(p::split("xp2_1",cr).empty(),"transient singleton");
++    check(p::split("xp4_7",cr).empty(),"nonminimal reported period");
++    check(p::split("xp2_"+std::string(65,'v'),cr).empty(),"width safety");
++    check(p::split("xp65_7",cr).empty(),"period safety");
++    check(p::split("xp2_y",cr).empty(),"malformed gap");
++    check(p::split("xp2_7",CompiledRule(parse_rule("B0/S"))).empty(),"nonquiescent vacuum");
++    std::printf("PERIODIC_PARTS_SYNTH legacy_P2_phase_controls=%d P3_phase_D8_controls=48 closure_negative=1\n",valid);
++}
++// Independent unbounded literal Hensel/MAP interpreter. Physical neighbor
++// order is the repository's public canonical ordering, not the native kernels.
++Cells literal_rule(const Cells& now,const CompiledRule& cr){
++    static constexpr int ox[9]={0,-1,0,1,-1,1,-1,0,1},oy[9]={0,-1,-1,-1,0,0,1,1,1};
++    Cells frontier;
++    for(auto[x,y]:now)for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx)frontier.emplace(x+dx,y+dy);
++    Cells out;
++    for(auto[x,y]:frontier){unsigned m=0;for(int k=0;k<9;++k)m=(m<<1)|unsigned(now.count({x+ox[k],y+oy[k]}));
++        if(cr.spec().lut[m])out.emplace(x,y);}
++    return out;
++}
++void coupled_p3(){
++    CompiledRule cr(parse_rule("B2e3-jnq8/S2-k34cijrty"));
++    const std::string joined="xp3_xdbgeaz660skks066zx66",actor="xp3_3r8o0oozor23",still="xs12_3q9r4";
++    p::Board b{};int per=0;check(p::decode(joined,b,per)&&per==3,"genuine narrow coupled decode");
++    auto pt=p::pattern(b);Cells start(pt.cells.begin(),pt.cells.end()),w=start;
++    int exact_witness=0;std::set<int> pops;
++    for(int phase=0;phase<3;++phase){
++        pops.insert(int(w.size()));auto v=components(w);
++        if(v.size()==2){
++            auto keys=std::vector<std::string>{code(v[0],cr),code(v[1],cr)};std::sort(keys.begin(),keys.end());
++            if(keys==std::vector<std::string>{actor,still}){
++                auto a=v[0],c=v[1],full=w;std::vector<int> delta;
++                for(int t=0;t<3;++t){
++                    a=literal_rule(a,cr);c=literal_rule(c,cr);full=literal_rule(full,cr);
++                    auto u=plus(a,c);int diff=0;
++                    for(auto q:u)if(!full.count(q))++diff;
++                    for(auto q:full)if(!u.count(q))++diff;
++                    delta.push_back(diff);
++                }
++                if(a==v[0]&&c==v[1]&&full==w&&delta==std::vector<int>{0,1,0})++exact_witness;
++            }
++        }
++        auto rotated=w;
++        for(int rot=0;rot<4;++rot){
++            for(int fl=0;fl<2;++fl){
++                Cells geo;for(auto[x,y]:rotated)geo.emplace((fl?-x:x)+257,y-123);
++                check(code(geo,cr)==joined && p::p3_with_still_companions(code(geo,cr),cr).empty(),
++                    "true coupled P3, independent endpoints alone must NOT split it");
++            }
++            Cells turn;for(auto[x,y]:rotated)turn.emplace(-y,x);rotated=std::move(turn);
++        }
++        w=literal_rule(w,cr);
++    }
++    check(w==start&&pops==std::set<int>{34,35,36}&&exact_witness>0,"one intermediate cell disproves the putative P3 split");
++    std::puts("P3_INTERACTION_CONTROL endpoint_closed=3 middle_union_xor=1 phase_D8_checks=24 retained_parent=1");
++}
++void procedural(const CompiledRule&cr) {
++    // Public G1 generator, not a captured or embedded board.
++    const auto seed=hashsoup("gpubench_b3s23_46417","C1");Cells w;
++    for(int y=0;y<seed.height;++y)for(int x=0;x<seed.width;++x)if((seed.rows[y]>>x)&1)w.emplace(x,y);
++    Histogram reference;std::set<int> totals;
++    for(int t=0;t<=422;++t){
++        if(t>=416){Histogram actual;auto parts=components(w);totals.insert(int(parts.size()));
++            for(const auto& c:parts)count(code(c,cr),cr,actual);
++            int n=0;for(const auto&[s,k]:actual)n+=k;
++            check(n==13 && actual["xs4_33"]==5,"literal procedural independent census");
++            if(reference.empty())reference=actual;else check(reference==actual,"phase-invariant per-code census");}
++        if(t<422)w=literal(w);
++    }
++    check(totals==std::set<int>{12,13},"actual alternating raw group sizes");
++    std::puts("PERIODIC_PARTS_PROCEDURAL original_per_phase=12,13 independent=13 checked_phases=7");
++}
++}
++int main(){try{CompiledRule cr(parse_rule("B3/S23"));synthetic(cr);coupled_p3();procedural(cr);}
++catch(const std::exception&e){std::fprintf(stderr,"PERIODIC_PARTS_ERROR %s\n",e.what());return 1;}return 0;}

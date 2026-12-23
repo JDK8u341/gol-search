@@ -1,0 +1,39 @@
+{
+  "files": {
+    "docs/P3_STATIONARY_COMPANIONS.md": "cc903d01082c3b42f9007ff1e04dee8aaca93dc8ac36c8af8e7ee46471862ced",
+    "scripts/check-periodic-parts-native.py": "fd078d84895e0cc88f130e21404e3f87ddadc3f6f4117db33f9b435d26f9c665",
+    "src/engines/soup_p3_companions.hpp": "3b5d621d8a239516a090ae055002beb82282f5662568caaf8c3428bf60d6addd",
+    "tests/periodic-parts/native_worker.inc": "a6719b3ecf83afccc7bbae96a88cff1bc0e21e393960748fd08e619e9f117105",
+    "tests/test_p3_stationary_companions.cpp": "b41dee7a0f8a57318a9d7461f95d04d5d4a948ebdb9a99fe225171f6ff0dac24"
+  },
+  "input_type": "source-only; apply after the first motion-envelope correction on both sides",
+  "kind": "UNSCORED narrow P3 census correction",
+  "patch_bytes": 39408,
+  "patch_sha256": "f170ebe41c0c82ff42e0b8427efab7060d4a48f9fb19e3c5a3a28692effc6625",
+  "projection": {
+    "old43": {
+      "forward_reverse_byte_exact": true,
+      "new_host_sha256": "9cf4a8a1bb0828efbbfea31d85d3c3c6d4ac0697cb49841aeaee8b56340f6031",
+      "previous_host_sha256": "e8c27ba03ef0c8b01844f635dbd494424a3a0e2a655a464b2954fb473c5450ed",
+      "unchanged_files": 62
+    },
+    "v12": {
+      "forward_reverse_byte_exact": true,
+      "new_host_sha256": "dcd6ba311d7663e01bea9a2c76d0ed4c3ddb34cb7faa088d468ab8e164f95898",
+      "previous_host_sha256": "76f34eb9e4a664621f9ed8772bddcb81e4a1795b168b3f6afaff53c3d514cec8",
+      "unchanged_files": 177
+    },
+    "v6a": {
+      "forward_reverse_byte_exact": true,
+      "new_host_sha256": "27c8cbdf0603245dcf69297374c63237e6ee49495eb6bfafeba744dc11296970",
+      "previous_host_sha256": "97dfbead415fe31ffc52043824fccd9bb759918213210fa85cd06a2c55752bc6",
+      "unchanged_files": 146
+    },
+    "v9": {
+      "forward_reverse_byte_exact": true,
+      "new_host_sha256": "5da380ea1e0919d07808d9b4e73b9823f70771e36e38cf8c762cf4b281816d9a",
+      "previous_host_sha256": "2bc11233b99ffccd868fd8eecd88b9d00f2234edbb9d768d36fc19e5890e5f5d",
+      "unchanged_files": 167
+    }
+  }
+}
