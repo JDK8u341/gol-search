@@ -1,0 +1,477 @@
+diff --git a/src/cuda/column_orbits.hpp b/src/cuda/column_orbits.hpp
+new file mode 100644
+index 0000000..e7c3ad8
+--- /dev/null
++++ b/src/cuda/column_orbits.hpp
+@@ -0,0 +1,78 @@
++#pragma once
++#include <cstdint>
++
++#ifdef __CUDACC__
++#define GOLX_COL_HD __host__ __device__ __forceinline__
++#else
++#define GOLX_COL_HD inline
++#endif
++
++namespace golx::cuda::detail {
++#ifdef __CUDACC__
++__device__ __forceinline__ uint32_t eval_b3s23_from_hshc(
++    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
++#endif
++GOLX_COL_HD uint32_t col_right1(uint32_t a, uint32_t b) {
++#ifdef __CUDA_ARCH__
++    return __funnelshift_r(a, b, 1);
++#else
++    return (a >> 1) | (b << 31);
++#endif
++}
++GOLX_COL_HD uint32_t col_left1(uint32_t a, uint32_t b) {
++#ifdef __CUDA_ARCH__
++    return __funnelshift_l(a, b, 1);
++#else
++    return (b << 1) | (a >> 31);
++#endif
++}
++
++// The rule selector has verified all 512 entries: this is Life with both
++// the opposite-edge 2i and the chiral-pair 4q outcomes flipped for live
++// centres only. Everything here is an exact per-word Boolean operation.
++template<int W>
++GOLX_COL_HD void center_orbit_columns(const uint32_t* n, const uint32_t* c,
++                                      const uint32_t* s, uint32_t* out,
++                                      uint32_t active) {
++    uint32_t par[W], sum[W], hi[W];
++#pragma unroll
++    for (int i = 0; i < W; ++i) {
++        par[i] = n[i] ^ s[i];
++        sum[i] = par[i] ^ c[i];
++        hi[i] = (n[i] & s[i]) | (par[i] & c[i]);
++    }
++#pragma unroll
++    for (int i = 0; i < W; ++i) {
++        if (!(active & (1u << i))) continue;
++        const uint32_t sl = col_left1(i ? sum[i-1] : 0u, sum[i]);
++        const uint32_t sr = col_right1(sum[i], i+1 < W ? sum[i+1] : 0u);
++        const uint32_t hl = col_left1(i ? hi[i-1] : 0u, hi[i]);
++        const uint32_t hr = col_right1(hi[i], i+1 < W ? hi[i+1] : 0u);
++#ifdef __CUDA_ARCH__
++        const uint32_t life = eval_b3s23_from_hshc(c[i], sl, sum[i], sr, hl, hi[i], hr);
++#else
++        const uint32_t b0 = sl ^ sum[i] ^ sr;
++        const uint32_t ma = (sl & sr) | ((sl ^ sr) & sum[i]);
++        const uint32_t mb = hl ^ hi[i] ^ hr;
++        const uint32_t mc = (hl & hr) | ((hl ^ hr) & hi[i]);
++        const uint32_t eq1 = ~mc & (mb ^ ma);
++        const uint32_t eq2 = (~mc & mb & ma) | (mc & ~(mb | ma));
++        const uint32_t life = (b0 & eq1) | (~b0 & eq2 & c[i]);
++#endif
++        const uint32_t e = col_right1(c[i], i+1 < W ? c[i+1] : 0u);
++        const uint32_t w = col_left1(i ? c[i-1] : 0u, c[i]);
++        const uint32_t ne = col_right1(n[i], i+1 < W ? n[i+1] : 0u);
++        const uint32_t nw = col_left1(i ? n[i-1] : 0u, n[i]);
++        const uint32_t ep = col_right1(par[i], i+1 < W ? par[i+1] : 0u);
++        const uint32_t wp = col_left1(i ? par[i-1] : 0u, par[i]);
++        const uint32_t h = e ^ w, cross = n[i] ^ e;
++        // Zero corner bits iff both outer columns have zero top and parity.
++        const uint32_t two_i = cross & ~(par[i] | h | nw | ne | ep | wp);
++        // Both diagonal columns have odd parity, with opposite top bits;
++        // which diagonal is live must agree with the adjacent-edge orientation.
++        const uint32_t four_q = par[i] & h & ep & wp & (ne ^ nw) & ~(nw ^ cross);
++        out[i] = life ^ (c[i] & (two_i | four_q));
++    }
++}
++}  // namespace golx::cuda::detail
++#undef GOLX_COL_HD
+diff --git a/src/cuda/gpu_kernels_common.cuh b/src/cuda/gpu_kernels_common.cuh
+index d3487bc..4955c10 100644
+--- a/src/cuda/gpu_kernels_common.cuh
++++ b/src/cuda/gpu_kernels_common.cuh
+@@ -8,6 +8,7 @@
+ #include "golx/cuda/gpu_rule_plan.hpp"
+ #include "../rules/isotropic.hpp"
+ #include "shape_match.hpp"
++#include "column_orbits.hpp"
+ 
+ namespace golx::cuda::detail {
+ 
+@@ -364,6 +365,13 @@ __device__ __forceinline__ uint32_t eval_lut512_word(const uint32_t lut_words[16
+ // masks and a tier chosen by replaying the rule's entire truth table.
+ struct DeviceRulePlan : GpuRulePlan {
+     golx::detail::OrbitTable orbits{};
++
++    // Host-only selector: the rule classifier replayed the complete LUT.
++    // Do not introduce device branches/register pressure for other INT LUTs.
++    bool use_center_columns() const {
++        return orbits.life_patch && orbits.two_i.birth == 0 && orbits.two_i.flip == -1 &&
++               orbits.four_q.birth == 0 && orbits.four_q.flip == -1;
++    }
+ };
+ static_assert(std::is_trivially_copyable_v<DeviceRulePlan>);
+ 
+@@ -438,7 +446,7 @@ __device__ __forceinline__ uint32_t eval_rule_word_tier(
+     }
+ }
+ 
+-template <GpuRuleTier Tier>
++template <GpuRuleTier Tier, bool Columns = false>
+ __device__ __forceinline__ uint2 eval_rule_row64_tier(
+     const DeviceRulePlan& plan,
+     uint32_t* __restrict__ s_regs,
+@@ -449,6 +457,13 @@ __device__ __forceinline__ uint2 eval_rule_row64_tier(
+         ((rn.x | rn.y | rc.x | rc.y | rs.x | rs.y) == 0u)) {
+         return make_uint2(0u, 0u);
+     }
++    if constexpr (Columns) {
++        static_assert(Tier == GpuRuleTier::IntPatch);
++        const uint32_t n[2] = {rn.x, rn.y}, c[2] = {rc.x, rc.y}, s[2] = {rs.x, rs.y};
++        uint32_t row[2];
++        center_orbit_columns<2>(n, c, s, row, 3u);
++        return make_uint2(row[0], row[1]);
++    }
+     uint2 out;
+     out.x = eval_rule_word_tier<Tier>(
+         plan, s_regs, stride, tid,
+@@ -465,7 +480,7 @@ __device__ __forceinline__ uint2 eval_rule_row64_tier(
+     return out;
+ }
+ 
+-template <GpuRuleTier Tier>
++template <GpuRuleTier Tier, bool Columns = false>
+ __device__ __forceinline__ uint4 eval_rule_row128_tier(
+     const DeviceRulePlan& plan,
+     uint32_t* __restrict__ s_regs,
+@@ -475,6 +490,15 @@ __device__ __forceinline__ uint4 eval_rule_row128_tier(
+     if ((rn.x | rn.y | rn.z | rn.w | rc.x | rc.y | rc.z | rc.w | rs.x | rs.y | rs.z | rs.w) == 0u) {
+         return make_uint4(0u, 0u, 0u, 0u);
+     }
++    if constexpr (Columns) {
++        static_assert(Tier == GpuRuleTier::IntPatch);
++        const uint32_t n[4] = {rn.x, rn.y, rn.z, rn.w};
++        const uint32_t c[4] = {rc.x, rc.y, rc.z, rc.w};
++        const uint32_t s[4] = {rs.x, rs.y, rs.z, rs.w};
++        uint32_t row[4];
++        center_orbit_columns<4>(n, c, s, row, 15u);
++        return make_uint4(row[0], row[1], row[2], row[3]);
++    }
+     uint4 out;
+     out.x = eval_rule_word_tier<Tier>(
+         plan, s_regs, stride, tid,
+@@ -503,7 +527,7 @@ __device__ __forceinline__ uint4 eval_rule_row128_tier(
+     return out;
+ }
+ 
+-template <GpuRuleTier Tier>
++template <GpuRuleTier Tier, bool Columns = false>
+ __device__ __forceinline__ void eval_rule_row256_tier(
+     const DeviceRulePlan& plan,
+     uint32_t* __restrict__ s_regs,
+@@ -513,6 +537,11 @@ __device__ __forceinline__ void eval_rule_row256_tier(
+     const uint32_t rc[8],
+     const uint32_t rs[8],
+     uint32_t out[8]) {
++    if constexpr (Columns) {
++        static_assert(Tier == GpuRuleTier::IntPatch);
++        center_orbit_columns<8>(rn, rc, rs, out, 255u);
++        return;
++    }
+     // Fixed offsets keep the paired gun rows in registers in the hot paths.
+     // Bound code size for the generic totalistic and LUT evaluators.
+     constexpr int unroll_words =
+diff --git a/src/cuda/gun_cuda.cu b/src/cuda/gun_cuda.cu
+index d97dddb..7926cca 100644
+--- a/src/cuda/gun_cuda.cu
++++ b/src/cuda/gun_cuda.cu
+@@ -210,7 +210,7 @@ __global__ void gun_generate_rows(const uint8_t* prefix, uint32_t prefix_len,
+                                          rows + static_cast<size_t>(i) * 64u);
+ }
+ 
+-template <GpuRuleTier Tier>
++template <GpuRuleTier Tier, bool Columns = false>
+ __global__ void gun_stage_a_kernel(int source_mode,
+                                    uint64_t base_soup_idx,
+                                    uint64_t prng_seed_hash,
+@@ -300,8 +300,8 @@ __global__ void gun_stage_a_kernel(int source_mode,
+             uint2 s = make_uint2(__shfl_down_sync(mask, in_t.x, 1), __shfl_down_sync(mask, in_t.y, 1));
+             if (lane == 0u) n = make_uint2(0u, 0u);
+             if (lane == 31u) s = make_uint2(0u, 0u);
+-            out_t = detail::eval_rule_row64_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, n, in_t, in_b);
+-            out_b = detail::eval_rule_row64_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, in_t, in_b, s);
++            out_t = detail::eval_rule_row64_tier<Tier, Columns>(c_gun_plan, s_dyn_regs, 128u, tid, n, in_t, in_b);
++            out_b = detail::eval_rule_row64_tier<Tier, Columns>(c_gun_plan, s_dyn_regs, 128u, tid, in_t, in_b, s);
+         }
+     };
+ 
+@@ -377,7 +377,7 @@ __global__ void gun_stage_a_kernel(int source_mode,
+ //   - Promotes ONLY genuine >128x128 expanders to Stage C (256x256)
+ // =============================================================================
+ 
+-template <GpuRuleTier Tier>
++template <GpuRuleTier Tier, bool Columns = false>
+ __global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
+                                        const uint64_t* __restrict__ d_b_rows,
+                                        const int* __restrict__ d_b_gen,
+@@ -463,7 +463,7 @@ __global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
+         {
+             const uint4 rn = load_row(buf, y);
+             const uint4 rs = load_row(buf, y + 2);
+-            p1 = detail::eval_rule_row128_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, rn, p2, rs);
++            p1 = detail::eval_rule_row128_tier<Tier, Columns>(c_gun_plan, s_dyn_regs, 128u, tid, rn, p2, rs);
+             buf ^= 1;
+             store_row(buf, y + 1, p1);
+         }
+@@ -471,7 +471,7 @@ __global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
+         {
+             const uint4 rn = load_row(buf, y);
+             const uint4 rs = load_row(buf, y + 2);
+-            cur = detail::eval_rule_row128_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, rn, p1, rs);
++            cur = detail::eval_rule_row128_tier<Tier, Columns>(c_gun_plan, s_dyn_regs, 128u, tid, rn, p1, rs);
+             buf ^= 1;
+             store_row(buf, y + 1, cur);
+         }
+@@ -681,7 +681,7 @@ __global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
+ //   - Zero false negatives: conservatively passes border_256 or active-at-horizon!
+ // =============================================================================
+ 
+-template <GpuRuleTier Tier>
++template <GpuRuleTier Tier, bool Columns = false>
+ __global__ void gun_stage_c_256_kernel(const uint32_t* __restrict__ d_c_indices,
+                                        const uint4* __restrict__ d_c_rows,
+                                        const int* __restrict__ d_c_gen,
+@@ -760,8 +760,8 @@ __global__ void gun_stage_c_256_kernel(const uint32_t* __restrict__ d_c_indices,
+                              uint32_t o0[8], uint32_t o1[8]) {
+         const uint32_t* rn0 = s_plane[in_buf][y0];
+         const uint32_t* rs1 = s_plane[in_buf][y1 + 2];
+-        detail::eval_rule_row256_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, rn0, r0, r1, o0);
+-        detail::eval_rule_row256_tier<Tier>(c_gun_plan, s_dyn_regs, 128u, tid, r0, r1, rs1, o1);
++        detail::eval_rule_row256_tier<Tier, Columns>(c_gun_plan, s_dyn_regs, 128u, tid, rn0, r0, r1, o0);
++        detail::eval_rule_row256_tier<Tier, Columns>(c_gun_plan, s_dyn_regs, 128u, tid, r0, r1, rs1, o1);
+         const int out_buf = in_buf ^ 1;
+         #pragma unroll
+         for (int w = 0; w < 8; ++w) {
+@@ -1324,7 +1324,7 @@ struct GunWorkspaceLease {
+     GunWorkspaceLease& operator=(const GunWorkspaceLease&) = delete;
+ };
+ 
+-template <GpuRuleTier Tier>
++template <GpuRuleTier Tier, bool Columns = false>
+ bool dispatch_gun_stages(GunCudaWorkspace& ws,
+                          const GpuRulePlan& plan,
+                          int source_mode,
+@@ -1367,7 +1367,7 @@ bool dispatch_gun_stages(GunCudaWorkspace& ws,
+         init = rows;
+     }
+     const uint32_t blocks_a = (chunk_n + 3u) / 4u;
+-    gun_stage_a_kernel<Tier><<<blocks_a, 128, dyn_bytes, ws.stream>>>(
++    gun_stage_a_kernel<Tier, Columns><<<blocks_a, 128, dyn_bytes, ws.stream>>>(
+         source_mode, base_soup_idx, prng_seed_hash, width, height, density_pct, init,
+         chunk_n, screen_gen, max_gen,
+         ws.d_hit_flags, ws.d_b_indices, ws.d_b_rows, ws.d_b_gen, ws.d_b_count);
+@@ -1380,7 +1380,7 @@ bool dispatch_gun_stages(GunCudaWorkspace& ws,
+ 
+     const uint32_t nb = ws.h_counts[0];
+     if (nb > 0u) {
+-        gun_stage_b_128_kernel<Tier><<<nb, 128, dyn_bytes, ws.stream>>>(
++        gun_stage_b_128_kernel<Tier, Columns><<<nb, 128, dyn_bytes, ws.stream>>>(
+             ws.d_b_indices, ws.d_b_rows, ws.d_b_gen, nb, gpu_horizon,
+             ws.d_hit_flags, ws.d_c_indices, ws.d_c_rows, ws.d_c_gen, ws.d_c_count);
+         if (cudaGetLastError() != cudaSuccess) return false;
+@@ -1392,7 +1392,7 @@ bool dispatch_gun_stages(GunCudaWorkspace& ws,
+ 
+         const uint32_t nc = ws.h_counts[1];
+         if (nc > 0u) {
+-            gun_stage_c_256_kernel<Tier><<<nc, 128, dyn_bytes, ws.stream>>>(
++            gun_stage_c_256_kernel<Tier, Columns><<<nc, 128, dyn_bytes, ws.stream>>>(
+                 ws.d_c_indices, ws.d_c_rows, ws.d_c_gen, nc, gpu_horizon, max_period, ws.d_hit_flags);
+             if (cudaGetLastError() != cudaSuccess) return false;
+         }
+@@ -1406,7 +1406,7 @@ bool dispatch_gun_stages(GunCudaWorkspace& ws,
+ }
+ 
+ bool run_gun_chunk(GunCudaWorkspace& ws,
+-                   const GpuRulePlan& plan,
++                   const detail::DeviceRulePlan& plan,
+                    int source_mode,
+                    uint64_t base_soup_idx,
+                    uint32_t prefix_len,
+@@ -1429,6 +1429,11 @@ bool run_gun_chunk(GunCudaWorkspace& ws,
+                 ws, plan, source_mode, base_soup_idx, prefix_len, sym_spec,
+                 prng_seed_hash, width, height, density_pct, chunk_n, screen_gen, max_gen, max_period);
+         case GpuRuleTier::IntPatch:
++            if (plan.use_center_columns()) {
++                return dispatch_gun_stages<GpuRuleTier::IntPatch, true>(
++                    ws, plan, source_mode, base_soup_idx, prefix_len, sym_spec,
++                    prng_seed_hash, width, height, density_pct, chunk_n, screen_gen, max_gen, max_period);
++            }
+             return dispatch_gun_stages<GpuRuleTier::IntPatch>(
+                 ws, plan, source_mode, base_soup_idx, prefix_len, sym_spec,
+                 prng_seed_hash, width, height, density_pct, chunk_n, screen_gen, max_gen, max_period);
+diff --git a/src/cuda/soup_cuda.cu b/src/cuda/soup_cuda.cu
+index f9172b6..5917ebc 100644
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -468,7 +468,7 @@ __global__ void stage_a_compat_kernel(const GpuRulePlan* __restrict__ d_plan,
+ // Stage A: Warp-Per-Soup 64x64 + Warp-Local Exact 8-Shape GPU Ash Stripping
+ // -----------------------------------------------------------------------------
+ 
+-template <GpuRuleTier Tier>
++template <GpuRuleTier Tier, bool Columns = false>
+ __global__ void stage_a_pipeline_kernel(const uint64_t* __restrict__ d_init_64,
+                                         uint32_t cnt,
+                                         uint64_t base_soup_idx,
+@@ -509,8 +509,8 @@ __global__ void stage_a_pipeline_kernel(const uint64_t* __restrict__ d_init_64,
+             at = detail::vertical_life64(n, a, b);
+             bt = detail::vertical_life64(a, b, s);
+         } else {
+-            at = detail::eval_rule_row64_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid, n, a, b);
+-            bt = detail::eval_rule_row64_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid, a, b, s);
++            at = detail::eval_rule_row64_tier<Tier, Columns>(c_soup_plan, s_dyn_regs, 128u, tid, n, a, b);
++            bt = detail::eval_rule_row64_tier<Tier, Columns>(c_soup_plan, s_dyn_regs, 128u, tid, a, b, s);
+         }
+     };
+ 
+@@ -544,6 +544,12 @@ __global__ void stage_a_pipeline_kernel(const uint64_t* __restrict__ d_init_64,
+                 detail::vertical_life(north, center, south, out);
+                 return out[0];
+             } else {
++                if constexpr (Columns) {
++                    const uint32_t nr[1]={n}, cr[1]={row}, sr[1]={s};
++                    uint32_t out[1];
++                    detail::center_orbit_columns<1>(nr, cr, sr, out, 1u);
++                    return out[0];
++                }
+                 return detail::eval_rule_word_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid,
+                     s >> 1, s, s << 1, row >> 1, row << 1, n >> 1, n, n << 1, row);
+             }
+@@ -813,7 +819,7 @@ __global__ void stage_a_pipeline_kernel(const uint64_t* __restrict__ d_init_64,
+ //     if a peeled-ship soup ever aborts!)
+ // -----------------------------------------------------------------------------
+ 
+-template <GpuRuleTier Tier>
++template <GpuRuleTier Tier, bool Columns = false>
+ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __restrict__ d_init_64,
+                                    const uint64_t* __restrict__ d_b_in_cur,
+                                    const uint64_t* __restrict__ d_b_in_prev,
+@@ -911,6 +917,8 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
+         uint32_t out[4] = {old.x, old.y, old.z, old.w};
+         if constexpr (Tier == GpuRuleTier::B3S23Fast) {
+             detail::vertical_life_masked(n, c, s, out, columns);
++        } else if constexpr (Columns) {
++            detail::center_orbit_columns<4>(n, c, s, out, columns);
+         } else {
+             #pragma unroll
+             for (int w = 0; w < 4; ++w) {
+@@ -3368,7 +3376,7 @@ struct WorkspaceLease {
+     WorkspaceLease& operator=(const WorkspaceLease&) = delete;
+ };
+ 
+-template <GpuRuleTier Tier>
++template <GpuRuleTier Tier, bool Columns = false>
+ bool launch_soup_tier(StreamSlot& sl,
+                       const GpuRulePlan& plan,
+                       uint32_t cnt,
+@@ -3400,7 +3408,7 @@ bool launch_soup_tier(StreamSlot& sl,
+             (void)cudaFuncSetAttribute(stage_b2_256_kernel<Tier>,
+                                        cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared);
+-            (void)cudaFuncSetAttribute(stage_b_128_kernel<Tier>,
++            (void)cudaFuncSetAttribute(stage_b_128_kernel<Tier,Columns>,
+                                        cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared);
+         }
+@@ -3408,7 +3416,7 @@ bool launch_soup_tier(StreamSlot& sl,
+ 
+     if (!bypass_stage_a) {
+         const uint32_t a_blocks = (cnt + 3u) / 4u;
+-        stage_a_pipeline_kernel<Tier><<<a_blocks, 128, dyn_bytes, sl.stream>>>(
++        stage_a_pipeline_kernel<Tier,Columns><<<a_blocks, 128, dyn_bytes, sl.stream>>>(
+             sl.d_init_64, cnt, base_idx, sample_count, eff_stage_a_max, max_gen,
+             ash_enable_mask, sl.d_counts, sl.d_a_headers, sl.d_a_payload,
+             sl.d_b_in_cur, sl.d_b_in_prev, sl.d_b_in_meta);
+@@ -3417,7 +3425,7 @@ bool launch_soup_tier(StreamSlot& sl,
+ 
+     if (max_gen > 0) {
+         const uint32_t b_blocks = std::min<uint32_t>(cnt, 512u);
+-        stage_b_128_kernel<Tier><<<b_blocks, 128, dyn_bytes, sl.stream>>>(
++        stage_b_128_kernel<Tier,Columns><<<b_blocks, 128, dyn_bytes, sl.stream>>>(
+             sl.d_init_64, sl.d_b_in_cur, sl.d_b_in_prev, sl.d_b_in_meta,
+             cnt, bypass_stage_a, base_idx, sample_count, max_gen, limit_gen,
+             ash_enable_mask, allow_odd_phase, enable_stage_b2, b2_cap,
+@@ -3777,6 +3785,12 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
+                     limit_gen, bypass_stage_a, cfg.ash_strip.enable_mask, cfg.allow_stage_b_odd_phase,
+                     cfg.enable_stage_b2_256, ws.cap_b2, want_b3, ws.cap_b3, ws.cap_peeled);
+             case GpuRuleTier::IntPatch:
++                if (device_plan.use_center_columns()) {
++                    return launch_soup_tier<GpuRuleTier::IntPatch, true>(
++                        sl, plan, cnt, base_idx, cfg.sample_count, eff_stage_a_max, cfg.max_gen,
++                        limit_gen, bypass_stage_a, cfg.ash_strip.enable_mask, cfg.allow_stage_b_odd_phase,
++                        cfg.enable_stage_b2_256, ws.cap_b2, want_b3, ws.cap_b3, ws.cap_peeled);
++                }
+                 return launch_soup_tier<GpuRuleTier::IntPatch>(
+                     sl, plan, cnt, base_idx, cfg.sample_count, eff_stage_a_max, cfg.max_gen,
+                     limit_gen, bypass_stage_a, cfg.ash_strip.enable_mask, cfg.allow_stage_b_odd_phase,
+diff --git a/tests/test_column_orbits.cpp b/tests/test_column_orbits.cpp
+new file mode 100644
+index 0000000..7f7066e
+--- /dev/null
++++ b/tests/test_column_orbits.cpp
+@@ -0,0 +1,60 @@
++#include <array>
++#include <cstdint>
++#include <iostream>
++#include <random>
++#include "golx/rules/rule_ir.hpp"
++#include "../src/cuda/column_orbits.hpp"
++#include "../src/rules/isotropic.hpp"
++
++template<int W>
++bool check_row(const golx::RuleSpec& rule, const std::array<uint32_t,W>& n,
++               const std::array<uint32_t,W>& c, const std::array<uint32_t,W>& s,
++               uint32_t mask) {
++    std::array<uint32_t,W> out = c; // masked-out packed words must remain unchanged
++    golx::cuda::detail::center_orbit_columns<W>(n.data(), c.data(), s.data(), out.data(), mask);
++    auto bit = [](const auto& row, int x) {
++        return x < 0 || x >= W*32 ? 0u : (row[x/32] >> (x%32)) & 1u;
++    };
++    for (int x=0; x<W*32; ++x) {
++        const unsigned m = bit(s,x+1) | (bit(s,x)<<1) | (bit(s,x-1)<<2) |
++            (bit(c,x+1)<<3) | (bit(c,x-1)<<4) | (bit(n,x+1)<<5) |
++            (bit(n,x)<<6) | (bit(n,x-1)<<7) | (bit(c,x)<<8);
++        const auto expected = (mask & (1u << (x/32))) ? rule.lut[m] : bit(c,x);
++        if (bit(out,x) != expected) return false;
++    }
++    return true;
++}
++
++template<int W>
++bool run(const golx::RuleSpec& rule) {
++    std::mt19937 rng(123+W);
++    for (int i=0; i<1000; ++i) {
++        std::array<uint32_t,W> n{}, c{}, s{};
++        for (int i=0;i<W;++i) { n[i]=rng(); c[i]=rng(); s[i]=rng(); }
++        if (!check_row<W>(rule,n,c,s,rng())) return false;
++    }
++    // Every neighbourhood, centred immediately on both sides of every word seam.
++    for (int k=0; k<W; ++k) for (int x : {32*k,32*k+1,32*k+30,32*k+31}) {
++        for (unsigned m=0;m<512;++m) {
++            std::array<uint32_t,W> n{}, c{}, s{};
++            auto put=[&](auto& r,int dx,int b) {
++                const int j=x+dx;
++                if(j>=0&&j<W*32&& (m & (1u<<b))) r[j/32] |= 1u<<(j%32);
++            };
++            put(s,1,0);put(s,0,1);put(s,-1,2);put(c,1,3);put(c,-1,4);
++            put(n,1,5);put(n,0,6);put(n,-1,7);put(c,0,8);
++            if (!check_row<W>(rule,n,c,s,~0u)) return false;
++        }
++    }
++    return true;
++}
++
++int main() {
++    auto r=golx::parse_rule("B3/S2-i34q");
++    golx::detail::OrbitTable t{};
++    if (!golx::detail::build_orbits(t,[&](unsigned i){return r.lut[i];}) ||
++        !t.life_patch || t.two_i.birth || t.four_q.birth || t.two_i.flip!=-1 || t.four_q.flip!=-1)
++        return 1;
++    if (!run<1>(r) || !run<2>(r) || !run<4>(r) || !run<8>(r)) return 2;
++    std::cout << "all tLife neighbourhoods at packed seams, random rows and masks passed\n";
++}
