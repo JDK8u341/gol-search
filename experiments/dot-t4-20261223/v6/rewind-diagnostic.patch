@@ -1,0 +1,179 @@
+diff --git a/scripts/experiments/profile_soup_rewinds.py b/scripts/experiments/profile_soup_rewinds.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/experiments/profile_soup_rewinds.py
+@@ -0,0 +1,127 @@
++#!/usr/bin/env python3
++"""Instrument a disposable pristine V5 source tree for a single *unscored* complete G1 process.
++No seeds or boards are logged. Keep flags, result/census comparison, timer and corpus untouched.
++Use: python profile_soup_rewinds.py /path/to/disposable/V5; then compile normally.
++"""
++from pathlib import Path
++import sys
++root=Path(sys.argv[1]); dev=root/'src/cuda/soup_cuda.cu'; host=root/'src/engines/soup_engine.cpp'; hdr=root/'include/golx/cuda/soup_cuda.hpp'
++def one(s,old,new):
++    if s.count(old)!=1:raise ValueError('Expected exactly one pristine site: '+str(s.count(old))+' '+old[:160])
++    return s.replace(old,new)
++def section(s,prefix,suffix,fn):
++    a=s.index(prefix);b=s.index(suffix,a);return s[:a]+fn(s[a:b])+s[b:]
++cn='''b128_jobs b128_pairs b128_awake_tile_pairs b256_jobs b256_pairs b256_awake_tile_pairs B1_B2_jobs B1_B2_abandoned_pairs B1_B2_abandoned_tiles B1_B2_peel_ledger B1_B2_p2 B1_B2_border B1_B2_hash B1_B2_empty B1_B2_replay_jobs B1_B2_replay_pairs B1_B2_replay_tiles B1_B2_replay_end_before_cut B1_B2_replay_end_at_cut B1_B2_replay_end_after_cut B1_B2_replay_first_term B1_B2_replay_first_ray B1_B2_replay_first_peel B1_B2_replay_first_seek B1_B2_replay_first_history B1_B2_replay_first_rim B1_B2_replay_any_term B1_B2_replay_any_ray B1_B2_replay_any_peel B1_B2_replay_any_seek B1_B2_replay_any_history B1_B2_replay_any_rim B1_CPU64_jobs B1_CPU64_abandoned_pairs B1_CPU64_abandoned_tiles B1_CPU64_old_peels B1_CPU64_ray_abort B1_CPU64_base_to_end_gens B2_CPU64_jobs B2_CPU64_abandoned_pairs B2_CPU64_abandoned_tiles B2_CPU64_old_peels B2_CPU64_ray_abort B2_CPU64_base_to_end_gens B1_B2_replay_no_marker B1_B2_src_without_terminal_flags B1_B2_src_max_gen B2_CPU64_from_B128_rewind B2_CPU64_from_forwarded_border B1_B2_replay_beforecut_accepted_peels B1_B2_replay_beforecut_hash_samples B2_replay_beforecut_rim_scans B1_B2_from_forwarded B1_B2_odd_tail B2_CPU64_orig_b128_pairs_already_forwarded B2_CPU64_orig_b128_abandoned_pairs_at_rewind safe_B128_snapshot_candidates safe_B128_snapshot_at_first_peel safe_B128_snapshot_at_prehash safe_B128_rewind_jobs safe_B128_prefix_pairs safe_B128_prefix_tiles safe_B256_replay_prefix_pairs safe_B256_replay_prefix_tiles safe_B256_finished_lt_checkpoint safe_B256_observer_at_or_before_checkpoint'''.split()
++n={k:i for i,k in enumerate(cn)}
++assert len(cn)==len(n)
++def ix(k):return str(n[k])
++s=dev.read_text()
++s=one(s,'#include <cuda_runtime.h>','#include <cuda_runtime.h>\n#include <cstdio>')
++needle='__constant__ detail::DeviceRulePlan c_soup_plan{};'
++s=one(s,needle,needle+'\n__device__ unsigned long long rw_diag_v5['+str(len(cn))+']{};\n__device__ __forceinline__ void rw_add(int i,unsigned long long x=1){if(x)atomicAdd(&rw_diag_v5[i],x);}\n')
++s=one(s,'struct alignas(8) B2PeeledCarry {','struct alignas(8) B2PeeledCarry {\n    int rw_abandoned_end; int rw_old_b1_pairs; int rw_safe_phase; // diagnostic metadata only')
++s=one(s,'carry.orig_b_idx = bypass_stage_a ?','carry.rw_safe_phase=-1; carry.rw_abandoned_end = -1; carry.rw_old_b1_pairs = steps_in_b/2; rw_add('+ix('B1_B2_from_forwarded')+');\n                    carry.orig_b_idx = bypass_stage_a ?')
++s=one(s,'carry.orig_b_idx = b_idx;','carry.rw_safe_phase=rw_snapcode?rw_pre_end:rw_orig; carry.rw_abandoned_end = gen; carry.rw_old_b1_pairs = steps_in_b/2;\n                    carry.orig_b_idx = b_idx;')
++def b1(s):
++    s=one(s,'uint32_t awake_cols = 15u;','''unsigned rw_tiles=0,rw_pre_tiles=0;int rw_orig=gen,rw_pre_end=gen,rw_snapcode=0;bool rw_seen_edit=false;const int rw_hcap=enable_hash_period?max(256,(gen/8+1)*8):0x7ffffffe;
++        uint32_t awake_cols = 15u;''')
++    q='const uint32_t evolve = steps_since_peel == 0 ? 15u : awake_cols;'
++    s=one(s,q,q+'''\n            const unsigned rw_unit=__popc(evolve);rw_tiles+=rw_unit;if(!rw_seen_edit&&gen+2<rw_hcap){rw_pre_tiles+=rw_unit;rw_pre_end=gen+2;if(gen+4>=rw_hcap)rw_snapcode=2;}''')
++    q='if (s_block_flag > 0u) {'
++    s=one(s,q,q+'\n                            if(!rw_seen_edit&&gen<rw_hcap&&!rw_snapcode)rw_snapcode=1;rw_seen_edit=true;')
++    q='// Odd max_gen final single-gen step'
++    s=one(s,q,'if(tid==0u){rw_add(0);rw_add(1,steps_in_b/2);if(rw_snapcode){rw_add(56);rw_add(rw_snapcode==1?57:58);}}if(lane==0)rw_add(2,rw_tiles);\n        '+q)
++    q='uint4 oc = make_uint4(0u, 0u, 0u, 0u);'
++    s=one(s,q,'''if(tid==0u){rw_add(6);rw_add(7,steps_in_b/2);rw_add(9,s_npeeled);rw_add(10,p2_eq);rw_add(11,border_128);rw_add(12,hash_periodic);rw_add(13,empty_128);rw_add(45,!p2_eq&&!border_128&&!hash_periodic&&!empty_128);rw_add(46,gen>=max_gen);if(rw_snapcode&&rw_pre_end>rw_orig){rw_add(59);rw_add(60,(rw_pre_end-rw_orig)/2);}}if(lane==0&&rw_snapcode)rw_add(61,rw_pre_tiles); if(lane==0)rw_add(8,rw_tiles);
++                '''+q)
++    q='const StageBMeta meta = d_b_in_meta[b_idx];\n            uint64_t orig_c = 0ULL;'
++    s=one(s,q,q+'''\n            if(tid==0){rw_add(32);rw_add(33,steps_in_b/2);rw_add(35,s_npeeled);rw_add(36,s_peel_aborted!=0u);rw_add(37,gen-meta.gen);}if(lane==0)rw_add(34,rw_tiles);''')
++    q='soup_local_idx, GPU_SOUP_PROMOTE_CPU_64, meta.gen, 0, 63, s_payload_off, 0u, 0u};'
++    s=one(s,q,q+'\n                d_a_headers[s_item_slot].rw_end=gen;d_a_headers[s_item_slot].rw_from=1;')
++    return s
++s=section(s,'void stage_b_128_kernel(', 'void stage_b2_256_kernel(',b1)
++def b2(s):
++    q='uint32_t awake_cols = 255u;'
++    s=one(s,q,'''const int rw_cut=d_b2_in_peeled[b2_idx].rw_abandoned_end;
++        const int rw_prev=d_b2_in_peeled[b2_idx].rw_old_b1_pairs,rw_presafe=d_b2_in_peeled[b2_idx].rw_safe_phase;
++        unsigned rw_pre_safe=0,rw_pre_safe_tiles=0,rw_pre_viol=0,rw_tiles=0,rw_prefix_tiles=0,rw_prefix_pairs=0,rw_first=0,rw_mask=0,rw_peels=0,rw_hashes=0,rw_scans=0;
++        auto mark_rw=[&](unsigned bit){if(tid==0u&&gen<=rw_cut){if(gen<=rw_presafe)rw_pre_viol=1u;if(!rw_first)rw_first=bit;rw_mask|=1u<<(bit-1);}};
++        '''+q)
++    q='const uint32_t evolve = steps_since_peel == 0 ? 255u : awake_cols;'
++    s=one(s,q,q+'''\n            const unsigned unit_rw=__popc(evolve);rw_tiles+=unit_rw;if(gen+2<=rw_presafe){++rw_pre_safe;rw_pre_safe_tiles+=unit_rw;}if(gen+2<=rw_cut){rw_prefix_tiles+=unit_rw;++rw_prefix_pairs;}''')
++    for q,k in [('if (border_256 || p2_eq || empty_256) {',1),('if (s_npeeled > 0u && ((steps_in_b2 & 3) == 0)) {',2),('if (s_block_flag > 0u) {',3),('if (enable_hash_period && s_seek_rem > 0) {',4),('if (enable_hash_period && s_seek_rem <= 0 && (gen >= 256) && ((gen & 7) == 0) && (steps_since_peel >= 8)) {',5),('if (__syncthreads_or(rim_row)) {',6)]:
++        add={3:'if(tid==0u&&gen<=rw_cut)rw_peels+=s_block_flag;',5:'if(tid==0u&&gen<=rw_cut)++rw_hashes;',6:'if(tid==0u&&gen<=rw_cut)++rw_scans;'}.get(k,'')
++        s=one(s,q,q+'\n                mark_rw('+str(k)+');'+add)
++    q='const bool stabilized_clean = (p2_eq || empty_256 || hash_periodic)'
++    s=one(s,q,'''if(tid==0u){rw_add(3);rw_add(4,steps_in_b2/2);
++            if(rw_cut>=0){rw_add(62,rw_pre_safe);rw_add(64,gen<rw_presafe);rw_add(65,rw_pre_viol);rw_add(14);rw_add(15,rw_prefix_pairs);rw_add(gen<rw_cut?17:(gen==rw_cut?18:19));if(rw_first)rw_add(19+rw_first);else rw_add(44);
++                for(unsigned k=0;k<6;k++)if(rw_mask&(1u<<k))rw_add(26+k);
++                rw_add(49,rw_peels);rw_add(50,rw_hashes);rw_add(51,rw_scans);rw_add(53,(gen-meta.gen)&1);}}
++        if(lane==0){rw_add(5,rw_tiles);if(rw_cut>=0){rw_add(16,rw_prefix_tiles);rw_add(63,rw_pre_safe_tiles);}}
++        '''+q)
++    q='const StageBMeta orig_meta = d_b_in_meta[ob];'
++    s=one(s,q,q+'''\n            if(tid==0u){rw_add(38);rw_add(39,steps_in_b2/2);rw_add(41,s_npeeled);rw_add(42,s_peel_aborted!=0u);rw_add(43,gen-orig_meta.gen);rw_add(rw_cut>=0?47:48);rw_add(rw_cut>=0?55:54,rw_prev);}if(lane==0)rw_add(40,rw_tiles);''')
++    q='soup_local_idx, GPU_SOUP_PROMOTE_CPU_64, orig_meta.gen, 0, 63, s_payload_off, 0u, 0u};'
++    s=one(s,q,q+'\n                d_a_headers[s_item_slot].rw_end=gen;d_a_headers[s_item_slot].rw_from=2;')
++    return s
++s=section(s,'void stage_b2_256_kernel(', 'void stage_b3_512_kernel(',b2)
++q='    return true;\n}\n\nbool eval_soups_pipeline_cuda('
++di='''    {unsigned long long a[%d]{};const char* const names[]={%s};
++    if(cudaMemcpyFromSymbol(a,rw_diag_v5,sizeof(a))!=cudaSuccess){std::fprintf(stderr,"rewind counter failure\\n");std::abort();}
++    std::fprintf(stderr,"GOLX_REWINDS_CUDA");for(unsigned j=0;j<%d;j++)std::fprintf(stderr," %%s=%%llu",names[j],a[j]);std::fprintf(stderr,"\\n");}
++'''%(len(cn),','.join('"'+v+'"' for v in cn),len(cn))
++s=one(s,q,di+q)
++hh=hdr.read_text();hh=one(hh,'uint32_t peeled_cnt = 0;','uint32_t peeled_cnt = 0;\n    int rw_end=0, rw_from=0; // diagnostic only; no production consumer reads these')
++h=host.read_text()
++rn='jobs full_prefix_waves full_prefix_tiles straddling_waves straddling_tiles all_waves all_tiles end_before_cut end_at_cut end_after_cut first_pre_empty first_tail first_post_limit first_ray first_post_empty first_peel first_comp no_native_gate_by_cut time_through_cut_or_new_stop_ns total_job_self_ns first_at_sum first_offset_sum peel_beforecut comp_beforecut ray_beforecut first_before_cut_strict first_at_cut base_to_cut_gens'.split()
++rs=r'''
++struct RWCollectorV5 {
++    std::atomic<unsigned long long> a[2][N_COUNT]{};
++    ~RWCollectorV5(){const char* const names[]={N_NAMES};for(int i=0;i<2;i++){
++        std::fprintf(stderr,"GOLX_REWINDS_CPU origin=%s",i==0?"B128":"B256");for(unsigned k=0;k<N_COUNT;k++)std::fprintf(stderr," %s=%llu",names[k],a[i][k].load());std::fprintf(stderr,"\n");}}
++};
++static RWCollectorV5 rw_col_v5;
++struct RWHostV5 {
++    int from,base,cut,last,first=0;unsigned long long v[N_COUNT]{};
++    using Clock=std::chrono::steady_clock;Clock::time_point start,through;bool timed=false;
++    RWHostV5(int f,int b,int c):from(f),base(b),cut(c),last(b),start(Clock::now()){
++        if(f<1||f>2||c<b)std::abort();v[0]=1;v[27]=c-b;}
++    void iteration(int now){if(!timed&&now>=cut){through=Clock::now();timed=true;}}
++    void wave(int g,int nt){last=g+4;++v[5];v[6]+=nt;
++        if(g+4<=cut){++v[1];v[2]+=nt;}else if(g<cut){++v[3];v[4]+=nt;}}
++    void gate(int k,int g){if(g>cut)return;
++        if(!first){first=k;v[9+k]=1;v[20]=g;v[21]=g-base;v[g<cut?25:26]=1;}
++        if(k==6)++v[22];if(k==7)++v[23];if(k==4)++v[24];}
++    void finish(){auto end=Clock::now();if(!timed)through=end;v[18]=std::chrono::duration_cast<std::chrono::nanoseconds>(through-start).count();
++       v[19]=std::chrono::duration_cast<std::chrono::nanoseconds>(end-start).count();v[last<cut?7:(last==cut?8:9)]=1;if(!first)v[17]=1;
++       for(unsigned k=0;k<N_COUNT;k++)rw_col_v5.a[from-1][k].fetch_add(v[k],std::memory_order_relaxed);}
++};
++thread_local RWHostV5* rw_native_v5=nullptr;
++'''.replace('N_NAMES',','.join('"'+v+'"' for v in rn)).replace('N_COUNT',str(len(rn)))
++h=one(h,'constexpr uint64_t kMask48 =',rs+'\nconstexpr uint64_t kMask48 =')
++def native(s):
++    q='const int rem_gens = cfg.max_gen - g.total_gen();'
++    s=one(s,q,'if(rw_native_v5)rw_native_v5->iteration(g.total_gen());\n            '+q)
++    # mark the EXACT actual branches, don't synthesize a look-ahead:
++    for q,k,t in [('if (rem_gens <= 0 || g.active_tiles.empty() || g.live_pop == 0) {',1,'g.total_gen()'),
++                 ('if (rem_gens < 4) {',2,'g.total_gen()'),
++                 ('if (tg >= cfg.max_gen) {',3,'tg'),
++                 ('if (tg >= g.next_ray_gen) {',4,'tg'),
++                 ('if (g.active_tiles.empty() || g.live_pop == 0 || tg >= cfg.max_gen) {',5,'tg'),
++                 ('if (g.peel_enabled && tg >= g.next_peel_gen) {',6,'tg'),
++                 ('if (force_check || (tg >= g.next_check_gen && g.is_pop_periodic())) {',7,'tg')]:
++        s=one(s,q,q+'\n                if(rw_native_v5)rw_native_v5->gate('+str(k)+','+t+');')
++    q='step4_grid24_avx2(g);\n                }'
++    s=one(s,q,q+'\n                if(rw_native_v5)rw_native_v5->wave(g.total_gen(),static_cast<int>(eval24_tids.size()));')
++    q='step1_grid24(g);'
++    s=one(s,q,q+'if(rw_native_v5)rw_native_v5->last=g.total_gen();')
++    return s
++h=section(h,'void run_stage_b_grid24_body(FastSparseGrid24& g,bool from_resident_post)', 'void run_stage_b_grid24(){run_stage_b_grid24_body',native)
++def views(s):
++    q='stage_b_grid24.load_64x64(rows, prev, h.gen, soup_idx);\n                            run_stage_b_grid24();'
++    s=one(s,q,q.replace('run_stage_b_grid24();','RWHostV5 obs(h.rw_from,h.gen,h.rw_end);if(rw_native_v5)std::abort();rw_native_v5=&obs;run_stage_b_grid24();rw_native_v5=nullptr;obs.finish();'))
++    return s
++h=section(h,'void process_gpu_view_generic(', 'void process_gpu_view(',views)
++# Keep all three writes after the last pristine-site assertion. Golden files are NEVER touched except in the caller's disposable copy.
++for p,v in ((hdr,hh),(dev,s),(host,h)):p.write_text(v)
++print('Instrumented source (uncountable as a timing binary). G1 fresh process must match pristine consensus; CPU counts per origin must equal device B1/B2_CPU64 jobs.')
+diff --git a/scripts/experiments/check_rewind_profile.py b/scripts/experiments/check_rewind_profile.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/experiments/check_rewind_profile.py
+@@ -0,0 +1,42 @@
++#!/usr/bin/env python3
++"""Unscored process isolation, full G1 and positive aggregate invariants; never publishes original records."""
++import json,os,re,subprocess,sys
++from pathlib import Path
++root,ref,obs,out=map(Path,sys.argv[1:5]);out.mkdir(parents=True,exist_ok=True)
++sys.path.insert(0,str(root.resolve()/'scripts'))
++from compare_revisions import cases
++name,cmd=next((n,c) for n,c in cases(False,out) if n.startswith('G1_'))
++assert '-n' in cmd and cmd[cmd.index('-n')+1]=='100000' and cmd[cmd.index('--max-gen')+1]=='25000'
++def run(p,prefix):
++    dest=out/(prefix+'.json');r=subprocess.run([str(p.resolve()),*cmd,'--backend','gpu','--threads','2','--json',str(dest)],capture_output=True,text=True,timeout=1800)
++    (out/(prefix+'.stdout')).write_text(r.stdout);(out/(prefix+'.stderr')).write_text(r.stderr)
++    if r.returncode: raise ValueError((prefix,r.returncode,r.stderr[-1800:]))
++    fields=dict(re.findall(r'\b(\w+)=(\S+)',r.stdout.splitlines()[0])); assert fields['backend']=='gpu' and fields['threads']=='2'
++    obj=json.loads(dest.read_text());obj.pop('elapsed_sec');obj.pop('soups_per_sec');return obj,r.stderr
++r,_=run(ref,'untouched_v5');a,err=run(obs,'unscored_restart_observer')
++assert a==r,'result/census mismatch'
++def vals(line):return {k:int(v) for k,v in re.findall(r' ([\w]+)=(\d+)(?:$|(?= ))',line)}
++cuda=[vals(l) for l in err.splitlines() if l.startswith('GOLX_REWINDS_CUDA ')]
++host={re.search(r'origin=(\w+)',l)[1]:vals(l) for l in err.splitlines() if l.startswith('GOLX_REWINDS_CPU ')}
++assert len(cuda)==1 and sorted(host)==['B128','B256'];d=cuda[0]
++assert d['b128_jobs']>0 and d['b256_jobs']>0 and d['b256_pairs']>d['b256_jobs'] and d['b128_pairs']>d['b128_jobs']
++assert d['b256_jobs']==d['B1_B2_from_forwarded']+d['B1_B2_jobs']==d['B1_B2_from_forwarded']+d['B1_B2_replay_jobs']
++assert sum(d['B1_B2_replay_end_'+x+'_cut'] for x in ('before','at','after'))==d['B1_B2_jobs']
++assert sum(d['B1_B2_replay_first_'+x] for x in ('term','ray','peel','seek','history','rim'))+d['B1_B2_replay_no_marker']==d['B1_B2_jobs']
++assert d['B1_B2_replay_pairs']<=min(d['b256_pairs'],d['B1_B2_abandoned_pairs'])
++assert d['B1_B2_replay_tiles']<=d['b256_awake_tile_pairs'] and d['B1_B2_abandoned_tiles']<=d['b128_awake_tile_pairs']
++assert d['safe_B128_snapshot_candidates']==d['safe_B128_snapshot_at_first_peel']+d['safe_B128_snapshot_at_prehash']
++assert d['safe_B128_rewind_jobs']<=min(d['safe_B128_snapshot_candidates'],d['B1_B2_jobs'])
++# If either nonzero the hypothesized prefix is invalid. Never strip the first observer to make an endpoint pass.
++assert not d['safe_B256_finished_lt_checkpoint'] and not d['safe_B256_observer_at_or_before_checkpoint'], 'prefirstedit/prehash checkpoint violated real B256 observer'
++assert d['safe_B256_replay_prefix_pairs']==d['safe_B128_prefix_pairs']<=d['B1_B2_replay_pairs']
++assert d['B2_CPU64_jobs']==d['B2_CPU64_from_B128_rewind']+d['B2_CPU64_from_forwarded_border']
++for hh,st in [('B128','B1'),('B256','B2')]:
++    c=host[hh];assert c['jobs']==d[st+'_CPU64_jobs'] and c['base_to_cut_gens']==d[st+'_CPU64_base_to_end_gens']
++    assert c['jobs']==c['end_before_cut']+c['end_at_cut']+c['end_after_cut']
++    assert c['jobs']==c['first_before_cut_strict']+c['first_at_cut']+c['no_native_gate_by_cut']
++    assert c['jobs']==sum(c['first_'+x] for x in ('pre_empty','tail','post_limit','ray','post_empty','peel','comp'))+c['no_native_gate_by_cut']
++    assert c['all_waves']>=c['full_prefix_waves'] and c['all_tiles']>=c['full_prefix_tiles']
++agg={'reference':'89c64b01b3d4cec53833cc234fb339935a978024','official_case':name,'gpu':'verify on current allocation','threads':2,'unscored':True,'pristine_full_normalized_output_match':True,'cuda':d,'native':host}
++(out/'rewinds-counts.json').write_text(json.dumps(agg,indent=2)+'\n')
++print(json.dumps(agg),flush=True)
