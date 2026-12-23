@@ -1,0 +1,212 @@
+diff --git a/src/core/apgcode.cpp b/src/core/apgcode.cpp
+index 7a07169..f547981 100644
+--- a/src/core/apgcode.cpp
++++ b/src/core/apgcode.cpp
+@@ -6,6 +6,9 @@
+ #include <bit>
+ #include <cstring>
+ #include <limits>
++#if defined(__SSE2__) || defined(_M_X64)
++#include <emmintrin.h>
++#endif
+ 
+ #include "golx/core/bit_sim.hpp"
+ 
+@@ -102,6 +105,114 @@ void consider_strips(const uint8_t* strips, int width, int count, std::string& b
+     }
+ }
+ 
++// Both directions of a strip have the same internal gaps. Only the
++// leading gap is encoded; the trailing one is dropped. Measure all eight
++// orientations first, then expand only those tied for the shortest text.
++struct StripPlan64 {
++    const uint8_t* data;
++    uint64_t occupied[13];  // at most ceil(64 / 5) strips
++    int width, count, length[2];
++};
++
++inline uint64_t occupied_columns(const uint8_t* p, int width) {
++#if defined(__SSE2__) || defined(_M_X64)
++    uint64_t result = 0;
++    // The strip allocation has sixteen bytes of padding after its end.
++    for (int x = 0; x < width; x += 16) {
++        const auto data = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + x));
++        const int zero = _mm_movemask_epi8(_mm_cmpeq_epi8(data, _mm_setzero_si128()));
++        result |= uint64_t(static_cast<uint16_t>(~zero)) << x;
++    }
++    return result & (~uint64_t(0) >> (64 - width));
++#else
++    uint64_t result = 0;
++    for (int x = 0; x < width; ++x) result |= uint64_t(p[x] != 0) << x;
++    return result;
++#endif
++}
++
++inline int gap_length64(int n) {
++    if (n < 4) return n != 0;
++    if (n < 40) return 2;
++    return n < 43 ? 3 : 4;
++}
++
++StripPlan64 measure_strips64(const uint8_t* p, int width, int count) {
++    StripPlan64 plan{};
++    plan.data = p;
++    plan.width = width;
++    plan.count = count;
++    plan.length[0] = plan.length[1] = count - 1;  // 'z' separators
++    for (int v = 0; v < count; ++v) {
++        const uint64_t m = plan.occupied[v] = occupied_columns(p + width * v, width);
++        if (!m) continue;
++        const int lo = std::countr_zero(m), hi = 63 - std::countl_zero(m);
++        // Each occupied column costs one character. Every internal zero
++        // run costs one more; lengths 4, 40, 43 cost one extra each.
++        const uint64_t gap = (m << 1) & ~m & ((uint64_t(1) << hi) - 1);
++        const uint64_t z = ~m, z2 = z & (z >> 1), z4 = z2 & (z2 >> 2);
++        int shared = std::popcount(m) + std::popcount(gap) + std::popcount(gap & z4);
++        if (width > 40 && gap) {
++            const uint64_t z8 = z4 & (z4 >> 4), z16 = z8 & (z8 >> 8), z32 = z16 & (z16 >> 16);
++            const uint64_t z40 = z32 & (z8 >> 32), z43 = z40 & (z2 >> 40) & (z >> 42);
++            shared += std::popcount(gap & z40) + std::popcount(gap & z43);
++        }
++        plan.length[0] += shared + gap_length64(lo);
++        plan.length[1] += shared + gap_length64(width - hi - 1);
++    }
++    return plan;
++}
++
++inline char* append_gap64(char* out, int n) {
++    if (n >= 40) {
++        *out++ = 'y'; *out++ = 'z'; n -= 39;
++    }
++    if (n > 3) {
++        *out++ = 'y'; *out++ = kBase36Chars[n - 4];
++    } else if (n) {
++        *out++ = " 0wx"[n];
++    }
++    return out;
++}
++
++template <bool Reverse>
++void emit_strips64(const StripPlan64& plan, std::string& best) {
++    // No orientation needs more characters than uncompressed strips.
++    char text[13 * (64 + 1)];
++    char* out = text;
++    const uint8_t* p = plan.data;
++    for (int v = 0; v < plan.count; ++v, p += plan.width) {
++        if (v) *out++ = 'z';
++        uint64_t m = plan.occupied[v];
++        int last = Reverse ? plan.width : -1;
++        while (m) {
++            const int x = Reverse ? 63 - std::countl_zero(m) : std::countr_zero(m);
++            out = append_gap64(out, Reverse ? last - x - 1 : x - last - 1);
++            *out++ = kBase36Chars[p[x]];
++            if constexpr (Reverse) m ^= uint64_t(1) << x;
++            else m &= m - 1;
++            last = x;
++        }
++    }
++    const auto n = static_cast<size_t>(out - text);
++    if (best.empty() || std::memcmp(text, best.data(), n) < 0) best.assign(text, n);
++}
++
++std::string shortest_strips64(const uint8_t* top, const uint8_t* bottom,
++                              const uint8_t* left, const uint8_t* right,
++                              int w, int h, int nx, int ny) {
++    const StripPlan64 sets[]{measure_strips64(top, w, ny), measure_strips64(bottom, w, ny),
++                             measure_strips64(left, h, nx), measure_strips64(right, h, nx)};
++    int best_size = 13 * (64 + 1);
++    for (const auto& s : sets) best_size = std::min({best_size, s.length[0], s.length[1]});
++    std::string best;
++    for (const auto& s : sets) {
++        if (s.length[0] == best_size) emit_strips64<false>(s, best);
++        if (s.length[1] == best_size) emit_strips64<true>(s, best);
++    }
++    return best;
++}
++
+ // Most isolated components fit in one tile. Cache both coordinate
+ // contributions, independent of the rule and of the allowed transforms.
+ struct CoordinateHashes {
+@@ -305,10 +416,10 @@ std::string encode_wechsler(const Pattern2D& pat, const RuleSymmetry& sym) {
+     const int w = static_cast<int>(width), h = static_cast<int>(height);
+     const int nx = (w + 4) / 5, ny = (h + 4) / 5;
+     const int size = 2 * (w * ny + h * nx);
+-    uint8_t small[4 * 64 * 13];
++    uint8_t small[4 * 64 * 13 + 16];
+     std::vector<uint8_t> large;
+-    if (size > int(sizeof(small))) large.resize(size);
+-    else std::memset(small, 0, size);
++    if (size + 16 > int(sizeof(small))) large.resize(size + 16);
++    else std::memset(small, 0, size + 16);
+     uint8_t* const top = large.empty() ? small : large.data();
+     uint8_t* const bottom = top + w * ny;
+     uint8_t* const left = bottom + w * ny;
+@@ -323,6 +434,9 @@ std::string encode_wechsler(const Pattern2D& pat, const RuleSymmetry& sym) {
+     }
+ 
+     const uint8_t mask = allowed_d8_mask(sym);
++    if (w <= 64 && h <= 64 && mask == 0xff) {
++        return shortest_strips64(top, bottom, left, right, w, h, nx, ny);
++    }
+     std::string best = "#";
+     if (mask & (1u << 0)) consider_strips<false>(top, w, ny, best);
+     if (mask & (1u << 1)) consider_strips<true>(top, w, ny, best);
+diff --git a/tests/test_wechsler_shortlex.cpp b/tests/test_wechsler_shortlex.cpp
+new file mode 100644
+index 0000000..20df47b
+--- /dev/null
++++ b/tests/test_wechsler_shortlex.cpp
+@@ -0,0 +1,53 @@
++// Build eight spatial transforms independently. The identity-only encoder
++// remains the general scalar implementation, including its long-gap rules.
++#include "golx/core/apgcode.hpp"
++
++#include <algorithm>
++#include <cstdio>
++#include <random>
++#include <string>
++
++using namespace golx;
++
++bool agrees(const Pattern2D& pattern) {
++    RuleSymmetry identity{}, dihedral{};
++    dihedral.is_isotropic = true;
++    const auto got = encode_wechsler(pattern, dihedral);
++    std::string best;
++    for (int t = 0; t < 8; ++t) {
++        Pattern2D p;
++        for (auto [x, y] : pattern.cells) {
++            if (t & 4) std::swap(x, y);
++            if (t & 2) x = -x;
++            if (t & 1) y = -y;
++            p.cells.emplace_back(x, y);
++        }
++        auto s = encode_wechsler(p, identity);
++        if (best.empty() || s.size() < best.size() || (s.size() == best.size() && s < best)) best = s;
++    }
++    if (best == got) return true;
++    std::fprintf(stderr, "shortlex expected %s, got %s\n", best.c_str(), got.c_str());
++    return false;
++}
++
++int main() {
++    for (int width = 1; width <= 64; ++width) {
++        for (int y : {0, 1, 4, 5, 16, 63}) {
++            Pattern2D p;
++            p.cells = {{-3, 0}, {width - 4, y}, {width - 4, y}};
++            if (!agrees(p)) return 1;
++            p.cells.emplace_back(width - 4, 0);
++            if (!agrees(p)) return 1;
++        }
++    }
++    std::mt19937 rng(5387);
++    for (int i = 0; i < 600; ++i) {
++        const int w = 1 + rng() % 64, h = 1 + rng() % 64;
++        const int denominator = 1 + rng() % 41;
++        Pattern2D p;
++        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
++            if (rng() % denominator == 0) p.cells.emplace_back(x - 30, y + 4);
++        }
++        if (!agrees(p)) return 1;
++    }
++}
