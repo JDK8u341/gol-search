@@ -1,0 +1,318 @@
+diff --git a/src/cuda/resident24/onchip24.cuh b/src/cuda/resident24/onchip24.cuh
+index 58b5969..60b47ec 100644
+--- a/src/cuda/resident24/onchip24.cuh
++++ b/src/cuda/resident24/onchip24.cuh
+@@ -129,10 +129,19 @@ __device__ __forceinline__ void scommit(Onchip&s,Tile*data,int i,const Transitio
+         if(j>=0){auto&b=s.meta[j];b.dirty|=u8(1u<<(7-d));if(!b.queued&&(b.pop||(wm&(1u<<d))))smark(s,j,true);}
+         else if(wm&(1u<<d)){j=sget(s,data,a.x+dx(d),a.y+dy(d));if(s.overflow)return;smark(s,j,true);}}
+ }
+-__device__ __forceinline__ void sfused(Tile&a,SMeta&m,Transition&o,int l,bool paired){
+-    u32 a0=a.row[l],b=warp_step(a0,l),c=warp_step(b,l),d=warp_step(c,l),e=warp_step(d,l);
++#include "rect24.cuh"
++template<int Mode=0> __device__ __forceinline__ void sfused(Tile&a,SMeta&m,Transition&o,int l,bool paired,RectCache*r=nullptr,int ei=0,int id=0){
+     bool inside=l>=4&&l<28;u32 mask=inside?Core:0,prev=inside?a.prev[l-4]:0;
++    u32 a0=a.row[l],b,c,d,e;
++    if constexpr(Mode==2){rect_phases(*r,m,id,l,a0,prev,b,c,d,e);}
++    else {b=warp_step(a0,l);c=warp_step(b,l);d=warp_step(c,l);e=warp_step(d,l);}
+     u32 d1=(b^prev)&mask,d2=(c^a0)&mask,d3=(d^b)&mask,d4=(e^c)&mask;u32 z=d1|d2|d3|d4;
++    if constexpr(Mode==1){
++        u32 xs=d4>>4,ys=__ballot_sync(full,d4!=0)>>4;
++        #pragma unroll
++        for(int i=16;i;i>>=1)xs|=__shfl_down_sync(full,xs,i);
++        if(!l)r->seed[ei]=!xs?-1:((__ffs(xs)-1)|((31-__clz(xs))<<5)|((__ffs(ys)-1)<<10)|((31-__clz(ys))<<15));
++    }
+     d&=mask;e&=mask;u32 flags=unsigned(d1!=0)|(unsigned(d2!=0)<<1)|(unsigned(d3!=0)<<2)|(unsigned(d4!=0)<<3)|(unsigned(d!=0)<<4);
+     u32 summary=rim(z,l)|(rim(e,l)<<8)|(rim(d|e,l)<<16)|(flags<<24);u32 pop=__popc(e);
+     #pragma unroll
+@@ -144,7 +153,7 @@ __device__ __forceinline__ void sfused(Tile&a,SMeta&m,Transition&o,int l,bool pa
+     if(!l){flags=summary>>24;o.pop=u16(pop);o.flags=u8(flags);o.diff_rim=u8(summary);o.cur_rim=u8(summary>>8);
+         if(changed){m.prev_nz=bool(flags&16u)||(paired&&pop);m.rim=u8(summary>>16);}}
+ }
+-__device__ __forceinline__ void swave(Onchip&s,Tile*data,bool filtered_wake){
++template<int Mode=0> __device__ __forceinline__ void swave(Onchip&s,Tile*data,bool filtered_wake,RectCache*r=nullptr){
+     int tid=threadIdx.x,warp=tid>>5,lane=tid&31,stride=blockDim.x>>5;
+     wake_prefix(s,data,filtered_wake);
+     __syncthreads();if(s.overflow)return;
+@@ -168,7 +177,7 @@ __device__ __forceinline__ void swave(Onchip&s,Tile*data,bool filtered_wake){
+     }
+     if(!tid)for(int j=0;j<s.na;++j)if(s.eligible[j])s.ev[s.ne++]=s.q[s.side][j];
+     __syncthreads();
+-    for(int j=warp;j<s.ne;j+=stride){int id=s.ev[j];sfused(data[id],s.meta[id],s.delta[j],lane,j<(s.ne&~1));}
++    for(int j=warp;j<s.ne;j+=stride){int id=s.ev[j];sfused<Mode>(data[id],s.meta[id],s.delta[j],lane,j<(s.ne&~1),r,j,id);}
+     __syncthreads();
+     if(!tid){u8 f=0;for(int j=0;j<s.ne&&!s.overflow;j+=2){int i=s.ev[j],k=j+1<s.ne?int(s.ev[j+1]):-1;
+         auto&a=s.delta[j];u8 m=swm(s,i,a),n=k<0?0:swm(s,k,s.delta[j+1]);f|=a.flags;scommit(s,data,i,a,m);
+@@ -317,8 +326,10 @@ template<bool Order> __device__ __forceinline__ void plane_wave(Onchip&s,Tile*t,
+             else if(b2&&!b3)s.last_odd=true;else if(b3&&!b4)s.last_odd=false;s.last_b4=b4;}
+         s.na=s.nn;s.side^=1;}
+ }
+-template<bool Plane=false,bool Order=false,class E,class P> __device__ __forceinline__ void onchip_span(State<cap>&g,E&e,int bound,P*out,Work*w=nullptr,bool filtered_wake=false){
++template<bool Plane=false,bool Order=false,bool Dense=false,class E,class P> __device__ __forceinline__ void onchip_span(State<cap>&g,E&e,int bound,P*out,Work*w=nullptr,bool filtered_wake=false,unsigned long long*rstats=nullptr){
+     __shared__ Onchip s;const int tid=threadIdx.x;
++    RectCache*rv=nullptr;
++    if constexpr(Dense){static_assert(!Plane&&!Order);__shared__ RectCache rc;rv=&rc;if(!tid){rc.mode=0;rc.hits=rc.epochs=rc.miss=rc.guard=0;}}
+     if(!tid){s.nt=g.nt;s.na=g.na;s.ne=s.nn=s.rounds=s.side=0;s.live=g.live;s.overflow=g.overflow;
+         s.last_odd=g.last_odd;s.last_b4=g.last_b4;s.c=e.c;s.count=e.ntracks;s.after=false;s.why=Gate::run;}
+     for(int i=tid;i<hash_slots;i+=blockDim.x)s.index[i]=0;
+@@ -331,15 +342,22 @@ template<bool Plane=false,bool Order=false,class E,class P> __device__ __forcein
+         s.why=s.count>track_cap?Gate::capacity:pre(view24<Plane>(s,g.t,w),s.c);}
+     __syncthreads();
+     while(s.why==Gate::run&&s.rounds<bound){
+-        if constexpr(Order){__shared__ MarkSort mark;plane_wave<true>(s,g.t,w,&mark,filtered_wake);}
++        if constexpr(Dense){
++            int oldmode=rv->mode;__syncthreads();
++            if(oldmode==1)rect_load(*rv,s,g.t);
++            bool ready=rv->mode==2;__syncthreads();bool use=ready&&rect_evolve(*rv);
++            if(use)swave<2>(s,g.t,filtered_wake,rv);
++            else {swave<1>(s,g.t,filtered_wake,rv);if(!tid)rv->mode=1;}
++        }else if constexpr(Order){__shared__ MarkSort mark;plane_wave<true>(s,g.t,w,&mark,filtered_wake);}
+         else if constexpr(Plane)plane_wave<false>(s,g.t,w,nullptr,filtered_wake);else swave(s,g.t,filtered_wake);
+         if(!tid){if(s.overflow)s.why=Gate::capacity;else{++s.rounds;s.c.at+=4;s.c.hist[s.c.count++&31]=s.live;
+             auto cv=view24<Plane>(s,g.t,w);s.why=post(cv,s.c,s.tracks,s.count);
+             if(s.why==Gate::possible_peel&&s.c.device_peel){OnchipErase erase{s,g.t};
+-                if(device_peel(cv,s.c,s.tracks,s.count,track_cap,erase))s.why=Gate::run;}
++                if(device_peel(cv,s.c,s.tracks,s.count,track_cap,erase)){s.why=Gate::run;if constexpr(Dense)rv->mode=0;}}
+             if(s.why!=Gate::run)s.after=true;else if(s.rounds<bound)s.why=pre(view24<Plane>(s,g.t,w),s.c);}}
+         __syncthreads();
+     }
++    if constexpr(Dense){if(!tid&&rstats){atomicAdd(rstats+0,(unsigned long long)rv->hits);atomicAdd(rstats+1,(unsigned long long)rv->epochs);atomicAdd(rstats+2,(unsigned long long)rv->miss);atomicAdd(rstats+3,(unsigned long long)rv->guard);}}
+     if(!tid){out->rounds=s.rounds;out->why=s.why;out->post=s.after;g.overflow=s.overflow;g.nt=s.nt;g.na=s.na;g.nn=s.nn;g.ne=s.ne;
+         g.live=s.live;g.last_b4=s.last_b4;g.last_odd=s.last_odd;e.c=s.c;
+         for(int j=e.ntracks;j<s.count&&j<track_cap;++j)e.tracks[j]=s.tracks[j];e.ntracks=s.count;}
+diff --git a/src/cuda/resident24/pool24.cu b/src/cuda/resident24/pool24.cu
+index 6ebae47..114b1ad 100644
+--- a/src/cuda/resident24/pool24.cu
++++ b/src/cuda/resident24/pool24.cu
+@@ -26,6 +26,9 @@ __global__ void wire_load(BatchState* state,BatchState* before,Execution*exec,co
+ template<bool Plane,bool Order=false> __global__ void wire_run(BatchState*s,Work*w,Execution*e,const Wire*h,int limit,Pause*p,bool filtered){
+     int i=blockIdx.x,slot=h[i].slot;onchip_span<Plane,Order>(s[slot],e[slot],limit,p+i,w+slot,filtered);
+ }
++__global__ void wire_run_rect(BatchState*s,Work*w,Execution*e,const Wire*h,int limit,Pause*p,bool filtered,unsigned long long*c){
++    int i=blockIdx.x,slot=h[i].slot;onchip_span<false,false,true>(s[slot],e[slot],limit,p+i,w+slot,filtered,c);
++}
+ __global__ void wire_pack(const BatchState* state,const BatchState* before,const Execution* e,Wire*h,const Pause*pa,u32*chunks){
+     int i=blockIdx.x,tid=threadIdx.x;Wire&z=h[i];const int slot=z.slot;const auto&g=state[slot];const auto&old=before[slot];const auto&p=pa[i];
+     if(p.why==Gate::capacity||g.overflow){if(!tid){z.why=Gate::capacity;z.nwords=0;z.rounds=0;z.post=false;}return;}
+@@ -53,15 +56,16 @@ __global__ void wire_gather(const Wire*h,const u32*chunks,u32*linear){
+     for(int j=threadIdx.x;j<n;j+=blockDim.x)linear[start+j]=chunks[i*maxwords+j];
+ }
+ struct Pool {
+-    int slots;bool bad=false,stats=false,planes=false,order=false,filtered_wake=false;cudaStream_t stream=nullptr;cudaEvent_t ka=nullptr,kb=nullptr,ready=nullptr;
++    unsigned long long*rcounts=nullptr;bool rect=false;int slots;bool bad=false,stats=false,planes=false,order=false,filtered_wake=false;cudaStream_t stream=nullptr;cudaEvent_t ka=nullptr,kb=nullptr,ready=nullptr;
+     BatchState*s=nullptr,*before=nullptr,*mir=nullptr;Work*w=nullptr;Execution*e=nullptr;Wire*h=nullptr,*hh=nullptr;
+     Pause*p=nullptr;u32 *din=nullptr,*dout=nullptr,*chunks=nullptr,*hostin=nullptr,*hostout=nullptr;
+     unsigned long long calls=0,jobs=0,fails=0,rounds=0,h2d=0,d2h=0,assist_checks=0,assist_units=0,added_tracks=0;double kt=0,ct=0;
+-    Pool(int n):slots(n){const char*mode=std::getenv("GOLX_GPU_RESIDENT24_PLANES");planes=mode&&std::atoi(mode)>0;const char*om=std::getenv("GOLX_GPU_RESIDENT24_ORDER");order=om&&std::atoi(om)>0;const char*fw=std::getenv("GOLX_GPU_RESIDENT24_WAKE");filtered_wake=fw&&std::atoi(fw)>0;}
++    Pool(int n):slots(n){const char*re=std::getenv("GOLX_GPU_RESIDENT24_RECT");rect=re&&std::atoi(re)>0;const char*mode=std::getenv("GOLX_GPU_RESIDENT24_PLANES");planes=mode&&std::atoi(mode)>0;const char*om=std::getenv("GOLX_GPU_RESIDENT24_ORDER");order=om&&std::atoi(om)>0;const char*fw=std::getenv("GOLX_GPU_RESIDENT24_WAKE");filtered_wake=fw&&std::atoi(fw)>0;}
+     ~Pool(){if(stats&&calls)std::fprintf(stderr,"GOLX_R24_BATCH groups=%llu jobs=%llu accepted_waves=%llu capacity=%llu H2D=%llu D2H=%llu evolve_ms=%.3f driver_ms=%.3f\n",calls,jobs,rounds,fails,h2d,d2h,kt,ct);
+       if(stats&&added_tracks)std::fprintf(stderr,"GOLX_R24_EDITS full_two_phase_tracks=%llu\n",added_tracks);
+       if(stats&&assist_checks)std::fprintf(stderr,"GOLX_R24_ASSIST GPU_wait_checks=%llu useful_quanta=%llu\n",assist_checks,assist_units);
+       if(stream)cudaStreamSynchronize(stream);if(ready)cudaEventDestroy(ready);if(ka)cudaEventDestroy(ka);if(kb)cudaEventDestroy(kb);
++      if(rcounts){unsigned long long a[4]{};if(cudaMemcpy(a,rcounts,sizeof(a),cudaMemcpyDeviceToHost)==cudaSuccess)std::fprintf(stderr,"GOLX_R24_RECT dense_waves=%llu epochs=%llu geometry_fallback=%llu edge_fallback=%llu\n",a[0],a[1],a[2],a[3]);cudaFree(rcounts);}
+       cudaFree(s);cudaFree(before);cudaFree(w);cudaFree(e);cudaFree(h);cudaFree(p);cudaFree(din);cudaFree(dout);cudaFree(chunks);
+       cudaFreeHost(hh);cudaFreeHost(hostin);cudaFreeHost(hostout);if(stream)cudaStreamDestroy(stream);delete[]mir;}
+     bool ck(cudaError_t err){if(err!=cudaSuccess){if(!bad&&stats)std::fprintf(stderr,"GOLX_R24_BATCH fallback: %s\n",cudaGetErrorString(err));bad=true;}return !bad;}
+@@ -71,6 +75,7 @@ struct Pool {
+       if(!ck(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking)))return false;
+       if(stats&&(!ck(cudaEventCreate(&ka))||!ck(cudaEventCreate(&kb))))return false;
+       mir=new(std::nothrow) BatchState[slots];const size_t heap=size_t(maxwords)*slots;
++      if(rect&&stats&&(!dev(&rcounts,4)||!ck(cudaMemsetAsync(rcounts,0,4*sizeof(*rcounts),stream))))return false;
+       return mir&&dev(&s,slots)&&dev(&before,slots)&&dev(&w,slots)&&dev(&e,slots)&&dev(&h,slots)&&dev(&p,slots)&&dev(&din,heap)&&dev(&dout,heap)&&dev(&chunks,heap)&&pinned(&hh,slots)&&pinned(&hostin,heap)&&pinned(&hostout,heap);}
+     bool wait_header(R24NativeProgress progress,void*cookie){
+       if(!progress)return ck(cudaStreamSynchronize(stream));
+@@ -95,7 +100,8 @@ struct Pool {
+       if(!ck(cudaMemcpyAsync(h,hh,n*sizeof(Wire),cudaMemcpyHostToDevice,stream))||!ck(cudaMemcpyAsync(din,hostin,total*4,cudaMemcpyHostToDevice,stream)))return false;
+       wire_load<<<n,Block24,0,stream>>>(s,before,e,h,din);if(!ck(cudaGetLastError()))return false;
+       if(stats&&!ck(cudaEventRecord(ka,stream)))return false;
+-      if(order)wire_run<true,true><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p,filtered_wake);
++      if(rect)wire_run_rect<<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p,filtered_wake,rcounts);
++      else if(order)wire_run<true,true><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p,filtered_wake);
+       else if(planes)wire_run<true><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p,filtered_wake);
+       else wire_run<false><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p,filtered_wake);if(!ck(cudaGetLastError()))return false;
+       if(stats&&!ck(cudaEventRecord(kb,stream)))return false;
+diff --git a/src/cuda/resident24/rect24.cuh b/src/cuda/resident24/rect24.cuh
+new file mode 100644
+index 0000000..42cc606
+--- /dev/null
++++ b/src/cuda/resident24/rect24.cuh
+@@ -0,0 +1,91 @@
++// Contained arbitrary dynamics over an exact two-phase background. A normal
++// wave seeds its t - (t-2) defects. F is local and commutes with translation,
++// hence F(cur) differs from prev only within one cell of these defects and
++// F(prev)=cur after that ordinary wave. Outside separated windows the original
++// two phases stay exact until an inner guard differs; discard that entire
++// four-generation trial before touching any native tile, queue, counter or timer.
++#pragma once
++constexpr int rect_words=512,rect_groups=24,rect_margin=8;
++struct RBox {int x,y,xe,ye,st,off;};
++struct RectCache{
++    RBox b[rect_groups]; int seed[workcap]; u32 tile_masks[cap];u16 map[rect_words];
++    u32 base[2][rect_words], ph[4][rect_words];
++    int mode,n,nword,indexed,started;unsigned hits,epochs,miss,guard;
++};
++__device__ __forceinline__ bool rbox_near(const RBox&a,const RBox&b){
++    return a.x<=b.xe+2&&b.x<=a.xe+2&&a.y<=b.ye+2&&b.y<=a.ye+2;
++}
++__device__ __forceinline__ u32 rlow(int n){return n>=32?~u32(0):(u32(1)<<n)-1;}
++__device__ __forceinline__ u32 rmask(const RectCache&r,const SMeta&m){
++    const int64_t x=24ll*m.x,y=24ll*m.y;u32 bits=0;
++    for(int k=0;k<r.n;k++){const auto&b=r.b[k];if(x<=b.xe&&x+23>=b.x&&y<=b.ye&&y+23>=b.y)bits|=1u<<k;}return bits;
++}
++__device__ __forceinline__ void rect_layout(RectCache&r,const Onchip&s){
++    r.n=r.nword=0;r.started=0;r.indexed=s.nt;
++    for(int i=0;i<s.ne;i++){int a=r.seed[i];if(a<0)continue;const auto&m=s.meta[s.ev[i]];
++        // Reject extremes rather than narrowing unbounded checked coordinates.
++        if(m.x<-10000000||m.x>10000000||m.y<-10000000||m.y>10000000){r.mode=0;return;}
++        RBox q{24*m.x+(a&31)-rect_margin,24*m.y+((a>>10)&31)-rect_margin,
++               24*m.x+((a>>5)&31)+rect_margin,24*m.y+((a>>15)&31)+rect_margin,0,0};
++        int k=0;while(k<r.n){if(rbox_near(q,r.b[k])){q.x=min(q.x,r.b[k].x);q.xe=max(q.xe,r.b[k].xe);
++            q.y=min(q.y,r.b[k].y);q.ye=max(q.ye,r.b[k].ye);r.b[k]=r.b[--r.n];k=0;}else ++k;}
++        if(r.n==rect_groups){r.mode=0;return;}r.b[r.n++]=q;
++    }
++    for(int k=0;k<r.n;k++){auto&b=r.b[k];int w=b.xe-b.x+1,h=b.ye-b.y+1;
++        if(w>128||h>128){r.mode=0;return;}b.st=(w+31)>>5;b.off=r.nword;r.nword+=b.st*h;
++        if(r.nword>rect_words){r.mode=0;return;}}
++    r.mode=2;++r.epochs;
++}
++__device__ __forceinline__ void rfetch(const Onchip&s,const Tile*t,int x,int y,int w,u32&v,u32&p){
++    int xx=x,rem=w,at=0;v=p=0;const int ty=(y>=0?y:y-23)/24,ly=y-24*ty;
++    while(rem){const int tx=(xx>=0?xx:xx-23)/24,off=xx-24*tx,id=sfind(s,tx,ty),take=min(rem,24-off);
++        if(id>=0){u32 m=rlow(take);v|=((t[id].row[4+ly]>>(off+4))&m)<<at;
++            p|=((t[id].prev[ly]>>(off+4))&m)<<at;}xx+=take;at+=take;rem-=take;}
++}
++__device__ __forceinline__ void rect_load(RectCache&r,const Onchip&s,const Tile*t){
++    if(!threadIdx.x){rect_layout(r,s);if(!r.mode)++r.miss;}__syncthreads();if(r.mode!=2)return;
++    for(int i=threadIdx.x;i<s.nt;i+=blockDim.x)r.tile_masks[i]=rmask(r,s.meta[i]);
++    for(int q=threadIdx.x;q<r.nword;q+=blockDim.x){int k=0;while(k+1<r.n&&q>=r.b[k+1].off)++k;auto&b=r.b[k];
++        int row=(q-b.off)/b.st,seg=(q-b.off)%b.st;r.map[q]=u16((k<<9)|(row<<2)|seg);
++        rfetch(s,t,b.x+32*seg,b.y+row,min(32,b.xe-b.x+1-seg*32),r.base[0][q],r.base[1][q]);}
++    __syncthreads();
++}
++__device__ __forceinline__ void hrs(const u32*src,int q,int stride,u32&p,u32&v){
++    u32 n=src[q-stride],c=src[q],s=src[q+stride];p=n^c^s;v=(n&c)|(n&s)|(c&s);
++}
++__device__ __forceinline__ bool rect_evolve(RectCache&r){
++    bool failed=false;
++    for(int stage=1;stage<=4;stage++){
++        const u32*src=stage==1?(r.started?r.ph[3]:r.base[0]):r.ph[stage-2];auto*dst=r.ph[stage-1];
++        for(int q=threadIdx.x;q<r.nword;q+=blockDim.x){int z=r.map[q],k=z>>9,y=(z>>2)&127,j=z&3;const auto&b=r.b[k];
++            int h=b.ye-b.y+1,w=b.xe-b.x+1,mw=min(32,w-j*32);u32 mask=rlow(mw),base=r.base[stage&1][q];
++            if(y==0||y==h-1){dst[q]=base;continue;}
++            u32 p,a,pl=0,al=0,pr=0,ar=0;hrs(src,q,b.st,p,a);if(j)hrs(src,q-1,b.st,pl,al);if(j+1<b.st)hrs(src,q+1,b.st,pr,ar);
++            u32 l=(p<<1)|(pl>>31),rr=(p>>1)|(pr<<31),x=l^p^rr,y2=(l&p)|(l&rr)|(p&rr);
++            l=(a<<1)|(al>>31);rr=(a>>1)|(ar<<31);u32 zz=l^a^rr,v=(l&a)|(l&rr)|(a&rr);
++            u32 next=(x&~v&(zz^y2))|(~x&src[q]&((~v&zz&y2)|(v&~(zz|y2))));
++            u32 edge=(!j?1u:0)|(j==b.st-1?(1u<<(mw-1)):0);
++            u32 guard=(!j?2u:0);int gx=w-2-j*32;if(gx>=0&&gx<32)guard|=1u<<gx;
++            if(y==1||y==h-2)guard=mask;
++            next=((next&~edge)|(base&edge))&mask;dst[q]=next;failed|=bool((next^base)&guard);
++        }
++        __syncthreads();
++    }
++    const bool ok=!__syncthreads_or(int(failed));
++    if(!threadIdx.x){r.started=1;if(ok)++r.hits;else{r.mode=0;++r.guard;}}
++    __syncthreads();return ok;
++}
++__device__ __forceinline__ u32 rslice(const u32*data,int idx,int sh,int n){
++    u32 v=data[idx]>>sh;if(sh+n>32)v|=data[idx+1]<<(32-sh);return v&rlow(n);
++}
++__device__ __forceinline__ void rect_phases(const RectCache&r,const SMeta&m,int id,int l,u32 old,u32 prev,u32&b,u32&c,u32&d,u32&e){
++    b=d=prev;c=e=old&Core;if(l<4||l>27)return;
++    u32 parts=id<r.indexed?r.tile_masks[id]:rmask(r,m);if(!parts)return;
++    int x=int(24ll*m.x),y=int(24ll*m.y)+l-4;
++    while(parts){int k=__ffs(parts)-1;parts&=parts-1;const auto&g=r.b[k];if(y<g.y||y>g.ye)continue;
++        int a=max(x,g.x),z=min(x+23,g.xe),n=z-a+1;if(n<=0)continue;
++        int xx=a-g.x,sh=xx&31,at=a-x+4,idx=g.off+(y-g.y)*g.st+(xx>>5);u32 mask=rlow(n)<<at;
++        b=(b&~mask)|(rslice(r.ph[0],idx,sh,n)<<at);c=(c&~mask)|(rslice(r.ph[1],idx,sh,n)<<at);
++        d=(d&~mask)|(rslice(r.ph[2],idx,sh,n)<<at);e=(e&~mask)|(rslice(r.ph[3],idx,sh,n)<<at);
++    }
++}
+diff --git a/tests/resident24_batch/check_batch.py b/tests/resident24_batch/check_batch.py
+index b3bc5fe..b752f90 100644
+--- a/tests/resident24_batch/check_batch.py
++++ b/tests/resident24_batch/check_batch.py
+@@ -38,6 +38,9 @@ for sample in ['0','1']:
+        assert ref==r.stdout,(level,fail,sample)
+        assert ('R24_MOCK calls=' if '--mock' in sys.argv else 'GOLX_R24_BATCH groups=') in r.stderr,'all CPU'
+        assert 'fallback:' not in r.stderr
++       if '--device' in sys.argv and os.getenv('GOLX_GPU_RESIDENT24_RECT','0')=='1' and level=='32' and fail=='0':
++           hits=sum(map(int,re.findall(r'GOLX_R24_RECT dense_waves=(\d+)',r.stderr)))
++           assert hits>0,'dense candidate never actually committed a physical wave'
+        if fail=='cap50':assert ('R24_DEVICE_CAP refused=' in r.stderr) if '--device' in sys.argv else int(re.search(r'cap=(\d+)',r.stderr)[1])>0
+        if fail=='lost3':assert 'R24_DEVICE_LOST acquired=' in r.stderr
+     if '--assist' in sys.argv and level=='32' and fail=='0':assert 'GOLX_R24_SPARE quanta=' in r.stderr,'no true native progress'
+diff --git a/tests/resident24_batch/check_onchip.py b/tests/resident24_batch/check_onchip.py
+index ade94aa..4735b83 100644
+--- a/tests/resident24_batch/check_onchip.py
++++ b/tests/resident24_batch/check_onchip.py
+@@ -9,10 +9,11 @@ cand=Path(sys.argv[1]).resolve();tree=Path(sys.argv[2]).resolve();parent=Path(sy
+ out.mkdir(exist_ok=True,parents=True);src=out/'src';src.mkdir(exist_ok=True);nvcc=sys.argv[6] if len(sys.argv)>6 else 'nvcc';compile_only='--compile-only' in sys.argv[7:]
+ for f in ('check_actual_gpu.py','replay.cpp'):shutil.copyfile(parent/f,src/f)
+ for f in ('device_wave_compare.cu','test_resident.cu'):
+-    txt=(parent/f).read_text();assert '#include "resident_wave.cu"' in txt;(src/f).write_text(txt.replace('#include "resident_wave.cu"','#include "oracle_onchip.cuh"'))
+-for f in ('state24.hpp','resident_wave.cuh','control24.hpp','order24.hpp','onchip24.cuh'):
++    txt=((Path(__file__).with_name('device_rect_compare.cu') if '--rect' in sys.argv and f=='device_wave_compare.cu' else parent/f)).read_text();assert '#include "resident_wave.cu"' in txt;(src/f).write_text(txt.replace('#include "resident_wave.cu"','#include "oracle_onchip.cuh"'))
++for f in ('state24.hpp','resident_wave.cuh','control24.hpp','order24.hpp','rect24.cuh','onchip24.cuh'):
+     shutil.copyfile(cand/'src/cuda/resident24'/f,src/f)
+ oracle=Path(__file__).with_name('oracle_onchip.cuh').read_text()
++if '--rect' in sys.argv:oracle=oracle.replace('Work*,int n','Work*w,int n').replace('onchip_span(states[i],ex,bound,&stop);','onchip_span<false,false,true>(states[i],ex,bound,&stop,w+i);')
+ if '--planes' in sys.argv or '--order' in sys.argv:
+     oracle=oracle.replace('Work*,int n','Work*w,int n').replace('onchip_span(states[i],ex,bound,&stop);','onchip_span<true>(states[i],ex,bound,&stop,w+i);')
+     if '--order' in sys.argv:oracle=oracle.replace('onchip_span<true>', 'onchip_span<true,true>')
+diff --git a/tests/resident24_batch/device_rect_compare.cu b/tests/resident24_batch/device_rect_compare.cu
+new file mode 100644
+index 0000000..31f0a46
+--- /dev/null
++++ b/tests/resident24_batch/device_rect_compare.cu
+@@ -0,0 +1,51 @@
++#include "resident_wave.cu"
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++#include <cstring>
++// Every endpoint is compared; begin up to seven *genuinely contiguous* native
++// iterations earlier so that selecting Mode=RECT actually exercises >1 wave.
++// Refuse to stitch across even a one-bit edit, reordering, or changed directory.
++namespace r24 {
++__global__ void rect_advance_bounds(State<cap>*s,Work*w,int n,const int*lim,int*done,unsigned long long*counts){
++ int i=blockIdx.x;if(i>=n)return;__shared__ OracleExec ex;__shared__ OraclePause pause;
++ if(!threadIdx.x){ex.c=Control{};ex.c.limit=ex.c.check=ex.c.force=INT_MAX;ex.ntracks=0;}
++ __syncthreads();onchip_span<false,false,true>(s[i],ex,lim[i],&pause,w+i,false,counts);
++ if(!threadIdx.x)done[i]=pause.rounds;
++}
++}
++static bool compatible(const r24::State<384>&a,const r24::State<384>&b){
++ return a.nt==b.nt&&a.na==b.na&&a.live==b.live&&a.last_odd==b.last_odd&&a.last_b4==b.last_b4&&
++ !std::memcmp(a.t,b.t,a.nt*sizeof(r24::Tile))&&!std::memcmp(a.active,b.active,a.na*sizeof(r24::u16));
++}
++extern "C" int compare_wave_batch(const r24::State<r24::cap>* inputs,const r24::State<r24::cap>* expected,int n,int *capacity) {
++    using R = r24::State<r24::cap>;
++    struct Bench {R*dev=nullptr;r24::Work*work=nullptr;int* done=nullptr,*lim=nullptr;unsigned long long*rc=nullptr;std::vector<R> host=std::vector<R>(16),input=std::vector<R>(16);
++        ~Bench(){unsigned long long x[4]{};if(rc&&cudaMemcpy(x,rc,sizeof(x),cudaMemcpyDeviceToHost)==cudaSuccess){
++            std::fprintf(stderr,"GOLX_RECT_ORACLE dense_waves=%llu epochs=%llu capacity=%llu guard=%llu\n",x[0],x[1],x[2],x[3]);
++            if(!x[0])std::abort();}cudaFree(rc);cudaFree(lim);cudaFree(dev);cudaFree(work);cudaFree(done);}
++    };
++    static Bench b;
++    if(n<1||n>16)return -1;
++    auto check=[&](cudaError_t err,const char* what){if(err!=cudaSuccess){std::fprintf(stderr,"%s: %s\n",what,cudaGetErrorString(err));std::abort();}};
++    if(!b.dev){check(cudaMalloc(&b.dev,16*sizeof(R)),"states");check(cudaMalloc(&b.work,16*sizeof(r24::Work)),"scratch");check(cudaMalloc(&b.done,16*sizeof(int)),"rounds");check(cudaMalloc(&b.lim,16*sizeof(int)),"bounds");check(cudaMalloc(&b.rc,4*sizeof(unsigned long long)),"counts");check(cudaMemset(b.rc,0,4*sizeof(unsigned long long)),"count zero");}
++    int limits[16];
++    for(int i=0;i<n;i++){int k=i;while(k>0&&i-k<7&&compatible(expected[k-1],inputs[k]))--k;
++        b.input[i]=inputs[k];limits[i]=i-k+1;}
++    check(cudaMemcpy(b.dev,b.input.data(),n*sizeof(R),cudaMemcpyHostToDevice),"H2D");
++    check(cudaMemcpy(b.lim,limits,n*sizeof(int),cudaMemcpyHostToDevice),"window limits");
++    r24::rect_advance_bounds<<<n,128>>>(b.dev,b.work,n,b.lim,b.done,b.rc);check(cudaGetLastError(),"advance");
++    check(cudaMemcpy(b.host.data(),b.dev,n*sizeof(R),cudaMemcpyDeviceToHost),"D2H");int counts[16];check(cudaMemcpy(counts,b.done,n*sizeof(int),cudaMemcpyDeviceToHost),"rounds read");
++    int accepted=0;
++    for(int i=0;i<n;++i){auto&a=expected[i];auto&g=b.host[i];auto fail=[&](int t,const char* name){std::fprintf(stderr,"GPU wave i=%d tid=%d mismatched %s\n",i,t,name);std::abort();};
++        if(g.overflow){++*capacity;continue;}
++        if(g.nt!=a.nt||g.na!=a.na||g.ne!=a.ne||a.live!=g.live||g.last_odd!=a.last_odd||a.last_b4!=g.last_b4||counts[i]!=limits[i])fail(-1,"wave/phase");
++        if(std::memcmp(g.active,a.active,g.na*sizeof(*g.active)))fail(-1,"active-queue");
++        if(std::memcmp(g.eval,a.eval,g.ne*sizeof(*g.eval)))fail(-1,"eval-queue");
++        for(int j=0;j<g.nt;++j){auto&u=a.t[j];auto&v=g.t[j];if(u.x!=v.x||u.y!=v.y||u.pop!=v.pop||u.nz!=v.nz||u.dirty!=v.dirty||u.rim!=v.rim||u.active!=v.active||u.queued!=v.queued||u.prev_nz!=v.prev_nz)fail(j,"ordered tile metadata");
++            if(std::memcmp(u.nbr,v.nbr,sizeof(u.nbr)))fail(j,"8 neighbor ids");
++            if(std::memcmp(u.row,v.row,sizeof(u.row)))fail(j,"32 current+halo rows");
++            if(std::memcmp(u.prev,v.prev,sizeof(u.prev)))fail(j,"24 previous core rows");
++        }++accepted;
++    }return accepted;
++}
