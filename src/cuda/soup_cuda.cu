@@ -18,6 +18,8 @@
 #include "ash_translation.hpp"
 #include "soup_ray_slack.hpp"
 #include "period_history.hpp"
+#include "orbit_fleet64.hpp"
+#include <cstdlib>
 
 namespace golx::cuda {
 namespace {
@@ -68,6 +70,71 @@ struct alignas(16) BatchCounters {
     uint32_t ash_counts[GpuAshStripPlan::kNumShapes];
     uint32_t ship_counts[GpuShipPeelTable::kMaxClasses];
 };
+
+// A Stage-A promotion still counts as a Stage-B job. Only complete,
+// non-sampled, permanently separated catalogue fleets can be published here.
+// Every successful match covers one entire radius-two-connected component.
+__global__ void fleet64_kernel(const uint64_t* __restrict__ inputs,
+                               StageBMeta* __restrict__ meta,uint64_t base,
+                               uint64_t samples,BatchCounters* __restrict__ counts,
+                               const detail::FleetTable* __restrict__ fleet) {
+    constexpr unsigned mask=0xffffffffu;
+    const unsigned id=blockIdx.x*4u+threadIdx.x/32u;
+    if(id>=counts->n_b_in || base+meta[id].local_idx<samples)return;
+    const int lane=int(threadIdx.x&31u),warp=int(threadIdx.x>>5);
+    const uint64_t* src=inputs+size_t(id)*64u;
+    __shared__ uint64_t planes[4][64];
+    __shared__ unsigned actors[4][32];
+    uint64_t* board=planes[warp];unsigned* list=actors[warp];
+    const uint64_t u=src[lane],v=src[lane+32];
+    int population=__popcll(u)+__popcll(v);
+    for(int d=16;d;d>>=1)population+=__shfl_xor_sync(mask,population,d);
+    if(!population||population>64)return;
+    board[lane]=u;board[lane+32]=v;__syncwarp(mask);
+    auto row=[&](int y){return y>=0&&y<64?board[y]:0ull;};
+    int placed=0,covered=0;
+    #pragma unroll
+    for(int half=0;half<2;++half){
+        const int y=lane+32*half;
+        const uint64_t r=half?v:u;
+        uint64_t cand=r&~(r<<1)&~(r<<2)&~detail::fleet_widen(row(y-1)|row(y-2));
+        while(__any_sync(mask,cand!=0ull)){
+            int fi=-1,ax=0;
+            if(cand){
+                const int sx=__ffsll(static_cast<long long>(cand))-1;cand&=cand-1;
+                fi=fleet->index.match([&](int j){return detail::fleet_window(row(y+j-2),sx);});
+                if(fi>=0)ax=sx-fleet->index.anchor[fi];
+            }
+            const unsigned has=__ballot_sync(mask,fi>=0); const int n=__popc(has);
+            if(placed+n>32)return;
+            if(fi>=0){
+                const int offset=__popc(has&((1u<<lane)-1));
+                list[placed+offset]=unsigned(ax)|(unsigned(y)<<6)|(unsigned(fi)<<12);
+                covered+=fleet->items[fi].pop;
+            }
+            placed+=n;
+        }
+    }
+    __syncwarp(mask);
+    for(int d=16;d;d>>=1)covered+=__shfl_xor_sync(mask,covered,d);
+    if(covered!=population)return;
+    unsigned category=0;
+    bool ok=true;
+    if(lane<placed){
+        const unsigned a=list[lane];const auto o=fleet->items[a>>12];category=o.category;
+        for(int j=0;j<lane;++j){
+            const unsigned b=list[j];
+            if(!detail::fleet_separate(o,int(a&63),int(a>>6&63),fleet->items[b>>12],
+                                       int(b&63),int(b>>6&63))){ok=false;break;}
+        }
+    }
+    if(!__all_sync(mask,ok))return;
+    if(lane<placed){
+        if(category<GpuAshStripPlan::kNumShapes)atomicAdd(&counts->ash_counts[category],1u);
+        else atomicAdd(&counts->ship_counts[category-GpuAshStripPlan::kNumShapes],1u);
+    }
+    if(!lane){atomicAdd(&counts->empty_stage_b,1u);meta[id].gen=-1;}
+}
 
 static constexpr uint32_t kMaxPeeledShips = 24u;
 static constexpr uint32_t kMaxCandShips = 8u;
@@ -950,6 +1017,13 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
         __syncthreads();
         const uint32_t b_idx = s_work_idx;
         if (b_idx >= total_b) break;
+
+        if constexpr (Columns) {
+            if (!bypass_stage_a && d_b_in_meta[b_idx].gen < 0) {
+                __syncthreads();
+                continue;
+            }
+        }
 
         if (tid == 0u) {
             for (int w = 0; w < 4; ++w) {
@@ -3210,6 +3284,7 @@ struct PipelineWorkspace {
     bool has_host_init = false;
     bool has_b3 = false;
     uint8_t* d_prefix = nullptr;
+    detail::FleetTable* d_fleet = nullptr;
     StreamSlot slots[2]{};
 
     ~PipelineWorkspace() { destroy(); }
@@ -3249,6 +3324,8 @@ struct PipelineWorkspace {
         }
         if (d_prefix) cudaFree(d_prefix);
         d_prefix = nullptr;
+        if (d_fleet) cudaFree(d_fleet);
+        d_fleet = nullptr;
         cap_batch = 0;
         cap_b2 = 0;
         cap_b3 = 0;
@@ -3431,7 +3508,7 @@ bool launch_soup_tier(StreamSlot& sl,
                       uint32_t b2_cap,
                       bool enable_stage_b3,
                       uint32_t b3_cap,
-                      uint32_t peeled_cap) {
+                      uint32_t peeled_cap, const detail::FleetTable* fleet = nullptr) {
     const bool need_regs = (Tier == GpuRuleTier::Robdd3Lut);
     const uint32_t extra_regs = (need_regs && plan.num_regs > detail::kFastRegCount)
         ? (static_cast<uint32_t>(plan.num_regs) - detail::kFastRegCount) : 0u;
@@ -3460,6 +3537,14 @@ bool launch_soup_tier(StreamSlot& sl,
             ash_enable_mask, sl.d_counts, sl.d_a_headers, sl.d_a_payload,
             sl.d_b_in_cur, sl.d_b_in_prev, sl.d_b_in_meta);
         if (cudaGetLastError() != cudaSuccess) return false;
+    }
+
+    if constexpr (Columns) {
+        if (fleet && !bypass_stage_a && max_gen > 0) {
+            fleet64_kernel<<<(cnt+3u)/4u,128,0,sl.stream>>>(sl.d_b_in_cur,sl.d_b_in_meta,
+                base_idx,sample_count,sl.d_counts,fleet);
+            if (cudaGetLastError() != cudaSuccess) return false;
+        }
     }
 
     if (max_gen > 0) {
@@ -3791,6 +3876,13 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
     if (cudaMemcpyToSymbol(c_soup_plan, &device_plan, sizeof(device_plan)) != cudaSuccess) {
         return false;
     }
+    const char* fleet_env=std::getenv("GOLX_GPU_SOUP_FLEET");
+    const bool fleet=device_plan.use_center_columns() && fleet_env && *fleet_env=='1';
+    if (fleet) {
+        const auto table=detail::make_fleet(plan,cfg.ship_table,cfg.ash_strip.enable_mask);
+        if(!ws.d_fleet && cudaMalloc(&ws.d_fleet,sizeof(table))!=cudaSuccess) return false;
+        if(cudaMemcpy(ws.d_fleet,&table,sizeof(table),cudaMemcpyHostToDevice)!=cudaSuccess) return false;
+    }
     const auto ships = detail::make_device_ships(cfg.ship_table);
     if (cudaMemcpyToSymbol(c_soup_ships, &ships, sizeof(ships)) != cudaSuccess) {
         return false;
@@ -3828,7 +3920,7 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
                     return launch_soup_tier<GpuRuleTier::IntPatch, true>(
                         sl, plan, cnt, base_idx, cfg.sample_count, eff_stage_a_max, cfg.max_gen,
                         limit_gen, bypass_stage_a, cfg.ash_strip.enable_mask, cfg.allow_stage_b_odd_phase,
-                        cfg.enable_stage_b2_256, ws.cap_b2, want_b3, ws.cap_b3, ws.cap_peeled);
+                        cfg.enable_stage_b2_256, ws.cap_b2, want_b3, ws.cap_b3, ws.cap_peeled, fleet ? ws.d_fleet : nullptr);
                 }
                 return launch_soup_tier<GpuRuleTier::IntPatch>(
                     sl, plan, cnt, base_idx, cfg.sample_count, eff_stage_a_max, cfg.max_gen,

@@ -7,11 +7,19 @@
 #define RCTL inline
 #endif
 namespace r24 {
-struct Track {int64_t x,y;int dx,dy,at;};
+// Layout is exactly 32 bytes. Outbound records preserve both phases,
+// including the odd-plane five-by-five patch required for later reinjection.
+struct Track {
+    int64_t x=0,y=0; int at=0; u32 m25=0; int16_t dx=0,dy=0; u16 m9=0,pad=0;
+    Track()=default;
+    RCTL Track(int64_t xx,int64_t yy,int ddx,int ddy,int time,u16 mask9=0,u32 mask25=0):
+        x(xx),y(yy),at(time),m25(mask25),dx(int16_t(ddx)),dy(int16_t(ddy)),m9(mask9){}
+};
+static_assert(sizeof(Track)==32,"compact complete tracked-glider record");
 struct Control {
     int at,limit,count,ray,peel,check,force;
     int64_t hist[32];
-    bool peel_enabled,allow;
+    bool peel_enabled,allow,device_peel;
 };
 enum class Gate : unsigned char {run,terminal,possible_ray,possible_peel,component,capacity,tail};
 RCTL bool periodic(const Control&c){
@@ -65,11 +73,9 @@ template<class T> RCTL int possible_peel(const T&t,int& x,int&y,u32&m){
 // Classify only when no native edit has yet been committed at this time.
 // Original peel boxes are based on the first M9 candidate (including one
 // rejected by a later test). All subsequent tests share that first boundary.
-template<class G> RCTL bool actual_peel(const G&g,const Track*tracks,int n,int at,bool&nonempty){
-    int first=-1;Box edge{};
-    for(int ai=0;ai<g.na;++ai){
-        int id=g.active[ai];const auto&t=g.t[id];nonempty|=t.pop!=0;
-        int x=0,y=0;u32 m=0;int d=possible_peel(t,x,y,m);if(!d)continue;
+template<class G> RCTL bool peel_candidate(const G&g,int id,const Track*tracks,int n,int at,int&first,Box&edge,Track*record){
+        const auto&t=g.t[id];
+        int x=0,y=0;u32 m=0;int d=possible_peel(t,x,y,m);if(!d)return false;
         if(first<0){first=id;edge={INT64_MAX,INT64_MAX,INT64_MIN,INT64_MIN};
             for(int j=0;j<g.nt;++j){const auto&o=g.t[j];if(j==id||!o.pop)continue;
                 if(o.x<edge.x0)edge.x0=o.x;if(o.y<edge.y0)edge.y0=o.y;
@@ -80,7 +86,7 @@ template<class G> RCTL bool actual_peel(const G&g,const Track*tracks,int n,int a
         if(t.nz){u32 mask=31u<<(x+3);
             for(int yy=0;yy<24;++yy){u32 row=t.prev[yy]&Core;
                 if(row&&(yy<y-1||yy>y+3||(row&~mask))){pass=false;break;}}}
-        if(!pass)continue;
+        if(!pass)return false;
         for(int j=0;j<g.nt&&pass;++j){const auto&o=g.t[j];if(j==id||!o.pop)continue;
             Box b=whole(o);
             if(gap(gx,gy,dx,dy,b)>=8)continue;
@@ -91,16 +97,50 @@ template<class G> RCTL bool actual_peel(const G&g,const Track*tracks,int n,int a
             }
             if(gap(gx,gy,dx,dy,b)<8)pass=false;
         }
-        if(!pass)continue;
+        if(!pass)return false;
         for(int j=0;j<n&&pass;++j){const auto&p=tracks[j];int64_t k=(int64_t(at)-p.at)>>2;
             int64_t xx=gx-p.x-k*p.dx,yy=gy-p.y-k*p.dy;
             if(xx>-8&&xx<8&&yy>-8&&yy<8){pass=false;break;}
             int rx=dx-p.dx,ry=dy-p.dy;
             if((rx||ry)&&!((rx>0&&xx>5)||(rx<0&&xx<-5)||(ry>0&&yy>5)||(ry<0&&yy<-5)))pass=false;
         }
-        if(pass)return true;
-    }return false;
+        if(!pass)return false;
+        if(record){u32 odd=0;for(int ry=0;ry<5;++ry)odd|=((t.prev[y-1+ry]>>(x+3))&31u)<<(5*ry);
+            *record=Track(gx,gy,dx,dy,at,u16(m),odd);}
+        return true;
 }
+template<class G> RCTL bool actual_peel(const G&g,const Track*tracks,int n,int at,bool&nonempty){
+    int first=-1;Box edge{};
+    for(int ai=0;ai<g.na;++ai){int id=g.active[ai];nonempty|=g.t[id].pop!=0;
+        if(peel_candidate(g,id,tracks,n,at,first,edge,nullptr))return true;}
+    return false;
+}
+// A scheduled peel is an exact discrete event, not merely a test that a tile
+// resembles a glider. Only consume the event when we can finish this entire
+// native post-wave branch without a subsequent component/terminal handoff at
+// the same tick. Otherwise the native owner resumes BEFORE any mutation.
+template<class G,class Erase> RCTL bool device_peel(G&g,Control&c,Track*tracks,int&n,int cap,Erase&erase){
+    if(!c.device_peel || c.at>=c.force || (c.at>=c.check&&periodic(c)))return false;
+    bool anchor=false;int upper=0;
+    for(int j=0;j<g.na;++j){const int pop=g.t[g.active[j]].pop;upper+=pop==5;anchor|=pop!=0&&pop!=5;}
+    if(!anchor || n+upper>cap)return false;
+    const int start=n;int first=-1;Box frozen{};
+    for(int ai=0;ai<g.na;){const int id=g.active[ai];Track add{};
+        if(!peel_candidate(g,id,tracks,n,c.at,first,frozen,&add)){++ai;continue;}
+        tracks[n++]=add;erase(g,ai,id); // swap-with-last: reprocess ai, keep frozen edge.
+    }
+    if(n==start)return false;
+    c.ray=0;c.peel=c.at+32;return true;
+}
+// Independent host implementation used by differential and wire fault tests.
+template<int N> struct NativeErase {
+    RCTL void operator()(State<N>&g,int ai,int id)const{
+        auto&t=g.t[id];g.set_pop(id,0);t.active=t.queued=t.prev_nz=false;t.rim=0;t.dirty=255;
+        for(int i=0;i<32;++i)t.row[i]=0;for(int i=0;i<24;++i)t.prev[i]=0;
+        for(int d=0;d<8;++d){int v=t.nbr[d];if(v>=0)g.t[v].dirty|=u8(1u<<(7-d));}
+        g.active[ai]=g.active[--g.na];
+    }
+};
 template<class G> RCTL Gate pre(const G&g,const Control&c){
     if(g.overflow)return Gate::capacity;
     if(g.na==0||g.live==0||c.at>=c.limit)return Gate::terminal;

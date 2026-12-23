@@ -19,7 +19,7 @@ extern "C" bool r24_pool_call(void*ctx,r24::BatchArg*a,int n,int bound){
     if(pack_input(j,j.reset?nullptr:&old,w,m.in.data())<0)return false;
     const u32*of=m.in.data()+w.na+w.ntracks*trackw,*data=of+w.nt+1;
     if(w.na)for(int k=0;k<w.na;++k)g.active[k]=m.in[k];
-    std::vector<Track> tracks(w.ntracks);if(w.ntracks)memcpy(tracks.data(),m.in.data()+w.na,w.ntracks*sizeof(Track));
+    std::vector<Track> tracks(T24);int ntracks=w.ntracks;if(w.ntracks)memcpy(tracks.data(),m.in.data()+w.na,w.ntracks*sizeof(Track));
     for(int i=0;i<w.nt;++i){if(i>=prior)g.t[i]=Tile{};if(!apply(g.t[i],data+of[i],of[i+1]-of[i]))std::abort();
       if(memcmp(g.t+i,j.state->t+i,sizeof(Tile)))std::abort();}
     g.overflow=false;g.nt=w.nt;g.na=w.na;g.ne=g.nn=0;g.live=w.live;g.last_odd=w.last_odd;g.last_b4=w.last_b4;auto c=w.ctl;
@@ -27,11 +27,14 @@ extern "C" bool r24_pool_call(void*ctx,r24::BatchArg*a,int n,int bound){
     int steps=0;Gate gate=Gate::run;bool after=false;
     while(steps<bound){gate=pre(g,c);if(gate!=Gate::run)break;
       if(g.na>192||!cpu_wave(g,m.scratch.get())||g.na>192||(std::getenv("GOLX_MOCK_TILE_LIMIT")&&g.nt>std::atoi(std::getenv("GOLX_MOCK_TILE_LIMIT")))){gate=Gate::capacity;break;}
-      ++steps;c.at+=4;c.hist[c.count++&31]=g.live;gate=post(g,c,tracks.data(),tracks.size());if(gate!=Gate::run){after=true;break;}}
+      ++steps;c.at+=4;c.hist[c.count++&31]=g.live;gate=post(g,c,tracks.data(),ntracks);
+      if(gate==Gate::possible_peel&&c.device_peel){NativeErase<C24> er;
+          if(device_peel(g,c,tracks.data(),ntracks,T24,er))gate=Gate::run;}
+      if(gate!=Gate::run){after=true;break;}}
     ++m.jobs;
     if(inject>0&&m.calls%inject==0&&q==n/2)return false; // previous jobs' scratch mutated, native checkpoints untouched
     Wire o{};o.why=gate;o.rounds=steps;o.post=after;
-    if(gate!=Gate::capacity){BatchArg returned=j;returned.state=&g;returned.ctl=&c;returned.ntracks=0;
+    if(gate!=Gate::capacity){BatchArg returned=j;returned.state=&g;returned.ctl=&c;returned.tracks=tracks.data()+w.ntracks;returned.ntracks=ntracks-w.ntracks;
        if(pack_input(returned,&copy,o,m.out.data())<0)return false;m.words+=o.nwords+w.nwords+2*sizeof(Wire)/4;
        if(!accept(j,o,m.out.data()))std::abort();
        if(memcmp(g.t,j.state->t,g.nt*sizeof(Tile))||memcmp(j.state->active,g.active,g.na*sizeof(g.active[0])))std::abort();

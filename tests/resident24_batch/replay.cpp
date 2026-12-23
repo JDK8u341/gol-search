@@ -19,7 +19,16 @@ bool eval_soups_stage_a_cuda_baseline(const std::array<uint8_t,512>&,const std::
 bool screen_ash_periods_cuda(const GpuRulePlan&,int,const std::vector<const Pattern2D*>&,std::vector<uint8_t>&){return false;}
 bool eval_soups_pipeline_view_cuda(const GpuRulePlan&,const GpuSoupBatchConfig&,const GpuSoupViewCallback& cb,const GpuSoupHostSeedFn&){
     GpuSoupChunkView v{};v.n_b2_items=hs.size();v.b2_headers=hs.data();v.b2_payload=data.data();
-    v.n_peeled_ships=ships.size();v.peeled_ships=ships.data();cb(v);return true;
+    v.n_peeled_ships=ships.size();v.peeled_ships=ships.data();
+    // Optional deliberately fragmented callback schedule for slot-lifetime
+    // testing. Header-local offsets still index the same immutable payload.
+    const char* f=std::getenv("GOLX_ORACLE_VIEW_RECORDS");
+    const size_t width=f ? std::max<size_t>(1,std::atoi(f)) : hs.size();
+    for(size_t off=0;off<hs.size();off+=width){
+        v.b2_headers=hs.data()+off; v.n_b2_items=std::min(width,hs.size()-off);
+        cb(v);
+    }
+    return true;
 }
 void load(const char *file) {
     std::ifstream in(file,std::ios::binary);char magic[8];

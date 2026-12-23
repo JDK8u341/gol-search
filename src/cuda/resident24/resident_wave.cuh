@@ -3,7 +3,7 @@
 namespace r24 {
 constexpr int cap=384,workcap=192;
 constexpr unsigned full=0xffffffff;
-struct Work {u32 halo[workcap][32];u8 eligible[workcap];Update out[workcap];};
+struct Work {u32 halo[cap][32];u8 eligible[workcap];Update out[workcap];};
 __device__ __forceinline__ u32 warp_step(u32 c,int lane){u32 n=__shfl_up_sync(full,c,1),s=__shfl_down_sync(full,c,1);return life(lane?n:0,c,lane<31?s:0);}
 __device__ __forceinline__ void warp_eval(const Tile&t,Update&o,int l) {
     u32 a=t.row[l],b=warp_step(a,l),c=warp_step(b,l),d=warp_step(c,l),e=warp_step(d,l);

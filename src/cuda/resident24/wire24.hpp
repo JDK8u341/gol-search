@@ -12,7 +12,7 @@ namespace r24 {
 constexpr int C24=384, T24=96, Block24=128;
 using BatchState=State<C24>;
 struct BatchArg {int slot=0;bool reset=true;BatchState* state=nullptr;Control* ctl=nullptr;const Track* tracks=nullptr;int ntracks=0;
-                 int rounds=0; Gate why=Gate::capacity;bool post=false;};
+                 int rounds=0; Gate why=Gate::capacity;bool post=false; Track* appended=nullptr;int added=0;};
 struct Wire {int slot=0,reset=0,nt=0,na=0,ntracks=0,offset=0,nwords=0,rounds=0;
              int64_t live=0;Control ctl{};bool last_b4=false,last_odd=false,post=false; Gate why=Gate::capacity;};
 static_assert(std::is_trivially_copyable<Tile>::value&&sizeof(Tile)==272&&sizeof(Track)%4==0,"wire assumes four-byte POD tiles/tracks");
@@ -65,14 +65,16 @@ inline int pack_input(BatchArg&a,const BatchState*prior,Wire&h,u32*d){
     offsets[s.nt]=z;h.nwords=int(payload-d)+z;return h.nwords;
 }
 inline bool accept(BatchArg&a,const Wire&h,const u32*d) {
-    a.rounds=h.rounds;a.why=h.why;a.post=h.post;
+    a.rounds=h.rounds;a.why=h.why;a.post=h.post;a.added=0;
     if(h.why==Gate::capacity)return true;
     auto&s=*a.state;
-    if(h.nt<0||h.nt>C24||h.na<0||h.na>C24||h.nwords<h.na+h.nt+1||h.ntracks!=0)return false;
-    const u32*of=d+h.na,*payload=of+h.nt+1;const int lim=h.nwords-int(payload-d);
+    if(h.nt<0||h.nt>C24||h.na<0||h.na>C24||h.ntracks<0||a.ntracks+h.ntracks>T24||(h.ntracks&&!a.appended)||h.nwords<h.na+h.ntracks*trackw+h.nt+1)return false;
+    const u32*of=d+h.na+h.ntracks*trackw,*payload=of+h.nt+1;const int lim=h.nwords-int(payload-d);
     if(of[0]!=0||of[h.nt]!=(unsigned)lim)return false;
     for(int i=0;i<h.nt;++i){if(i>=s.nt)s.t[i]=Tile{};if(of[i]>of[i+1]||of[i+1]>(unsigned)lim||!apply(s.t[i],payload+of[i],of[i+1]-of[i]))return false;}
     for(int j=0;j<h.na;++j){if(d[j]>=(uint32_t)h.nt)return false;s.active[j]=u16(d[j]);}
+    if(h.ntracks)memcpy(static_cast<void*>(a.appended),d+h.na,h.ntracks*sizeof(Track));
+    a.added=h.ntracks;
     s.nt=h.nt;s.na=h.na;s.ne=s.nn=0;s.overflow=false;s.live=h.live;s.last_b4=h.last_b4;s.last_odd=h.last_odd;*a.ctl=h.ctl;
     return true;
 }

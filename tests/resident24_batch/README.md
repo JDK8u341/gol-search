@@ -63,3 +63,51 @@ and injects a per-slot result refusal, checking that independent native
 progress survives without duplicating any soup. Compare full unchanged G1
 with native baseline, resident alone, and resident plus assist. Separately
 `GOLX_RESIDENT_STATS=1` reports accepted CPU work as well as GPU work.
+
+## Local exact glider edits (optional)
+With resident24 enabled, `GOLX_GPU_RESIDENT24_PEEL=1` lets a resident soup
+commit a complete scheduled peel without a host round trip. It preserves the
+first-candidate bounding-box convention, ordered swap-removal, both phase
+masks, timer reset and the full ordered track list. No check is skipped in a
+terminal/ambiguous or component-due round; if the fixed buffer could overflow,
+the host processes the entire event untouched. Track additions are accepted
+only after successful whole-group return. Use `GOLX_RESIDENT_STATS=1` separately
+from timings to see actual device edit counts. Source-only native differential:
+`python tests/resident24_batch/check_native_peels.py TREE BUILD OUT HANDOFF.GZ`.
+Run the pooled replay with fault cases, full untouched G1 and G3 before using.
+
+## Versioned sparse row planes (optional)
+`GOLX_GPU_RESIDENT24_PLANES=1` selects the kernel that refreshes each tile's halo
+and evolves it immediately, reading each neighbor's immutable old row version.
+A version change is published only after every active warp finishes. The preceding
+odd phase is private to the tile. No physical halo or phase is discarded; every
+cached word is materialized in the canonical layout before returning control.
+This option is independent of enabling device-side peel. It does not change the
+original four-generation controls or active-queue order.
+
+Portable shuffled-order differential:
+`c++ -O2 -std=c++17 -I src/cuda/resident24 tests/resident24_batch/test_versions.cpp -o check_versions && ./check_versions`.
+Mandatory hardware guards include the regular fault-injecting pooled replay and
+`python tests/resident24_batch/check_onchip.py TREE REF_TREE tests/resident24_batch/native_reference OUT HANDOFF.GZ nvcc --planes`.
+REF_TREE may be TREE with a normal matching build in build/ or build-cpu/.
+
+## Deterministic parallel frontier commit (optional)
+`GOLX_GPU_RESIDENT24_ORDER=1` selects versioned planes and a parallel sparse
+metadata backend. Each wave stages exact chronological proposals in scratch,
+with the original before-pair population for computing the wake mask and the
+before-each-commit neighbor population for conditional wakes. Each destination
+takes the least original proposal rank, and a warp compacts winning marks in
+that stable order. If any absent tile must be created the unchanged native-order
+device commit runs instead, before any speculative metadata is authoritative.
+Use the same native device oracle as above with `--order`; the portable shuffled
+test also accepts compile-time `-DGOLX_V4_ORDER`.
+
+## Warp-filtered frontier wake (independent option)
+`GOLX_GPU_RESIDENT24_WAKE=1` examines 32 ordered frontier sources together.
+If all required neighboring tiles of a source are already queued, their queue
+membership cannot revert before this wake stage ends. Only other sources must
+execute the original ordered wake logic. Newly appended sources are visited;
+missing tiles are still allocated in the same order. No assumption is made
+about rule hints, coordinates, particular soups or benchmark limits. Works
+with or without the versioned-plane and stable-commit options. Add `--wake` to
+the on-chip CUDA differential or `-DGOLX_V4_WAKE` to the portable protocol test.

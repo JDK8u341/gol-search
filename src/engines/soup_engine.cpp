@@ -3,6 +3,7 @@
 #include "golx/engines/soup_engine.hpp"
 #include "packed_soup_components.hpp"
 #include "center_orbit_tile48.hpp"
+#include "orbit_forest.hpp"
 #include <cstdlib>
 #if defined(GOLX_HAS_RESIDENT24)
 #include "../cuda/resident24/wire24.hpp"
@@ -5176,12 +5177,38 @@ struct WorkerContext {
         g.pop_hist[g.pop_count++ & 31] = g.live_pop;
     }
 
+    detail::forest::Cache orbit_forest_cache;
+    std::vector<detail::forest::Actor> forest_actors;
+    uint64_t forest_attempts=0,forest_accepts=0;
+    bool finish_certified_forest(FastSparseGrid48& g) {
+        static const bool enabled=[](){const char*e=std::getenv("GOLX_GPU_SOUP_FOREST");return e && *e=='1';}();
+        if(!enabled || !cfg.use_gpu || g.gen || !g.has_prev_odd || defer_unknown_ash ||
+           g.live_pop<1 || g.live_pop>96 || rule.lut[0])return false;
+        ++forest_attempts;
+        extract_fast_comps_48(g);
+        if(fast_comps.empty() || fast_comps.size()>20)return false;
+        forest_actors.clear();
+        for(const auto& fc:fast_comps){
+            if(!fc.is_8x8)return false;
+            auto orbit=orbit_forest_cache.get(fc.bb,compiled);
+            if(!orbit.p)return false;
+            detail::forest::Actor a{fc.min_x,fc.min_y,orbit};
+            for(const auto&prev:forest_actors)
+                if(!detail::forest::permanently_separate(prev,a))return false;
+            forest_actors.push_back(a);
+        }
+        ++forest_accepts;
+        finish_stage_b_grid(g,true);
+        return true;
+    }
+
     template <int NLanes>
     void step_stage_b_pool_once() {
         pool_pending.clear();
         for (int s = 0; s < kStageBPoolSize; ++s) {
             FastSparseGrid48& g = stage_b_pool[s];
             if (!g.in_use) continue;
+            if (finish_certified_forest(g)) continue;
             const int rem_gens = cfg.max_gen - g.total_gen();
             if (rem_gens <= 0 || g.active_tiles.empty() || g.live_pop == 0) {
                 finish_stage_b_grid(g, false);
@@ -6538,13 +6565,17 @@ struct WorkerContext {
         FastSparseGrid24 g;
         std::unique_ptr<r24::BatchState> r;
         r24::Control ctrl{};
-        std::vector<r24::Track> tracks;
+        std::vector<r24::Track> tracks;std::array<r24::Track,r24::T24> returned_tracks{};
         bool fresh=true;
     };
     struct ResidentDeleter {void operator()(void*ptr)const{r24_pool_delete(ptr);}};
     std::unique_ptr<void,ResidentDeleter> r24pool;
     bool r24failed=false;
     std::vector<ResidentJob> r24jobs;
+    // High-water index of the stable device slots allocated to this view stream.
+    size_t resident_pending = 0;
+    std::vector<size_t> resident_free;
+    size_t resident_partial_yields=0, resident_reused_slots=0;
     std::vector<r24::BatchArg> r24batch;
 
     static void export_r24(ResidentJob&j) {
@@ -6553,7 +6584,7 @@ struct WorkerContext {
         for(int i=0;i<r.nt;++i){const auto&a=g.tiles[i];auto&v=r.t[i];v.x=a.tx;v.y=a.ty;v.pop=a.pop;v.nz=a.nbr_nz_mask;v.rim=a.rim_wm;v.dirty=a.dirty_mask;v.active=a.active;v.queued=a.queued;v.prev_nz=a.r1_nz;
             std::copy_n(a.nbr,8,v.nbr);std::copy_n(a.row,32,v.row);std::copy_n(a.r1+4,24,v.prev);}
         std::copy(g.active_tiles.begin(),g.active_tiles.end(),r.active);
-        j.tracks.clear();for(const auto&t:g.peeled_gliders)j.tracks.push_back({t.x0,t.y0,t.dx,t.dy,t.gen_peeled});
+        j.tracks.clear();for(const auto&t:g.peeled_gliders)j.tracks.emplace_back(t.x0,t.y0,t.dx,t.dy,t.gen_peeled,t.m9,t.m25_r1);
         auto&c=j.ctrl;c.at=g.total_gen();c.limit=0;c.count=g.pop_count;c.ray=g.next_ray_gen;c.peel=g.next_peel_gen;c.check=g.next_check_gen;c.force=g.unconditional_next;
         c.peel_enabled=g.peel_enabled;std::copy(g.pop_hist.begin(),g.pop_hist.end(),c.hist);
     }
@@ -6589,7 +6620,7 @@ struct WorkerContext {
             if(accepted)++v.quanta;v.iterations+=accepted;return accepted!=0;
         }
     };
-    void drain_resident24(size_t count,int poolsize) {
+    void drain_resident24(size_t count,int poolsize,size_t release_quota=0) {
         // The scalar native path is cheaper than launching a short CUDA grid
         // once only a few independent stragglers remain. This is a count of
         // live independent jobs, never a seed or benchmark identifier.
@@ -6600,6 +6631,8 @@ struct WorkerContext {
         if(!r24pool){r24failed=true;fallback();return;}
         const char*assist=std::getenv("GOLX_GPU_RESIDENT24_ASSIST");
         const int requested=assist?std::atoi(assist):0;
+        const char*peel_flag=std::getenv("GOLX_GPU_RESIDENT24_PEEL");
+        const bool device_peel=peel_flag&&std::atoi(peel_flag)>0;
         // Percentage of currently live independent soups available to the
         // same CPU worker. They are not copied into the submitted GPU group;
         // subsequent groups see any native changes via their ordinary deltas.
@@ -6610,12 +6643,23 @@ struct WorkerContext {
             ~LogSpare(){if(enabled&&it)std::fprintf(stderr,"GOLX_R24_SPARE quanta=%llu iterations=%llu finished=%llu\n",
                 static_cast<unsigned long long>(q),static_cast<unsigned long long>(it),static_cast<unsigned long long>(done));}} log{count_stats,native_q,native_iters,native_done};
         while(true){
+            // Every submitted slot has now been accepted or replayed natively.
+            // Yield full, unchanged survivors in their original slot IDs;
+            // only finished slots can accept a new independent soup.
+            if (release_quota) {
+                size_t vacancies=0;
+                for(size_t i=0;i<count;++i) vacancies+=!r24jobs[i].g.in_use;
+                if(vacancies>=release_quota) {
+                    resident_partial_yields+=vacancies<count;
+                    return;
+                }
+            }
             r24batch.clear();
             for(size_t i=0;i<count;++i){auto&j=r24jobs[i];auto&g=j.g;if(!g.in_use)continue;
                 if(g.active_tiles.empty()||!g.live_pop||cfg.max_gen-g.total_gen()<4||g.tiles.size()>r24::C24||g.active_tiles.size()>192||g.peeled_gliders.size()>r24::T24){
                     run_stage_b_grid24_body<false>(g,false);continue;}
-                export_r24(j);j.ctrl.limit=cfg.max_gen;j.ctrl.allow=cfg.allow_glider_peeling;
-                r24batch.push_back({int(i),j.fresh,j.r.get(),&j.ctrl,j.tracks.data(),int(j.tracks.size())});
+                export_r24(j);j.ctrl.limit=cfg.max_gen;j.ctrl.allow=cfg.allow_glider_peeling;j.ctrl.device_peel=device_peel;
+                r24batch.push_back({int(i),j.fresh,j.r.get(),&j.ctrl,j.tracks.data(),int(j.tracks.size())});r24batch.back().appended=j.returned_tracks.data();
             }
             if(r24batch.size()<min_jobs){fallback();return;}
             int width=int(r24batch.size());
@@ -6633,6 +6677,8 @@ struct WorkerContext {
             for(int jgpu=0;jgpu<ngpu;++jgpu){auto&a=r24batch[jgpu];auto&j=r24jobs[a.slot];j.fresh=false;
                 if(a.why==r24::Gate::capacity){run_stage_b_grid24_body<false>(j.g,false);continue;}
                 import_r24(j,a.rounds);
+                for(int k=0;k<a.added;++k){const auto&t=j.returned_tracks[k];j.g.peeled_gliders.push_back({
+                    t.x,t.y,int8_t(t.dx),int8_t(t.dy),t.at,t.m9,t.m25});}
                 if(a.why!=r24::Gate::run)run_stage_b_grid24_body<true>(j.g,a.post);
             }
         }
@@ -6997,7 +7043,7 @@ struct WorkerContext {
     template <int NLanes>
     void process_gpu_view_generic(const cuda::GpuSoupChunkView& view,
                                   std::atomic<size_t>& next_item,
-                                  const uint32_t* order) {
+                                  const uint32_t* order, bool final_view) {
         const size_t n_a = view.n_a_items;
         const size_t n_b = view.n_b_items;
         const size_t n_b2 = view.n_b2_items;
@@ -7012,7 +7058,14 @@ struct WorkerContext {
         const int level=setting?std::atoi(setting):0;
         const int r_size=level>0 && !r24failed && use_avx512 && rule.kind==RuleKind::B3S23
             ? (level==1?96:std::clamp(level,8,192)):0;
-        size_t r_count=0;
+        const bool carry = std::getenv("GOLX_GPU_RESIDENT24_CARRY") != nullptr;
+        const char* rfill=std::getenv("GOLX_GPU_RESIDENT24_REFILL");
+        const int pct=rfill?std::atoi(rfill):0;
+        // Refill at the quarter-empty watermark by default. Changing the
+        // watermark affects only admission, not a soup's state or its limits.
+        const size_t refill=(r_size && pct>0)
+            ? std::max<size_t>(1,(size_t(r_size)*(pct==1?25:std::clamp(pct,5,90))+99)/100) : 0;
+        size_t& r_count=resident_pending;
 #endif
         while (true) {
             const size_t start = next_item.fetch_add(kBatch, std::memory_order_relaxed);
@@ -7170,11 +7223,26 @@ struct WorkerContext {
 #if defined(__GNUC__) || defined(__clang__)
 #ifdef GOLX_HAS_RESIDENT24
                             if(r_size && !r24failed) {
-                                if(r_count==r24jobs.size()) r24jobs.emplace_back();
-                                auto&j=r24jobs[r_count++];j.fresh=true;
+                                size_t slot=0;
+                                if(refill && !resident_free.empty()){
+                                    slot=resident_free.back(); resident_free.pop_back();
+                                    ++resident_reused_slots;
+                                }else{
+                                    slot=r_count++;
+                                    if(slot==r24jobs.size()) r24jobs.emplace_back();
+                                }
+                                auto&j=r24jobs[slot];j.fresh=true;
                                 j.g.load_256x256(src_cur,src_prev,h.min_y,h.max_y,h.gen,soup_idx);
                                 attach_gpu_peeled_gliders_24(j.g,view,h);
-                                if(r_count==size_t(r_size)){drain_resident24(r_count,r_size);r_count=0;}
+                                if(r_count==size_t(r_size) && resident_free.empty()){
+                                    drain_resident24(r_count,r_size,refill);
+                                    if(refill && !r24failed){
+                                        // The pool call and CPU assistance are synchronous at
+                                        // return. Reverse enumeration reuses low slot IDs first.
+                                        for(size_t k=r_count;k>0;--k) if(!r24jobs[k-1].g.in_use)
+                                            resident_free.push_back(k-1);
+                                    }else{r_count=0; resident_free.clear();}
+                                }
                             } else
 #endif
                             {
@@ -7227,7 +7295,12 @@ struct WorkerContext {
             }
         }
 #if defined(GOLX_HAS_RESIDENT24)
-        if(r_count)drain_resident24(r_count,r_size);
+        if(r_count && ((!carry && !refill) || final_view)){
+            drain_resident24(r_count,r_size); r_count=0; resident_free.clear();
+        }
+        if(final_view && refill && std::getenv("GOLX_RESIDENT_STATS"))
+            std::fprintf(stderr,"GOLX_R24_REFILL partial_yields=%zu reused_slots=%zu\n",
+                         resident_partial_yields,resident_reused_slots);
 #endif
         if (use_tile24) {
             drain_stage_b_pool24(true);
@@ -7238,13 +7311,13 @@ struct WorkerContext {
 
     void process_gpu_view(const cuda::GpuSoupChunkView& view,
                           std::atomic<size_t>& next_item,
-                          const uint32_t* order = nullptr) {
+                          const uint32_t* order = nullptr, bool final_view = true) {
         if (cpu.avx512f && cpu.avx512bw && cpu.avx512dq && cpu.avx512vl) {
-            process_gpu_view_generic<8>(view, next_item, order);
+            process_gpu_view_generic<8>(view, next_item, order, final_view);
         } else if (cpu.avx2) {
-            process_gpu_view_generic<4>(view, next_item, order);
+            process_gpu_view_generic<4>(view, next_item, order, final_view);
         } else {
-            process_gpu_view_generic<1>(view, next_item, order);
+            process_gpu_view_generic<1>(view, next_item, order, final_view);
         }
     }
 };
@@ -7425,6 +7498,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
         std::condition_variable cv_work;
         std::condition_variable cv_done;
         const cuda::GpuSoupChunkView* cur_view = nullptr;
+        bool cur_final_view = false;
         std::vector<uint32_t> order;
         std::atomic<size_t> next_item{0};
         uint64_t epoch = 0;
@@ -7444,10 +7518,11 @@ SoupResult run_soup_search(const SoupConfig& cfg,
                         if (stop) break;
                         my_epoch = epoch;
                         const auto* view_ptr = cur_view;
+                        const bool final_view = cur_final_view;
                         lk.unlock();
 
                         if (view_ptr) {
-                            ctx.process_gpu_view(*view_ptr, next_item, order.empty() ? nullptr : order.data());
+                            ctx.process_gpu_view(*view_ptr, next_item, order.empty() ? nullptr : order.data(), final_view);
                         }
 
                         lk.lock();
@@ -7579,6 +7654,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
             }
         };
         try {
+            bool finalizing=false;
             auto on_view = [&](const cuda::GpuSoupChunkView& view) {
                 workers[0]->stage_a_stabilized += view.empty_stage_a;
                 workers[0]->stage_b_promoted += view.empty_stage_b;
@@ -7600,11 +7676,12 @@ SoupResult run_soup_search(const SoupConfig& cfg,
                 const uint64_t chunk_count =
                     total_items + view.empty_stage_a + view.empty_maxgen_a + view.empty_stage_b;
                 desktop::advance("soups", chunk_count, total_soups);
-                if (total_items == 0) return;
+                const bool final_view = finalizing;
+                if (total_items == 0 && !final_view) return;
 
                 if (n_threads == 1) {
                     next_item.store(0, std::memory_order_relaxed);
-                    workers[0]->process_gpu_view(view, next_item);
+                    workers[0]->process_gpu_view(view, next_item, nullptr, final_view);
                 } else {
                     // A CPU continuation can take thousands of generations.
                     // Distribute these first, one per claim, then use the cheap
@@ -7631,12 +7708,13 @@ SoupResult run_soup_search(const SoupConfig& cfg,
                     {
                         std::lock_guard<std::mutex> lk(mtx);
                         cur_view = &view;
+                        cur_final_view = final_view;
                         next_item.store(0, std::memory_order_relaxed);
                         active_workers = n_threads - 1;
                         ++epoch;
                         cv_work.notify_all();
                     }
-                    workers[0]->process_gpu_view(view, next_item, order.empty() ? nullptr : order.data());
+                    workers[0]->process_gpu_view(view, next_item, order.empty() ? nullptr : order.data(), final_view);
                     {
                         std::unique_lock<std::mutex> lk(mtx);
                         cv_done.wait(lk, [&]() { return active_workers == 0; });
@@ -7655,6 +7733,16 @@ SoupResult run_soup_search(const SoupConfig& cfg,
             };
 
             gpu_ok = cuda::eval_soups_pipeline_view_cuda(plan, bcfg, on_view, host_seed_fn);
+#ifdef GOLX_HAS_RESIDENT24
+            // Producer success is the actual end-of-input signal. Never infer
+            // finality from the compact output count or future batch layout.
+            if(gpu_ok && std::any_of(workers.begin(),workers.end(),[](const auto& w) {
+                return w->resident_pending!=0;
+            })){
+                finalizing=true;
+                on_view(cuda::GpuSoupChunkView{});
+            }
+#endif
         } catch (...) {
             stop_pool();
             throw;
@@ -7664,6 +7752,9 @@ SoupResult run_soup_search(const SoupConfig& cfg,
         if (gpu_ok) {
             for (const auto& wptr : workers) {
                 const WorkerContext& ctx = *wptr;
+                if (ctx.forest_attempts && std::getenv("GOLX_SOUP_FOREST_STATS"))
+                    std::fprintf(stderr, "GOLX_FOREST accepted=%llu attempts=%llu\n",
+                        (unsigned long long)ctx.forest_accepts,(unsigned long long)ctx.forest_attempts);
                 res.stage_a_stabilized += ctx.stage_a_stabilized;
                 res.stage_b_promoted += ctx.stage_b_promoted;
                 for (size_t id = 0; id < ctx.id_to_code.size(); ++id) {
