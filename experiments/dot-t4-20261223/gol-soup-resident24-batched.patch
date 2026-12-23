@@ -1,0 +1,935 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0420fca..c4450f1 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -73,8 +73,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/rules/rule_kernels_avx2.cpp")
+     endif()
+ endif()
+ 
++option(GOLX_EXPERIMENTAL_RESIDENT24 "Build the experimental Linux sparse CUDA continuation (runtime opt-in)" OFF)
++set(GOLX_BUILD_RESIDENT24 OFF)
+ set(GOLX_CUDA_SOURCES)
+ if(GOLX_ENABLE_CUDA)
++    if(GOLX_EXPERIMENTAL_RESIDENT24 AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
++        set(GOLX_BUILD_RESIDENT24 ON)
++        list(APPEND GOLX_CUDA_SOURCES src/cuda/resident24/pool24.cu)
++    endif()
+     foreach(cu_file
+             src/cuda/soup_cuda.cu
+             src/cuda/soup_cuda_baseline.cu
+@@ -120,6 +126,9 @@ target_link_libraries(golx_lib PUBLIC Threads::Threads)
+ 
+ if(GOLX_ENABLE_CUDA AND GOLX_CUDA_SOURCES)
+     target_compile_definitions(golx_lib PUBLIC GOLX_HAS_CUDA=1)
++    if(GOLX_BUILD_RESIDENT24)
++        set_property(SOURCE src/engines/soup_engine.cpp APPEND PROPERTY COMPILE_DEFINITIONS GOLX_HAS_RESIDENT24=1)
++    endif()
+     if(_golx_win_gnu_driver)
+         find_library(GOLX_CUDART_STATIC_LIB
+             NAMES cudart_static
+diff --git a/src/cuda/resident24/control24.hpp b/src/cuda/resident24/control24.hpp
+new file mode 100644
+index 0000000..871e681
+--- /dev/null
++++ b/src/cuda/resident24/control24.hpp
+@@ -0,0 +1,150 @@
++#pragma once
++#include "state24.hpp"
++#include <climits>
++#if defined(__CUDACC__)
++#define RCTL __host__ __device__ __forceinline__
++#else
++#define RCTL inline
++#endif
++namespace r24 {
++struct Track {int64_t x=0,y=0;int dx=0,dy=0,at=0;};
++struct Control {
++    int at{},limit{},count{},ray{},peel{},check{},force{};
++    int64_t hist[32]{};
++    bool peel_enabled=false,allow=false;
++};
++enum class Gate : unsigned char {run,terminal,possible_ray,possible_peel,component,capacity,tail};
++RCTL bool periodic(const Control&c){
++    if(c.count>=6){const int64_t p=c.hist[(c.count-1)&31];bool same=true;for(int k=2;k<=6;++k)same&=c.hist[(c.count-k)&31]==p;if(same)return true;}
++    if(c.count&3)return false;
++    for(int pb=2;pb<=15&&c.count>=pb+5;++pb){bool eq=true;for(int k=1;k<=4;++k)eq&=c.hist[(c.count-k)&31]==c.hist[(c.count-k-pb)&31];if(eq)return true;}return false;
++}
++struct Box {int64_t x0,y0,x1,y1;};
++RCTL int lsb(u32 x){
++#ifdef __CUDA_ARCH__
++    return __ffs(x)-1;
++#else
++    return __builtin_ctz(x);
++#endif
++}
++RCTL int msb(u32 x){
++#ifdef __CUDA_ARCH__
++    return 31-__clz(x);
++#else
++    return 31-__builtin_clz(x);
++#endif
++}
++RCTL int glider_dir(unsigned m){
++    switch(m){
++        case 0x06b:case 0x08f:case 0x11e:case 0x15a:return 4;
++        case 0x073:case 0x0a7:case 0x12e:case 0x172:return 3;
++        case 0x09d:case 0x0e9:case 0x19c:case 0x1ca:return 2;
++        case 0x0b5:case 0x0f1:case 0x1ac:case 0x1e2:return 1;
++        default:return 0;
++    }
++}
++RCTL Box whole(const Tile&t){const int64_t x=24ll*t.x,y=24ll*t.y;return {x,y,x+23,y+23};}
++RCTL Box tight(const Tile&t){
++    Box b=whole(t);int lo=24,hi=-1;u32 occ=0;
++    for(int y=0;y<24;++y){u32 row=(t.row[y+4]>>4)&0xffffffu;if(row){if(hi<0)lo=y;hi=y;occ|=row;}}
++    if(!occ)return {0,0,-1,-1};
++    return {b.x0+lsb(occ),b.y0+lo,b.x0+msb(occ),b.y0+hi};
++}
++RCTL int64_t gap(int64_t px,int64_t py,int dx,int dy,const Box&b){
++    int64_t a=dx>0?px-b.x1:b.x0-px-2, z=dy>0?py-b.y1:b.y0-py-2;
++    return a>z?a:z;
++}
++RCTL int possible_peel(const Tile&t,int& x,int&y,u32&m){
++    if(t.pop!=5)return 0;
++    Box b=tight(t);const int64_t bx=24ll*t.x,by=24ll*t.y;
++    x=int(b.x0-bx);y=int(b.y0-by);
++    if(b.x1-b.x0!=2||b.y1-b.y0!=2||x<1||x>20||y<1||y>20)return 0;
++    m=0;for(int i=0;i<3;++i)m|=((t.row[y+4+i]>>(4+x))&7u)<<(3*i);
++    return glider_dir(m);
++}
++// Classify only when no native edit has yet been committed at this time.
++// Original peel boxes are based on the first M9 candidate (including one
++// rejected by a later test). All subsequent tests share that first boundary.
++template<int C> RCTL bool actual_peel(const State<C>&g,const Track*tracks,int n,int at,bool&nonempty){
++    int first=-1;Box edge{};
++    for(int ai=0;ai<g.na;++ai){
++        int id=g.active[ai];const auto&t=g.t[id];nonempty|=t.pop!=0;
++        int x=0,y=0;u32 m=0;int d=possible_peel(t,x,y,m);if(!d)continue;
++        if(first<0){first=id;edge={INT64_MAX,INT64_MAX,INT64_MIN,INT64_MIN};
++            for(int j=0;j<g.nt;++j){const auto&o=g.t[j];if(j==id||!o.pop)continue;
++                if(o.x<edge.x0)edge.x0=o.x;if(o.y<edge.y0)edge.y0=o.y;
++                if(o.x>edge.x1)edge.x1=o.x;if(o.y>edge.y1)edge.y1=o.y;}}
++        const int dx=(d==1||d==3)?1:-1,dy=(d==1||d==2)?1:-1;
++        const int64_t gx=24ll*t.x+x,gy=24ll*t.y+y;
++        bool pass=true;
++        if(t.nz){u32 mask=31u<<(x+3);
++            for(int yy=0;yy<24;++yy){u32 row=t.prev[yy]&Core;
++                if(row&&(yy<y-1||yy>y+3||(row&~mask))){pass=false;break;}}}
++        if(!pass)continue;
++        for(int j=0;j<g.nt&&pass;++j){const auto&o=g.t[j];if(j==id||!o.pop)continue;
++            Box b=whole(o);
++            if(gap(gx,gy,dx,dy,b)>=8)continue;
++            // Edge coordinates are in tile units, not cell units. Avoid
++            // adding ±1 to an empty sentinel in the single-tile case.
++            if(!(j!=first&&edge.x0<=edge.x1&&o.x>edge.x0+1&&o.x<edge.x1-1&&o.y>edge.y0+1&&o.y<edge.y1-1)){
++                b=tight(o);if(b.x1<b.x0)continue;
++            }
++            if(gap(gx,gy,dx,dy,b)<8)pass=false;
++        }
++        if(!pass)continue;
++        for(int j=0;j<n&&pass;++j){const auto&p=tracks[j];int64_t k=(int64_t(at)-p.at)>>2;
++            int64_t xx=gx-p.x-k*p.dx,yy=gy-p.y-k*p.dy;
++            if(xx>-8&&xx<8&&yy>-8&&yy<8){pass=false;break;}
++            int rx=dx-p.dx,ry=dy-p.dy;
++            if((rx||ry)&&!((rx>0&&xx>5)||(rx<0&&xx<-5)||(ry>0&&yy>5)||(ry<0&&yy<-5)))pass=false;
++        }
++        if(pass)return true;
++    }return false;
++}
++template<int C> RCTL Gate pre(const State<C>&g,const Control&c){
++    if(g.overflow)return Gate::capacity;
++    if(g.na==0||g.live==0||c.at>=c.limit)return Gate::terminal;
++    if(c.limit-c.at<4)return Gate::tail;return Gate::run;
++}
++// Called after a confirmed exact wave, including native pop_hist append. Use
++// temporaries for skipped timers: on a pause the CPU resumes *at the beginning*
++// of its original post-wave control block, with all uncompromised original timers.
++template<int C> RCTL Gate post(const State<C>&g,Control&c,const Track*tracks,int numtracks){
++    if(g.overflow)return Gate::capacity;
++    if(c.at>=c.limit)return Gate::terminal;
++    int ray=c.ray, peel=c.peel;
++    if(numtracks&&!c.allow&&c.at>=c.ray){
++        int64_t x0=INT64_MAX,y0=INT64_MAX,x1=INT64_MIN,y1=INT64_MIN;
++        for(int j=0;j<g.na;++j){const auto&t=g.t[g.active[j]];if(!t.pop)continue;
++            int64_t x=24ll*t.x,y=24ll*t.y;if(x<x0)x0=x;if(y<y0)y0=y;if(x+23>x1)x1=x+23;if(y+23>y1)y1=y+23;}
++        int budget=1000000;
++        if(x1>=x0)for(int j=0;j<numtracks;++j){
++            const auto&p=tracks[j];int64_t k=(int64_t(c.at)-p.at)>>2;
++            const int64_t px=p.x+k*p.dx,py=p.y+k*p.dy;
++            const int64_t gx=p.dx>0?px-x1:x0-(px+2),gy=p.dy>0?py-y1:y0-(py+2);
++            if(gx<8&&gy<8){
++                // Coarse result ambiguous: replay the original *per-active-tile*
++                // full box then tight bounding box, not individual occupied cells.
++                for(int ai=0;ai<g.na;++ai){const auto&t=g.t[g.active[ai]];if(!t.pop)continue;
++                    if(gap(px,py,p.dx,p.dy,whole(t))>=8)continue;
++                    const Box b=tight(t);if(b.x1>=b.x0&&gap(px,py,p.dx,p.dy,b)<8)return Gate::possible_ray;
++                }
++                budget=0;continue;
++            }
++            const int64_t dist=gx>gy?gx:gy;
++            const int64_t sg=dist>8?((dist-6)/5)*4:0;if(sg<budget)budget=int(sg);
++        }
++        ray=c.at+budget;
++    }
++    if(!g.na||!g.live)return Gate::terminal;
++    if(c.peel_enabled&&c.at>=c.peel){
++        bool nonempty=false;
++        if(actual_peel(g,tracks,numtracks,c.at,nonempty))return Gate::possible_peel;
++        if(!nonempty)return Gate::terminal;
++        peel=c.at+32;
++    }
++    if(c.at>=c.force||(c.at>=c.check&&periodic(c))) return Gate::component;
++    c.ray=ray;c.peel=peel;return Gate::run;
++}
++} // namespace r24
++#undef RCTL
+diff --git a/src/cuda/resident24/pool24.cu b/src/cuda/resident24/pool24.cu
+new file mode 100644
+index 0000000..9413a60
+--- /dev/null
++++ b/src/cuda/resident24/pool24.cu
+@@ -0,0 +1,96 @@
++// Opt-in sparse persistent soup slots. Full original end-to-end benchmark includes
++// this pool's creation, codec, all transfers, kernels, native callbacks and CPU
++// fallback. No persistent cache of results/inputs across independent searches.
++#include "resident_wave.cuh"
++#include "wire24.hpp"
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <new>
++#include <vector>
++namespace r24 {
++__global__ void wire_load(BatchState* state,BatchState* before,Execution*exec,const Wire*h,const u32*in){
++    int bi=blockIdx.x,tid=threadIdx.x;const Wire&z=h[bi];auto&g=state[z.slot];auto&old=before[z.slot];auto&e=exec[z.slot];
++    const u32*d=in+z.offset,*of=d+z.na+z.ntracks*trackw,*payload=of+z.nt+1;
++    __shared__ int prev_nt;
++    if(!tid){prev_nt=z.reset?0:g.nt;old.nt=z.nt;}
++    __syncthreads();
++    for(int i=tid;i<z.nt;i+=blockDim.x){auto&t=g.t[i];if(i>=prev_nt)t=Tile{};
++        apply(t,payload+of[i],of[i+1]-of[i]);old.t[i]=t;}
++    for(int j=tid;j<z.na;j+=blockDim.x)g.active[j]=u16(d[j]);
++    for(int j=tid;j<z.ntracks;j+=blockDim.x)memcpy(e.tracks+j,d+z.na+j*trackw,sizeof(Track));
++    if(!tid){g.nt=z.nt;g.na=z.na;g.ne=g.nn=0;g.overflow=false;g.live=z.live;g.last_b4=z.last_b4;g.last_odd=z.last_odd;e.c=z.ctl;e.ntracks=z.ntracks;}
++}
++__global__ void wire_run(BatchState*s,Work*w,Execution*e,const Wire*h,int limit,Pause*p){
++    int i=blockIdx.x,slot=h[i].slot;until_gate_one(s[slot],w[slot],e[slot],limit,p+i);
++}
++__global__ void wire_pack(const BatchState* state,const BatchState* before,const Execution* e,Wire*h,const Pause*pa,u32*chunks){
++    int i=blockIdx.x,tid=threadIdx.x;Wire&z=h[i];const int slot=z.slot;const auto&g=state[slot];const auto&old=before[slot];const auto&p=pa[i];
++    if(p.why==Gate::capacity||g.overflow){if(!tid){z.why=Gate::capacity;z.nwords=0;z.rounds=0;z.post=false;}return;}
++    __shared__ u32 sizes[C24+1],masks[C24][mw];
++    u32*base=chunks+i*maxwords,*of=base+g.na,*payload=of+g.nt+1;
++    for(int t=tid;t<g.nt;t+=blockDim.x){auto m=different(g.t[t],t<old.nt?&old.t[t]:nullptr);
++        for(int j=0;j<mw;++j)masks[t][j]=m.b[j];sizes[t]=len(m);}
++    __syncthreads();
++    if(!tid){int k=0;for(int t=0;t<g.nt;++t){int n=sizes[t];sizes[t]=k;k+=n;}sizes[g.nt]=k;
++      z.nwords=g.na+g.nt+1+k;z.ntracks=0;z.nt=g.nt;z.na=g.na;z.live=g.live;z.last_b4=g.last_b4;z.last_odd=g.last_odd;
++      z.ctl=e[slot].c;z.rounds=p.rounds;z.why=p.why;z.post=p.post;}
++    __syncthreads();
++    for(int j=tid;j<g.na;j+=blockDim.x)base[j]=g.active[j];
++    for(int j=tid;j<=g.nt;j+=blockDim.x)of[j]=sizes[j];
++    for(int t=tid;t<g.nt;t+=blockDim.x)if(sizes[t+1]!=sizes[t]){
++        Mask m;for(int j=0;j<mw;++j)m.b[j]=masks[t][j];emit(payload+sizes[t],g.t[t],m);}
++}
++__global__ void wire_offsets(Wire*h,int n){int off=0;for(int i=0;i<n;++i){h[i].offset=off;off+=h[i].nwords;}}
++__global__ void wire_gather(const Wire*h,const u32*chunks,u32*linear){
++    int i=blockIdx.x,start=h[i].offset,n=h[i].nwords;
++    for(int j=threadIdx.x;j<n;j+=blockDim.x)linear[start+j]=chunks[i*maxwords+j];
++}
++struct Pool {
++    int slots;bool bad=false,stats=false;cudaStream_t stream=nullptr;cudaEvent_t ka=nullptr,kb=nullptr;
++    BatchState*s=nullptr,*before=nullptr,*mir=nullptr;Work*w=nullptr;Execution*e=nullptr;Wire*h=nullptr,*hh=nullptr;
++    Pause*p=nullptr;u32 *din=nullptr,*dout=nullptr,*chunks=nullptr,*hostin=nullptr,*hostout=nullptr;
++    unsigned long long calls=0,jobs=0,fails=0,rounds=0,h2d=0,d2h=0;double kt=0,ct=0;
++    Pool(int n):slots(n){}
++    ~Pool(){if(stats&&calls)std::fprintf(stderr,"GOLX_R24_BATCH groups=%llu jobs=%llu accepted_waves=%llu capacity=%llu H2D=%llu D2H=%llu evolve_ms=%.3f driver_ms=%.3f\n",calls,jobs,rounds,fails,h2d,d2h,kt,ct);
++      if(stream)cudaStreamSynchronize(stream);if(ka)cudaEventDestroy(ka);if(kb)cudaEventDestroy(kb);
++      cudaFree(s);cudaFree(before);cudaFree(w);cudaFree(e);cudaFree(h);cudaFree(p);cudaFree(din);cudaFree(dout);cudaFree(chunks);
++      cudaFreeHost(hh);cudaFreeHost(hostin);cudaFreeHost(hostout);if(stream)cudaStreamDestroy(stream);delete[]mir;}
++    bool ck(cudaError_t err){if(err!=cudaSuccess){if(!bad&&stats)std::fprintf(stderr,"GOLX_R24_BATCH fallback: %s\n",cudaGetErrorString(err));bad=true;}return !bad;}
++    template<class T>bool dev(T**dst,size_t n){return ck(cudaMalloc(dst,n*sizeof(T)));}
++    template<class T>bool pinned(T**dst,size_t n){return ck(cudaMallocHost(dst,n*sizeof(T)));}
++    bool init(){if(slots<=0||slots>192)return false;stats=std::getenv("GOLX_RESIDENT_STATS")!=nullptr;
++      if(!ck(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking)))return false;
++      if(stats&&(!ck(cudaEventCreate(&ka))||!ck(cudaEventCreate(&kb))))return false;
++      mir=new(std::nothrow) BatchState[slots];const size_t heap=size_t(maxwords)*slots;
++      return mir&&dev(&s,slots)&&dev(&before,slots)&&dev(&w,slots)&&dev(&e,slots)&&dev(&h,slots)&&dev(&p,slots)&&dev(&din,heap)&&dev(&dout,heap)&&dev(&chunks,heap)&&pinned(&hh,slots)&&pinned(&hostin,heap)&&pinned(&hostout,heap);}
++    bool run(BatchArg* a,int n,int wave_limit){
++      if(bad||n<=0||n>slots||wave_limit<=0)return false;
++      const auto start=std::chrono::steady_clock::now();int total=0;bool used[192]{};
++      for(int j=0;j<n;++j){const int k=a[j].slot;if(k<0||k>=slots||used[k])return false;used[k]=true;
++        auto&hz=hh[j];hz=Wire{};hz.offset=total;
++        int nm=pack_input(a[j],a[j].reset?nullptr:&mir[k],hz,hostin+total);if(nm<0||nm>maxwords)return false;total+=nm;}
++      ++calls;jobs+=n;h2d+=size_t(n)*sizeof(Wire)+size_t(total)*4;
++      if(!ck(cudaMemcpyAsync(h,hh,n*sizeof(Wire),cudaMemcpyHostToDevice,stream))||!ck(cudaMemcpyAsync(din,hostin,total*4,cudaMemcpyHostToDevice,stream)))return false;
++      wire_load<<<n,Block24,0,stream>>>(s,before,e,h,din);if(!ck(cudaGetLastError()))return false;
++      if(stats&&!ck(cudaEventRecord(ka,stream)))return false;
++      wire_run<<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p);if(!ck(cudaGetLastError()))return false;
++      if(stats&&!ck(cudaEventRecord(kb,stream)))return false;
++      wire_pack<<<n,Block24,0,stream>>>(s,before,e,h,p,chunks);if(!ck(cudaGetLastError()))return false;
++      wire_offsets<<<1,1,0,stream>>>(h,n);if(!ck(cudaGetLastError()))return false;
++      wire_gather<<<n,Block24,0,stream>>>(h,chunks,dout);if(!ck(cudaGetLastError()))return false;
++      if(!ck(cudaMemcpyAsync(hh,h,n*sizeof(Wire),cudaMemcpyDeviceToHost,stream))||!ck(cudaStreamSynchronize(stream)))return false;
++      total=hh[n-1].offset+hh[n-1].nwords;if(total<0||total>maxwords*n){bad=true;return false;}
++      d2h+=size_t(n)*sizeof(Wire)+size_t(total)*4;
++      if(total&&(!ck(cudaMemcpyAsync(hostout,dout,total*4,cudaMemcpyDeviceToHost,stream))||!ck(cudaStreamSynchronize(stream))))return false;
++      for(int j=0;j<n;++j){auto&z=hh[j];if(z.slot!=a[j].slot||z.offset<0||z.nwords<0||z.offset+z.nwords>total||!accept(a[j],z,hostout+z.offset)){bad=true;return false;}
++        if(a[j].why==Gate::capacity){++fails;continue;}rounds+=a[j].rounds;auto&dst=mir[z.slot];auto&src=*a[j].state;dst.nt=src.nt;memcpy(dst.t,src.t,src.nt*sizeof(Tile));}
++      if(stats){float ms=0;if(!ck(cudaEventElapsedTime(&ms,ka,kb)))return false;kt+=ms;ct+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();}
++      return true;
++    }
++};
++}
++extern "C" void* r24_pool_new(int n){auto*p=new(std::nothrow) r24::Pool(n);if(p&&!p->init()){delete p;return nullptr;}return p;}
++extern "C" bool r24_pool_call(void* p,r24::BatchArg*a,int n,int waves){return p&&static_cast<r24::Pool*>(p)->run(a,n,waves);}
++extern "C" void r24_pool_delete(void* p){delete static_cast<r24::Pool*>(p);}
+diff --git a/src/cuda/resident24/resident_wave.cuh b/src/cuda/resident24/resident_wave.cuh
+new file mode 100644
+index 0000000..d6c7e38
+--- /dev/null
++++ b/src/cuda/resident24/resident_wave.cuh
+@@ -0,0 +1,66 @@
++#include "state24.hpp"
++#include <cuda_runtime.h>
++namespace r24 {
++constexpr int cap=384,workcap=192;
++constexpr unsigned full=0xffffffff;
++struct Work {u32 halo[workcap][32];u8 eligible[workcap];Update out[workcap];};
++__device__ __forceinline__ u32 warp_step(u32 c,int lane){u32 n=__shfl_up_sync(full,c,1),s=__shfl_down_sync(full,c,1);return life(lane?n:0,c,lane<31?s:0);}
++__device__ __forceinline__ void warp_eval(const Tile&t,Update&o,int l) {
++    u32 a=t.row[l],b=warp_step(a,l),c=warp_step(b,l),d=warp_step(c,l),e=warp_step(d,l);
++    const bool core=l>=4&&l<28;u32 mask=core?Core:0,p=core?t.prev[l-4]:0;
++    u32 d1=(b^p)&mask,d2=(c^a)&mask,d3=(d^b)&mask,d4=(e^c)&mask;
++    u32 z=d1|d2|d3|d4;d&=mask;e&=mask;if(core){o.cur[l-4]=e;o.prev[l-4]=d;}
++    u32 m=rim(z,l)|(rim(e,l)<<8)|(rim(d|e,l)<<16), pop=__popc(e);
++    #pragma unroll
++    for(int n=16;n;n>>=1){m|=__shfl_down_sync(full,m,n);pop+=__shfl_down_sync(full,pop,n);}
++    u32 f=unsigned(__any_sync(full,d1))|(unsigned(__any_sync(full,d2))<<1)|(unsigned(__any_sync(full,d3))<<2)|(unsigned(__any_sync(full,d4))<<3)|(unsigned(__any_sync(full,d))<<4);
++    if(!l){o.pop=pop;o.flags=f;o.diff_rim=m;o.cur_rim=m>>8;o.pair_rim=m>>16;}
++}
++// CPU and GPU wave operators are deliberately separate implementations. The
++// warp path never races a halo refresh write with a neighbor's core read:
++// every halo is prepared to staging before ANY cached row is updated.
++template<int C=cap>
++__device__ __forceinline__ bool block_wave(State<C>&g,Work&w) {
++    const int tid=threadIdx.x,warp=tid>>5,lane=tid&31,stride=blockDim.x>>5;
++    if(!tid){g.ne=g.nn=0;for(int j=0;j<g.na&&!g.overflow;++j){int i=g.active[j];if(g.t[i].dirty)g.wake(i);}
++        if(g.na>workcap)g.overflow=true;}
++    __syncthreads();
++    if(g.overflow)return false;
++    for(int j=warp;j<g.na;j+=stride){Tile&a=g.t[g.active[j]];u32 v=a.dirty?g.refreshed(a,lane):a.row[lane];
++        w.halo[j][lane]=v;bool any=__any_sync(full,v!=0);unsigned cnt=__popc(v);for(int k=16;k;k>>=1)cnt+=__shfl_down_sync(full,cnt,k);if(!lane)w.eligible[j]=a.pop||a.prev_nz||(a.dirty&&((a.dirty&0x18)?cnt>=3:(a.nz&&any)));}
++    __syncthreads();
++    for(int j=warp;j<g.na;j+=stride){Tile&a=g.t[g.active[j]];a.row[lane]=w.halo[j][lane];
++        if(!lane){a.dirty=0;a.queued=false;if(!w.eligible[j])a.active=false;}}
++    if(!tid)for(int j=0;j<g.na;++j)if(w.eligible[j])g.eval[g.ne++]=g.active[j];
++    __syncthreads();
++    for(int j=warp;j<g.ne;j+=stride){Tile&a=g.t[g.eval[j]];Update&o=w.out[j];warp_eval(a,o,lane);}
++    __syncthreads();
++    for(int j=warp;j<g.ne;j+=stride){const Update&o=w.out[j];if(o.flags&15u){Tile&a=g.t[g.eval[j]];
++        if(lane<24){a.row[lane+4]=(a.row[lane+4]&~Core)|o.cur[lane];a.prev[lane]=o.prev[lane];}
++        if(!lane){a.prev_nz=bool(o.flags&16u)||(j<(g.ne&~1)&&o.pop!=0u);a.rim=o.pair_rim;}}}
++    __syncthreads();
++    if(!tid){u8 f=0;for(int j=0;j<g.ne&&!g.overflow;j+=2){int i=g.eval[j],k=j+1<g.ne?int(g.eval[j+1]):-1;
++        const Update&a=w.out[j];u8 m=g.vwm(i,a),n=k<0?0:g.vwm(k,w.out[j+1]);f|=a.flags;g.commit(i,a,m);
++        if(k>=0&&!g.overflow){f|=w.out[j+1].flags;g.commit(k,w.out[j+1],n);}}
++        g.flags(f);g.na=g.nn;}
++    __syncthreads();if(g.overflow)return false;
++    for(int j=tid;j<g.na;j+=blockDim.x)g.active[j]=g.next[j];
++    __syncthreads();return true;
++}
++} // namespace r24
++
++#include "control24.hpp"
++namespace r24 {
++constexpr int track_cap=96;
++struct Execution { Control c{}; Track tracks[track_cap]{}; int ntracks{}; };
++struct Pause { int rounds{}; Gate why=Gate::run; bool post=false; };
++__device__ __forceinline__ void until_gate_one(State<cap>&g,Work&w,Execution&e,int cap_rounds,Pause*out) {
++    __shared__ Gate why;int rounds=0;bool after=false;
++    for(;rounds<cap_rounds;){if(!threadIdx.x)why=e.ntracks>track_cap?Gate::capacity:pre(g,e.c);__syncthreads();
++        if(why!=Gate::run)break;
++        if(!block_wave(g,w)){if(!threadIdx.x)why=Gate::capacity;__syncthreads();break;}
++        if(!threadIdx.x){e.c.at+=4;e.c.hist[e.c.count++&31]=g.live;why=post(g,e.c,e.tracks,e.ntracks);}
++        ++rounds;__syncthreads();if(why!=Gate::run){after=true;break;}
++    }if(!threadIdx.x)*out={rounds,cap_rounds>0?why:Gate::run,after};
++}
++}
+diff --git a/src/cuda/resident24/state24.hpp b/src/cuda/resident24/state24.hpp
+new file mode 100644
+index 0000000..be8fffb
+--- /dev/null
++++ b/src/cuda/resident24/state24.hpp
+@@ -0,0 +1,112 @@
++#pragma once
++#include <cstdint>
++#if defined(__CUDACC__)
++#define R24HD __host__ __device__ __forceinline__
++#else
++#define R24HD inline
++#endif
++namespace r24 {
++constexpr unsigned Core=0x0ffffff0u;
++using u8=uint8_t;using u16=uint16_t;using u32=uint32_t;
++struct Tile {u32 row[32]{},prev[24]{}; int x=0,y=0,nbr[8]{-1,-1,-1,-1,-1,-1,-1,-1};u16 pop{};u8 nz{},dirty=255,rim{};bool active{},queued{},prev_nz{};};
++struct Update {u32 cur[24]{},prev[24]{};u16 pop{};u8 flags{},diff_rim{},cur_rim{},pair_rim{};};
++R24HD int dx(int d){return d==0||d==3||d==5?-1:d==2||d==4||d==7?1:0;}
++R24HD int dy(int d){return d<3?-1:d>=5?1:0;}
++R24HD u8 expand_dirty(unsigned dm){
++    return ((dm&1)?0x0b:0)|((dm&2)?0x07:0)|((dm&4)?0x16:0)|((dm&8)?0x29:0)
++          |((dm&16)?0x94:0)|((dm&32)?0x68:0)|((dm&64)?0xe0:0)|((dm&128)?0xd0:0);
++}
++template<int C> struct State {
++    Tile t[C];u16 active[C]{},next[C]{},eval[C]{};
++    int nt{},na{},nn{},ne{};bool overflow{},last_odd{},last_b4{true};int64_t live{};
++    // Linear vacancy lookup only occurs on frontier growth. No hashed
++    // coordinates mean capacity failures cannot alias negative world positions.
++    R24HD int find(int x,int y)const{for(int i=0;i<nt;++i)if(t[i].x==x&&t[i].y==y)return i;return -1;}
++    R24HD int get(int x,int y){
++        int k=find(x,y);if(k>=0)return k;
++        if(nt==C){overflow=true;return -1;}
++        k=nt++;Tile &a=t[k];a=Tile{};a.x=x;a.y=y;
++        for(int d=0;d<8;++d){int j=find(x+dx(d),y+dy(d));if(j>=0){a.nbr[d]=j;t[j].nbr[7-d]=k;if(t[j].pop)a.nz|=u8(1u<<d);}}
++        return k;
++    }
++    R24HD void mark(int i,bool to_next){
++        if(i<0){overflow=true;return;}
++        auto& a=t[i];a.active=true;if(a.queued)return;a.queued=true;
++        if(to_next){if(nn>=C){overflow=true;return;}next[nn++]=u16(i);}
++        else{if(na>=C){overflow=true;return;}active[na++]=u16(i);}
++    }
++    R24HD void set_pop(int i,u16 p){
++        auto& a=t[i];int old=a.pop;a.pop=p;live+=int(p)-old;
++        if((old==0)==(p==0))return;
++        for(int d=0;d<8;++d){int n=a.nbr[d];if(n>=0){const u8 bit=u8(1u<<(7-d));if(p)t[n].nz|=bit;else t[n].nz&=u8(~bit);}}
++    }
++    // Writes only the cached halo of tile i. Uses the original
++    // exact halo cache semantics even when dm does not touch some directions.
++    R24HD u32 nbrrow(const Tile& a,int d,int y)const{int j=a.nbr[d];return j>=0&&t[j].pop?t[j].row[y]:0u;}
++    R24HD u32 refreshed(const Tile&a,int y)const{
++        const u8 d=a.dirty;u32 v=a.row[y];
++        if(y<4||y>=28){const int off=y<4?0:5,sy=y<4?y+24:y-24;
++            if(d&(1u<<off))v=(v&~15u)|((nbrrow(a,off,sy)>>24)&15u);
++            if(d&(2u<<off))v=(v&~Core)|(nbrrow(a,off+1,sy)&Core);
++            if(d&(4u<<off))v=(v&~0xf0000000u)|((nbrrow(a,off+2,sy)<<24)&0xf0000000u);
++        }else{
++            if(d&8u)v=(v&~15u)|((nbrrow(a,3,y)>>24)&15u);
++            if(d&16u)v=(v&~0xf0000000u)|((nbrrow(a,4,y)<<24)&0xf0000000u);
++        }return v;
++    }
++    R24HD void wake(int i){
++        auto& a=t[i];unsigned rw=a.rim&expand_dirty(a.dirty);
++        for(int d=0;d<8;++d)if(rw&(1u<<d)){int j=a.nbr[d];if(j<0)j=get(a.x+dx(d),a.y+dy(d));if(overflow)return;if(!t[j].queued)mark(j,false);}
++    }
++    R24HD void commit(int i,const Update&o,u8 vwm){
++        auto& a=t[i];
++        if(!(o.flags&15u)){if(!a.queued)a.active=false;return;}
++        // Native evaluates both lanes BEFORE committing the first one; vwm
++        // was prefetched for that pair by its caller, not reread here.
++        set_pop(i,o.pop);
++        if(o.pop||a.prev_nz)mark(i,true);else if(!a.queued)a.active=false;
++        for(int d=0;d<8;++d)if(o.diff_rim&(1u<<d)){int j=a.nbr[d];
++            if(j>=0){t[j].dirty|=u8(1u<<(7-d));if(!t[j].queued&&(t[j].pop||(vwm&(1u<<d))))mark(j,true);}
++            else if(vwm&(1u<<d)){j=get(a.x+dx(d),a.y+dy(d));if(overflow)return;mark(j,true);}
++        }
++    }
++    R24HD u8 vwm(int i,const Update& o)const{return !o.pop?0u:(o.diff_rim&~t[i].nz)?o.cur_rim:255u;}
++    R24HD void apply_rows(int i,const Update&o,bool in_native_pair){
++        if(!(o.flags&15u))return;auto& a=t[i];
++        for(int y=0;y<24;++y){a.row[y+4]=(a.row[y+4]&~Core)|o.cur[y];a.prev[y]=o.prev[y];}
++        a.prev_nz=bool(o.flags&16u)||(in_native_pair&&o.pop!=0u);a.rim=o.pair_rim;
++    }
++    R24HD void flags(u8 f){
++        if(!ne)return;bool b1=f&1,b2=f&2,b3=f&4,b4=f&8;
++        if(last_b4&&!b1)last_odd=true;else if(b1&&!b2)last_odd=false;else if(b2&&!b3)last_odd=true;else if(b3&&!b4)last_odd=false;last_b4=b4;
++    }
++};
++R24HD unsigned rim(unsigned v,int y){if(!v)return 0;bool n=y<8,s=y>=24,w=v&0xf0u,e=v&0x0f000000u;
++    return (n&&w)|(unsigned(n)<<1)|(unsigned(n&&e)<<2)|(unsigned(w)<<3)|(unsigned(e)<<4)|(unsigned(s&&w)<<5)|(unsigned(s)<<6)|(unsigned(s&&e)<<7);}
++R24HD u32 life(u32 n,u32 c,u32 s){
++    u32 p=n^c^s,q=(n&c)|(n&s)|(c&s),l=p<<1,r=p>>1,x=l^p^r,y=(l&p)|(l&r)|(p&r);
++    l=q<<1;r=q>>1;u32 z=l^q^r,w=(l&q)|(l&r)|(q&r);
++    return(x&~w&(z^y))|(~x&c&((~w&z&y)|(w&~(z|y))));
++}
++inline Update cpu_eval(const Tile&a){
++    Update o{};u32 g[5][32]{};for(int y=0;y<32;++y)g[0][y]=a.row[y];
++    for(int ph=1;ph<=4;++ph)for(int y=0;y<32;++y)g[ph][y]=life(y?g[ph-1][y-1]:0,g[ph-1][y],y<31?g[ph-1][y+1]:0);
++    for(int y=4;y<28;++y){u32 d[4]{(g[1][y]^a.prev[y-4])&Core,(g[2][y]^g[0][y])&Core,(g[3][y]^g[1][y])&Core,(g[4][y]^g[2][y])&Core};u32 diff=d[0]|d[1]|d[2]|d[3];
++        auto u=o.cur[y-4]=g[4][y]&Core,v=o.prev[y-4]=g[3][y]&Core;
++        o.flags|=unsigned(d[0]!=0)|(unsigned(d[1]!=0)<<1)|(unsigned(d[2]!=0)<<2)|(unsigned(d[3]!=0)<<3)|(unsigned(v!=0)<<4);
++        o.diff_rim|=rim(diff,y);o.cur_rim|=rim(u,y);o.pair_rim|=rim(u|v,y);o.pop+=__builtin_popcount(u);
++    }return o;
++}
++template<int C> inline bool cpu_wave(State<C>&g,Update*scratch){
++    g.nn=0;g.ne=0;
++    for(int ai=0;ai<g.na;++ai){int i=g.active[ai];auto&a=g.t[i];bool use=a.pop||a.prev_nz;
++        if(a.dirty){g.wake(i);if(g.overflow)return false;u32 any=0,total=0;const auto dm=a.dirty;for(int y=0;y<32;++y){a.row[y]=g.refreshed(a,y);any|=a.row[y];total+=__builtin_popcount(a.row[y]);}a.dirty=0;use=use||((dm&0x18)?total>=3:(a.nz&&any));}
++        if(use)g.eval[g.ne++]=u16(i);else a.active=false;
++    }
++    for(int ai=0;ai<g.na;++ai)g.t[g.active[ai]].queued=false;
++    u8 f=0;for(int j=0;j<g.ne;++j){int i=g.eval[j];scratch[j]=cpu_eval(g.t[i]);f|=scratch[j].flags;g.apply_rows(i,scratch[j],j<(g.ne&~1));}
++    for(int j=0;j<g.ne;j+=2){int i=g.eval[j],k=j+1<g.ne?int(g.eval[j+1]):-1;u8 m=g.vwm(i,scratch[j]),n=k<0?0:g.vwm(k,scratch[j+1]);g.commit(i,scratch[j],m);if(g.overflow)return false;if(k>=0)g.commit(k,scratch[j+1],n);if(g.overflow)return false;}
++    g.flags(f);g.na=g.nn;for(int i=0;i<g.na;++i)g.active[i]=g.next[i];return true;
++}
++} // namespace r24
++#undef R24HD
+diff --git a/src/cuda/resident24/wire24.hpp b/src/cuda/resident24/wire24.hpp
+new file mode 100644
+index 0000000..6ca9b26
+--- /dev/null
++++ b/src/cuda/resident24/wire24.hpp
+@@ -0,0 +1,85 @@
++#pragma once
++#include "control24.hpp"
++#include <cstddef>
++#include <cstring>
++#include <type_traits>
++#ifdef __CUDACC__
++#define RWHD __host__ __device__ __forceinline__
++#else
++#define RWHD inline
++#endif
++namespace r24 {
++constexpr int C24=384, T24=96, Block24=128;
++using BatchState=State<C24>;
++struct BatchArg {int slot=0;bool reset=true;BatchState* state=nullptr;Control* ctl=nullptr;const Track* tracks=nullptr;int ntracks=0;
++                 int rounds=0; Gate why=Gate::capacity;bool post=false;};
++struct Wire {int slot=0,reset=0,nt=0,na=0,ntracks=0,offset=0,nwords=0,rounds=0;
++             int64_t live=0;Control ctl{};bool last_b4=false,last_odd=false,post=false; Gate why=Gate::capacity;};
++static_assert(std::is_trivially_copyable<Tile>::value&&sizeof(Tile)==272&&sizeof(Track)%4==0,"wire assumes four-byte POD tiles/tracks");
++constexpr int tw=sizeof(Tile)/sizeof(u32),mw=(tw+31)/32;
++constexpr int trackw=sizeof(Track)/4;
++constexpr int maxwords=C24*(1+tw+mw)+C24+T24*trackw+1;
++RWHD u32 word(const void* p,int k){u32 v;memcpy(&v,(const unsigned char*)p+4*k,4);return v;}
++RWHD void setword(void* p,int k,u32 v){memcpy((unsigned char*)p+4*k,&v,4);}
++RWHD u32 default_word(int k){
++    // Tile{} has -1 in eight neighbor entries and dirty=0xff; all other
++    // fields and all represented bytes are zero. Layout checked below.
++    if(k>=int(offsetof(Tile,nbr)/4)&&k<int(offsetof(Tile,nbr)/4+8))return ~u32(0);
++    if(k==int(offsetof(Tile,dirty)/4))return 255u<<((offsetof(Tile,dirty)%4)*8);
++    return 0u;
++}
++RWHD int bits(u32 v){
++#ifdef __CUDA_ARCH__
++    return __popc(v);
++#else
++    return __builtin_popcount(v);
++#endif
++}
++struct Mask {u32 b[mw]{};};
++RWHD Mask different(const Tile&t,const Tile*base){
++    Mask m{};for(int j=0;j<tw;++j)if(word(&t,j)!=(base?word(base,j):default_word(j)))m.b[j>>5]|=1u<<(j&31);return m;
++}
++RWHD int len(const Mask&m){int n=0;for(int j=0;j<mw;++j)n+=bits(m.b[j]);return n?mw+n:0;}
++RWHD void emit(u32*d,const Tile&t,const Mask&m){
++    if(!len(m))return;for(int j=0;j<mw;++j)d[j]=m.b[j];int z=mw;
++    for(int j=0;j<tw;++j)if(m.b[j>>5]&(1u<<(j&31)))d[z++]=word(&t,j);
++}
++RWHD bool apply(Tile&t,const u32*d,int n){
++    if(!n)return true;if(n<mw)return false;
++    if((tw&31)&&(d[mw-1]>>(tw&31)))return false;
++    int cnt=0;for(int j=0;j<mw;++j)cnt+=bits(d[j]);if(n!=cnt+mw)return false;
++    int k=mw;for(int j=0;j<tw;++j)if(d[j>>5]&(1u<<(j&31)))setword(&t,j,d[k++]);return true;
++}
++// Host wire packet: ordered active IDs, packed tracks, nt+1 tile offsets,
++// then nonempty masked 32-bit exact-word deltas; zero/negative coordinates,
++// ghost-only halo writes and even arbitrary neighbor IDs are preserved.
++inline int pack_input(BatchArg&a,const BatchState*prior,Wire&h,u32*d){
++    const auto&s=*a.state;h.slot=a.slot;h.reset=a.reset;h.nt=s.nt;h.na=s.na;h.ctl=*a.ctl;h.live=s.live;
++    h.last_b4=s.last_b4;h.last_odd=s.last_odd;h.ntracks=a.ntracks;
++    if(s.nt<0||s.nt>C24||s.na<0||s.na>C24||a.ntracks<0||a.ntracks>T24)return -1;
++    for(int j=0;j<s.na;++j)d[j]=s.active[j];
++    if(h.ntracks)memcpy(d+s.na,a.tracks,h.ntracks*sizeof(Track));
++    u32* offsets=d+s.na+h.ntracks*trackw,*payload=offsets+s.nt+1;int z=0;
++    for(int j=0;j<s.nt;++j){offsets[j]=z;const Tile*old=prior&&j<prior->nt?&prior->t[j]:nullptr;
++      auto m=different(s.t[j],old);emit(payload+z,s.t[j],m);z+=len(m);}
++    offsets[s.nt]=z;h.nwords=int(payload-d)+z;return h.nwords;
++}
++inline bool accept(BatchArg&a,const Wire&h,const u32*d) {
++    a.rounds=h.rounds;a.why=h.why;a.post=h.post;
++    if(h.why==Gate::capacity)return true;
++    auto&s=*a.state;
++    if(h.nt<0||h.nt>C24||h.na<0||h.na>C24||h.nwords<h.na+h.nt+1||h.ntracks!=0)return false;
++    const u32*of=d+h.na,*payload=of+h.nt+1;const int lim=h.nwords-int(payload-d);
++    if(of[0]!=0||of[h.nt]!=(unsigned)lim)return false;
++    for(int i=0;i<h.nt;++i){if(i>=s.nt)s.t[i]=Tile{};if(of[i]>of[i+1]||of[i+1]>(unsigned)lim||!apply(s.t[i],payload+of[i],of[i+1]-of[i]))return false;}
++    for(int j=0;j<h.na;++j){if(d[j]>=(uint32_t)h.nt)return false;s.active[j]=u16(d[j]);}
++    s.nt=h.nt;s.na=h.na;s.ne=s.nn=0;s.overflow=false;s.live=h.live;s.last_b4=h.last_b4;s.last_odd=h.last_odd;*a.ctl=h.ctl;
++    return true;
++}
++}
++#undef RWHD
++// Callers keep their native snapshot authoritative until ALL CUDA operations
++// and payload validation return. Each invocation targets independent slot IDs.
++extern "C" void* r24_pool_new(int slots);
++extern "C" bool r24_pool_call(void*,r24::BatchArg*,int,int);
++extern "C" void r24_pool_delete(void*);
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index 42bb266..b1b6fe7 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -2,6 +2,9 @@
+ #include "golx/progress.hpp"
+ #include "golx/engines/soup_engine.hpp"
+ #include "packed_soup_components.hpp"
++#if defined(GOLX_HAS_RESIDENT24)
++#include "../cuda/resident24/wire24.hpp"
++#endif
+ 
+ #include <algorithm>
+ #include <array>
+@@ -6286,9 +6289,20 @@ struct WorkerContext {
+         }
+     }
+ 
++#ifdef GOLX_HAS_RESIDENT24
++    // Resume a device span exactly before or after its last native 4-generation
++    // wave. All authoritative mutation, classification and stopping logic stays here.
++    template<bool Single>
++    void run_stage_b_grid24_body(FastSparseGrid24& g,bool from_resident_post) {
++        bool done_single=false;
++        while (g.in_use && (!Single || !done_single)) {
++            done_single=true;
++            if (!from_resident_post) {
++#else
+     void run_stage_b_grid24() {
+         FastSparseGrid24& g = stage_b_grid24;
+         while (g.in_use) {
++#endif
+             const int rem_gens = cfg.max_gen - g.total_gen();
+             if (rem_gens <= 0 || g.active_tiles.empty() || g.live_pop == 0) {
+                 if (!g.peeled_gliders.empty() && !cfg.allow_glider_peeling && !has_gpu_peeled(g)) {
+@@ -6340,6 +6354,10 @@ struct WorkerContext {
+             g.has_prev_odd = true;
+             g.pop_hist[g.pop_count++ & 31] = g.live_pop;
+ 
++#ifdef GOLX_HAS_RESIDENT24
++            }
++            from_resident_post=false;
++#endif
+             const int tg = g.total_gen();
+             if (!g.peeled_gliders.empty() && !cfg.allow_glider_peeling) {
+                 if (tg >= cfg.max_gen) {
+@@ -6504,6 +6522,72 @@ struct WorkerContext {
+             }
+         }
+     }
++
++#ifdef GOLX_HAS_RESIDENT24
++    void run_stage_b_grid24(){run_stage_b_grid24_body<false>(stage_b_grid24,false);}
++    struct ResidentJob {
++        FastSparseGrid24 g;
++        std::unique_ptr<r24::BatchState> r;
++        r24::Control ctrl{};
++        std::vector<r24::Track> tracks;
++        bool fresh=true;
++    };
++    struct ResidentDeleter {void operator()(void*ptr)const{r24_pool_delete(ptr);}};
++    std::unique_ptr<void,ResidentDeleter> r24pool;
++    bool r24failed=false;
++    std::vector<ResidentJob> r24jobs;
++    std::vector<r24::BatchArg> r24batch;
++
++    static void export_r24(ResidentJob&j) {
++        auto&g=j.g;if(!j.r) j.r=std::make_unique<r24::BatchState>();auto&r=*j.r;
++        r.overflow=false;r.nt=g.tiles.size();r.na=g.active_tiles.size();r.ne=r.nn=0;r.live=g.live_pop;r.last_b4=g.last_b4;r.last_odd=g.last_stab_odd;
++        for(int i=0;i<r.nt;++i){const auto&a=g.tiles[i];auto&v=r.t[i];v.x=a.tx;v.y=a.ty;v.pop=a.pop;v.nz=a.nbr_nz_mask;v.rim=a.rim_wm;v.dirty=a.dirty_mask;v.active=a.active;v.queued=a.queued;v.prev_nz=a.r1_nz;
++            std::copy_n(a.nbr,8,v.nbr);std::copy_n(a.row,32,v.row);std::copy_n(a.r1+4,24,v.prev);}
++        std::copy(g.active_tiles.begin(),g.active_tiles.end(),r.active);
++        j.tracks.clear();for(const auto&t:g.peeled_gliders)j.tracks.push_back({t.x0,t.y0,t.dx,t.dy,t.gen_peeled});
++        auto&c=j.ctrl;c.at=g.total_gen();c.limit=0;c.count=g.pop_count;c.ray=g.next_ray_gen;c.peel=g.next_peel_gen;c.check=g.next_check_gen;c.force=g.unconditional_next;
++        c.peel_enabled=g.peel_enabled;std::copy(g.pop_hist.begin(),g.pop_hist.end(),c.hist);
++    }
++    static void import_r24(ResidentJob&j,int rounds) {
++        auto&g=j.g;auto&r=*j.r;auto&c=j.ctrl;const bool grew=size_t(r.nt)!=g.tiles.size();
++        g.tiles.resize(r.nt);
++        for(int i=0;i<r.nt;++i){auto&a=g.tiles[i];const auto&v=r.t[i];a.tx=v.x;a.ty=v.y;a.pop=v.pop;a.nbr_nz_mask=v.nz;a.rim_wm=v.rim;a.dirty_mask=v.dirty;
++            a.active=v.active;a.queued=v.queued;a.r1_nz=v.prev_nz;
++            std::copy_n(v.nbr,8,a.nbr);std::copy_n(v.row,32,a.row);std::fill_n(a.r1,4,0u);std::fill_n(a.r1+28,4,0u);std::copy_n(v.prev,24,a.r1+4);}
++        if(grew){size_t m=g.buckets.size();while(size_t(r.nt)*10>=m*6)m*=2;g.rehash(m);}
++        g.active_tiles.assign(r.active,r.active+r.na);g.next_active_tiles.clear();g.live_pop=r.live;g.last_b4=r.last_b4;g.last_stab_odd=r.last_odd;
++        g.gen=c.at-g.start_gen;if(rounds)g.has_prev_odd=true;g.pop_count=c.count;std::copy_n(c.hist,32,g.pop_hist.begin());
++        g.next_ray_gen=c.ray;g.next_peel_gen=c.peel;g.next_check_gen=c.check;g.unconditional_next=c.force;
++    }
++    void drain_resident24(size_t count,int poolsize) {
++        // The scalar native path is cheaper than launching a short CUDA grid
++        // once only a few independent stragglers remain. This is a count of
++        // live independent jobs, never a seed or benchmark identifier.
++        constexpr int min_jobs=8;
++        auto fallback=[&](){for(size_t i=0;i<count;++i)if(r24jobs[i].g.in_use)run_stage_b_grid24_body<false>(r24jobs[i].g,false);};
++        if(count<min_jobs || r24failed){fallback();return;}
++        if(!r24pool)r24pool.reset(r24_pool_new(poolsize));
++        if(!r24pool){r24failed=true;fallback();return;}
++        while(true){
++            r24batch.clear();
++            for(size_t i=0;i<count;++i){auto&j=r24jobs[i];auto&g=j.g;if(!g.in_use)continue;
++                if(g.active_tiles.empty()||!g.live_pop||cfg.max_gen-g.total_gen()<4||g.tiles.size()>r24::C24||g.active_tiles.size()>192||g.peeled_gliders.size()>r24::T24){
++                    run_stage_b_grid24_body<false>(g,false);continue;}
++                export_r24(j);j.ctrl.limit=cfg.max_gen;j.ctrl.allow=cfg.allow_glider_peeling;
++                r24batch.push_back({int(i),j.fresh,j.r.get(),&j.ctrl,j.tracks.data(),int(j.tracks.size())});
++            }
++            if(r24batch.size()<min_jobs){fallback();return;}
++            if(!r24_pool_call(r24pool.get(),r24batch.data(),int(r24batch.size()),256)){
++                r24failed=true;fallback();return; // none of these native snapshots has yet been mutated
++            }
++            for(auto&a:r24batch){auto&j=r24jobs[a.slot];j.fresh=false;
++                if(a.why==r24::Gate::capacity){run_stage_b_grid24_body<false>(j.g,false);continue;}
++                import_r24(j,a.rounds);
++                if(a.why!=r24::Gate::run)run_stage_b_grid24_body<true>(j.g,a.post);
++            }
++        }
++    }
++#endif
+ #endif
+ 
+     void drain_stage_b_pool24(bool drain_all) {
+@@ -6871,6 +6955,15 @@ struct WorkerContext {
+         const size_t total = n_a + n_b + n_b2 + n_b3;
+         const size_t kBatch = (!order && total >= 2048) ? 8 : 1;
+ 
++#if defined(GOLX_HAS_RESIDENT24)
++        // This optional transition computes exactly the B3/S23 truth table and
++        // AVX512 pair ordering. Ineligible rules/CPUs keep their original route.
++        const char*setting=std::getenv("GOLX_GPU_RESIDENT24");
++        const int level=setting?std::atoi(setting):0;
++        const int r_size=level>0 && !r24failed && use_avx512 && rule.kind==RuleKind::B3S23
++            ? (level==1?96:std::clamp(level,8,192)):0;
++        size_t r_count=0;
++#endif
+         while (true) {
+             const size_t start = next_item.fetch_add(kBatch, std::memory_order_relaxed);
+             if (start >= total) break;
+@@ -7025,9 +7118,20 @@ struct WorkerContext {
+                         const uint64_t* src_prev = (nrows > 0) ? (src_cur + static_cast<size_t>(nrows) * 4u) : nullptr;
+                         if (use_tile24) {
+ #if defined(__GNUC__) || defined(__clang__)
++#ifdef GOLX_HAS_RESIDENT24
++                            if(r_size && !r24failed) {
++                                if(r_count==r24jobs.size()) r24jobs.emplace_back();
++                                auto&j=r24jobs[r_count++];j.fresh=true;
++                                j.g.load_256x256(src_cur,src_prev,h.min_y,h.max_y,h.gen,soup_idx);
++                                attach_gpu_peeled_gliders_24(j.g,view,h);
++                                if(r_count==size_t(r_size)){drain_resident24(r_count,r_size);r_count=0;}
++                            } else
++#endif
++                            {
+                             stage_b_grid24.load_256x256(src_cur, src_prev, h.min_y, h.max_y, h.gen, soup_idx);
+                             attach_gpu_peeled_gliders_24(stage_b_grid24, view, h);
+                             run_stage_b_grid24();
++                            }
+ #endif
+                         } else {
+                             int slot = find_free_stage_b_slot();
+@@ -7072,6 +7176,9 @@ struct WorkerContext {
+                 }
+             }
+         }
++#if defined(GOLX_HAS_RESIDENT24)
++        if(r_count)drain_resident24(r_count,r_size);
++#endif
+         if (use_tile24) {
+             drain_stage_b_pool24(true);
+         } else {
+diff --git a/tests/resident24_batch/README.md b/tests/resident24_batch/README.md
+new file mode 100644
+index 0000000..683057f
+--- /dev/null
++++ b/tests/resident24_batch/README.md
+@@ -0,0 +1,33 @@
++# Sparse resident B3/S23 continuation (experimental, Linux x86-64 CUDA)
++Only touches the CPU-promoted 256×256 handoff whose existing semantics use
++AVX512-paired sparse tiles. No changes to seed construction, timing, component
++thresholds, phase history or rule classification. Other inputs use existing paths.
++Build with existing normal benchmark CMake options plus
++`-DGOLX_EXPERIMENTAL_RESIDENT24=ON`; it is off by default. At runtime add
++`GOLX_GPU_RESIDENT24=1` for 96 independent slots or specify a slot count 8–192.
++A missing/zero environment variable uses the original route. Device exhaustion,
++runtime loss, unsupported widths/rules/CPU, or a short group fall back to the
++last authoritative native checkpoint. Optional separate diagnostic run:
++`GOLX_RESIDENT_STATS=1 GOLX_GPU_RESIDENT24=1` reports physical API H2D/D2H,
++accepted 4-generation waves and stream kernel/host driver elapsed. Do not time
++only that kernel (or force the CUDA context warm) for the official benchmark.
++Each native worker owns its own pool. No device results or slots outlive that search.
++
++The sparse CTA is exact at every four-generation boundary and reconstructs
++ordered queues, primary and previous planes, ghost halos, directed neighbor
++IDs, population history, odd/even stability and timers. Scope-limited
++read-only ray/peel predicates only bypass a native check when the original
++would perform no mutation; accepted native callbacks remain authoritative.
++No mutation is accepted from a partial CUDA group. The host and device retain
++state across callbacks and only ship dirty 32-bit words. There is no fixed
++coordinate-domain assumption; exceeding the per-soup buffer goes native.
++
++Validation harness (requires a prebuilt matching `golx_lib` and saved real B2
++handoffs; these are diagnostics, not benchmark substitutions):
++```
++python tests/resident24_batch/check_batch.py TREE TREE/build OUT captured-handoff.gz --device nvcc
++python tests/resident24_batch/check_batch.py TREE TREE/build OUT_CPU captured-handoff.gz --mock
++c++ -O2 -std=c++17 -I src/cuda/resident24 tests/resident24_batch/test_wire.cpp -o /tmp/testwire && /tmp/testwire
++```
++Always run the original full G1 paired case as well, comparing all per-soup
++samples and outcomes. There is no performance acceptance claim in this patch.
+diff --git a/tests/resident24_batch/check_batch.py b/tests/resident24_batch/check_batch.py
+new file mode 100644
+index 0000000..6007883
+--- /dev/null
++++ b/tests/resident24_batch/check_batch.py
+@@ -0,0 +1,38 @@
++"""Check actual opt-in full source with 38 captured native handoffs, using real or mock pooled transport.
++TREE must contain applied r24 candidate sources; BUILD should hold a matching regular golx library build.
++For real T4: python check_batch.py TREE BUILD OUT HANDOFF.GZ --device nvcc
++For offline CPU only: --mock, optionally --compile-only on either route.
++"""
++from pathlib import Path
++import gzip,os,re,shlex,subprocess,sys
++proto=Path(__file__).resolve().parent;tree=Path(sys.argv[1]).resolve();b=Path(sys.argv[2]).resolve();out=Path(sys.argv[3]).resolve();out.mkdir(exist_ok=True,parents=True)
++inp=Path(sys.argv[4]);raw=inp.read_bytes();f=out/'records.bin';f.write_bytes(gzip.decompress(raw) if raw[:2]==b'\x1f\x8b' else raw)
++rdir=tree/'src/cuda/resident24'; flags=(b/'CMakeFiles/golx_lib.dir/flags.make').read_text()
++cfg=sum((shlex.split(m[1]) if(m:=re.search('^'+key+r' = ?(.*)$',flags,re.M)) else [] for key in ('CXX_DEFINES','CXX_INCLUDES','CXX_FLAGS')),[])
++link=shlex.split((b/'CMakeFiles/golx.dir/link.txt').read_text());link=[v for v in link if not v.startswith('-Wl,--dependency-file=')]
++cpp=tree/'src/engines/soup_engine.cpp';co=out/'host.o';mo=out/'main.o';bo=out/'pool.o';exe=out/'g-batch'
++for src,obj in ((cpp,co),(proto/'replay.cpp',mo)):
++   subprocess.run([link[0],*cfg,'-DGOLX_HAS_CUDA=1','-DGOLX_HAS_RESIDENT24=1','-I'+str(tree/'src/engines'),'-c',src,'-o',obj],cwd=b,check=True)
++if '--mock' in sys.argv:
++   subprocess.run([link[0],*cfg,'-I'+str(rdir),'-c',proto/'pool_mock.cpp','-o',bo],cwd=b,check=True)
++else:
++   nvcc=sys.argv[sys.argv.index('--device')+1];subprocess.run([nvcc,'-O3','-std=c++17','-arch=sm_75','-c',rdir/'pool24.cu','-o',bo],check=True)
++   if not any('cudart' in arg for arg in link):
++      from shutil import which
++      kit=Path(which(nvcc) or nvcc).resolve().parent.parent;link.extend(['-L'+str(kit/'lib64'),'-L'+str(kit/'lib'),'-L'+str(kit/'targets/x86_64-linux/lib'),'-lcudart','-pthread','-ldl'])
++cli=next(a for a in link if 'src/cli/main.cpp.o' in a);link[link.index(cli):link.index(cli)+1]=map(str,(mo,co,bo));link[link.index('-o')+1]=str(exe)
++subprocess.run(link,cwd=b,check=True)
++if '--compile-only' in sys.argv:print('linked full pooled opt-in candidate');sys.exit(0)
++for sample in ['0','1']:
++  ref=None;modes=[('0','0'),('32','0'),('8','0'),('32','3'),('32','cap50')] if '--mock' in sys.argv else [('0','0'),('32','0'),('8','0')]
++  for level,fail in modes:
++    env=dict(os.environ,GOLX_GPU_RESIDENT24=level,GOLX_MOCK_BATCH_FAIL=fail,GOLX_ORACLE_ALL_SAMPLES=sample,GOLX_RESIDENT_STATS='1')
++    if fail=='cap50':env['GOLX_MOCK_TILE_LIMIT']='50'
++    r=subprocess.run([exe,f,'1'],text=True,capture_output=True,env=env,check=True)
++    if ref is None:ref=r.stdout
++    else:
++       assert ref==r.stdout,(level,fail,sample)
++       assert ('R24_MOCK calls=' if '--mock' in sys.argv else 'GOLX_R24_BATCH groups=') in r.stderr,'all CPU'
++       assert 'fallback:' not in r.stderr
++       if fail=='cap50':assert int(re.search(r'cap=(\d+)',r.stderr)[1])>0
++    print('sample',sample,'level',level,'fail',fail,r.stderr.strip(),flush=True)
+diff --git a/tests/resident24_batch/pool_mock.cpp b/tests/resident24_batch/pool_mock.cpp
+new file mode 100644
+index 0000000..ef2be9a
+--- /dev/null
++++ b/tests/resident24_batch/pool_mock.cpp
+@@ -0,0 +1,41 @@
++// Independent CPU endpoint for the real batch host path, including the same
++// lossless wire format, per-slot persistence and full-call rollback. Tests only.
++#include "wire24.hpp"
++#include <cstdio>
++#include <cstdlib>
++#include <memory>
++#include <vector>
++namespace { using namespace r24;
++struct Mock {int slots;std::vector<BatchState> ds,mirror;std::vector<u32> in=std::vector<u32>(maxwords),out=std::vector<u32>(maxwords);
++  std::unique_ptr<Update[]> scratch=std::make_unique<Update[]>(C24);std::unique_ptr<BatchState> before=std::make_unique<BatchState>();
++  unsigned long long calls=0,rounds=0,words=0,jobs=0,returned=0,cap=0;Mock(int n):slots(n),ds(n),mirror(n){}
++  ~Mock(){std::fprintf(stderr,"R24_MOCK calls=%llu jobs=%llu accepted=%llu waves=%llu bytes=%llu cap=%llu\n",calls,jobs,returned,rounds,4*words,cap);}};
++}
++extern "C" void* r24_pool_new(int n){return new Mock(n);}
++extern "C" void r24_pool_delete(void*p){delete static_cast<Mock*>(p);}
++extern "C" bool r24_pool_call(void*ctx,r24::BatchArg*a,int n,int bound){
++  using namespace r24;auto&m=*static_cast<Mock*>(ctx);++m.calls;int inject=std::getenv("GOLX_MOCK_BATCH_FAIL")?std::atoi(std::getenv("GOLX_MOCK_BATCH_FAIL")):0;
++  for(int q=0;q<n;++q){auto&j=a[q];Wire w{};auto&g=m.ds[j.slot];auto&old=m.mirror[j.slot];int prior=j.reset?0:g.nt;
++    if(pack_input(j,j.reset?nullptr:&old,w,m.in.data())<0)return false;
++    const u32*of=m.in.data()+w.na+w.ntracks*trackw,*data=of+w.nt+1;
++    if(w.na)for(int k=0;k<w.na;++k)g.active[k]=m.in[k];
++    std::vector<Track> tracks(w.ntracks);if(w.ntracks)memcpy(tracks.data(),m.in.data()+w.na,w.ntracks*sizeof(Track));
++    for(int i=0;i<w.nt;++i){if(i>=prior)g.t[i]=Tile{};if(!apply(g.t[i],data+of[i],of[i+1]-of[i]))std::abort();
++      if(memcmp(g.t+i,j.state->t+i,sizeof(Tile)))std::abort();}
++    g.overflow=false;g.nt=w.nt;g.na=w.na;g.ne=g.nn=0;g.live=w.live;g.last_odd=w.last_odd;g.last_b4=w.last_b4;auto c=w.ctl;
++    auto&copy=*m.before;memcpy(copy.t,g.t,w.nt*sizeof(Tile));copy.nt=w.nt;
++    int steps=0;Gate gate=Gate::run;bool after=false;
++    while(steps<bound){gate=pre(g,c);if(gate!=Gate::run)break;
++      if(g.na>192||!cpu_wave(g,m.scratch.get())||g.na>192||(std::getenv("GOLX_MOCK_TILE_LIMIT")&&g.nt>std::atoi(std::getenv("GOLX_MOCK_TILE_LIMIT")))){gate=Gate::capacity;break;}
++      ++steps;c.at+=4;c.hist[c.count++&31]=g.live;gate=post(g,c,tracks.data(),tracks.size());if(gate!=Gate::run){after=true;break;}}
++    ++m.jobs;
++    if(inject>0&&m.calls%inject==0&&q==n/2)return false; // previous jobs' scratch mutated, native checkpoints untouched
++    Wire o{};o.why=gate;o.rounds=steps;o.post=after;
++    if(gate!=Gate::capacity){BatchArg returned=j;returned.state=&g;returned.ctl=&c;returned.ntracks=0;
++       if(pack_input(returned,&copy,o,m.out.data())<0)return false;m.words+=o.nwords+w.nwords+2*sizeof(Wire)/4;
++       if(!accept(j,o,m.out.data()))std::abort();
++       if(memcmp(g.t,j.state->t,g.nt*sizeof(Tile))||memcmp(j.state->active,g.active,g.na*sizeof(g.active[0])))std::abort();
++       old.nt=g.nt;memcpy(old.t,g.t,g.nt*sizeof(Tile));++m.returned;m.rounds+=steps;
++    }else{j.why=gate;++m.cap;}
++  }return true;
++}
+diff --git a/tests/resident24_batch/replay.cpp b/tests/resident24_batch/replay.cpp
+new file mode 100644
+index 0000000..e3d9210
+--- /dev/null
++++ b/tests/resident24_batch/replay.cpp
+@@ -0,0 +1,49 @@
++// Offline CPU-only *replay* of independently exported B2 state; never GPU timing evidence.
++#include "golx/cuda/soup_cuda.hpp"
++#include "golx/engines/soup_engine.hpp"
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++namespace golx::cuda {
++static std::vector<GpuSoupCompactHeader> hs;
++static std::vector<uint64_t> data;
++static std::vector<GpuExportedShip> ships;
++bool is_cuda_available(){return true;}
++bool eval_soups_stage_a_cuda_baseline(const std::array<uint8_t,512>&,const std::vector<SoupSeed>&,int,std::vector<CudaSoupOutcome>&){return false;}
++bool screen_ash_periods_cuda(const GpuRulePlan&,int,const std::vector<const Pattern2D*>&,std::vector<uint8_t>&){return false;}
++bool eval_soups_pipeline_view_cuda(const GpuRulePlan&,const GpuSoupBatchConfig&,const GpuSoupViewCallback& cb,const GpuSoupHostSeedFn&){
++    GpuSoupChunkView v{};v.n_b2_items=hs.size();v.b2_headers=hs.data();v.b2_payload=data.data();
++    v.n_peeled_ships=ships.size();v.peeled_ships=ships.data();cb(v);return true;
++}
++void load(const char *file) {
++    std::ifstream in(file,std::ios::binary);char magic[8];
++    if(!in.read(magic,8)||std::memcmp(magic,"GLB2CA01",8))throw std::runtime_error("invalid magic");
++    while(in.peek()!=std::char_traits<char>::eof()) {
++        int32_t z[6];if(!in.read((char*)z,sizeof z))throw std::runtime_error("truncated header");
++        if(z[0]<0||z[0]>=1000000||z[4]<0||z[4]>2048||z[5]<0||z[5]>256||z[5]!=std::max(0,z[3]-z[2]+1))throw std::runtime_error("invalid header");
++        GpuSoupCompactHeader h{};h.local_idx=z[0];h.flags=GPU_SOUP_PROMOTE_CPU_256;h.gen=z[1];h.min_y=z[2];h.max_y=z[3];h.peeled_off=ships.size();h.peeled_cnt=z[4];h.payload_off=data.size()/4;
++        const size_t off=data.size();data.resize(off+8*z[5]);if(!in.read((char*)(data.data()+off),64*z[5]))throw std::runtime_error("truncated board");
++        for(int k=0;k<z[4];++k){int32_t t[7];if(!in.read((char*)t,sizeof t))throw std::runtime_error("truncated track");ships.push_back({(int16_t)t[0],(int16_t)t[1],(int8_t)t[2],(int8_t)t[3],(uint8_t)t[4],(uint8_t)t[5],t[6]});}hs.push_back(h);
++    }
++    if(hs.empty())throw std::runtime_error("empty");
++    std::sort(hs.begin(),hs.end(),[](auto a,auto b){return a.local_idx<b.local_idx;});
++}
++}
++int main(int argc,char** argv) {
++    using namespace golx;
++    if(argc<2)return 2;cuda::load(argv[1]);
++    auto spec=parse_rule("B3/S23");CompiledRule comp(spec);
++    SoupConfig cfg;cfg.threads=argc>2?atoi(argv[2]):1;cfg.soups=100000;cfg.max_gen=25000;
++    cfg.seed="gpubench_b3s23_";cfg.use_gpu=true;cfg.sample_count=(std::getenv("GOLX_ORACLE_ALL_SAMPLES")&&std::getenv("GOLX_ORACLE_ALL_SAMPLES")[0]=='1')?100000:100;
++    auto res=run_soup_search(cfg,spec,comp);
++    std::fprintf(stderr,"CPU replay %zu handoffs / %.6fs / %llu objects only (not benchmark)\n",cuda::hs.size(),res.elapsed_sec,(unsigned long long)res.total_objects);
++    for(auto &[k,v]:res.census)std::cout<<k<<" "<<v<<"\n";
++    for(auto &[id,counts]:res.sample_censuses) for(auto &[code,n]:counts)
++        std::cout<<"sample "<<id<<" "<<code<<" "<<n<<"\n";
++}
+diff --git a/tests/resident24_batch/test_wire.cpp b/tests/resident24_batch/test_wire.cpp
+new file mode 100644
+index 0000000..605b6e6
+--- /dev/null
++++ b/tests/resident24_batch/test_wire.cpp
+@@ -0,0 +1,10 @@
++#include "wire24.hpp"
++#include <algorithm>
++#include <cassert>
++#include <cstdio>
++#include <random>
++#include <vector>
++int main(){using namespace r24;std::mt19937 rng(8337);Tile z{};for(int j=0;j<tw;++j)assert(word(&z,j)==default_word(j));
++  int n=0;u32 out[80];for(int i=0;i<20000;++i){Tile a{},b{};for(int j=0;j<tw;++j){if(rng()%4==0)setword(&a,j,rng());if(i%19==0||rng()%7==0)setword(&b,j,rng());else setword(&b,j,word(&a,j));}
++   bool prior=(rng()&1);Tile x=prior?a:Tile{};auto m=different(b,prior?&a:nullptr);int sz=len(m);emit(out,b,m);assert(apply(x,out,sz));assert(!memcmp(&x,&b,sizeof x));++n;}
++  std::printf("%d arbitrary exact-word differential roundtrips and verified default representation\n",n);}
