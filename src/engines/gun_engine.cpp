@@ -1,5 +1,6 @@
 #include "golx/progress.hpp"
 #include "gun_compact_motion.hpp"
+#include "gun_flight.hpp"
 #include "golx/engines/gun_engine.hpp"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <coroutine>
 #include <exception>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <sstream>
@@ -34,6 +36,7 @@
 #include "golx/cuda/gpu_rule_plan.hpp"
 #include "golx/cuda/gun_cuda.hpp"
 #include "gun_checkpoint_negatives.hpp"
+#include "gun_stream_splice.hpp"
 #include "golx/cuda/soup_cuda.hpp"
 
 namespace golx {
@@ -464,7 +467,7 @@ bool verify_gun_with_options(const Pattern2D& pat,
                              GunRecord& out_record,
                              int expected_period,
                              int max_period,
-                             bool require_k1_bbox_clearance) {
+                             bool require_k1_bbox_clearance, bool* strict_on_success=nullptr) {
     if (rule.lut[0] != 0) {
         throw std::invalid_argument("verify_gun_pattern does not support B0 rules (lut[0] == 1)");
     }
@@ -497,9 +500,21 @@ bool verify_gun_with_options(const Pattern2D& pat,
         sim2.set_cell(x, y, true);
     }
 
+    const bool use_splice = expected_period>0 && expected_period<=4096 &&
+        []{const char* e=std::getenv("GOLX_GUN_STREAM_SPLICE");return e&&std::string_view(e)=="1";}();
+    std::vector<detail::StreamBounds> source_envelope;
+    if(use_splice) {
+        source_envelope.reserve(size_t((expected_period+1)/2));
+        source_envelope.push_back({c0.min_x,c0.min_y,c0.max_x,c0.max_y});
+    }
     for (int t = 1; t <= search_max_p; ++t) {
         sim2.step(1);
         if (sim2.population() == 0) return false;
+        if(use_splice && !(t&1) && t<expected_period) {
+            detail::StreamBounds b;
+            if(!b.read(sim2))return false;
+            source_envelope.push_back(b);
+        }
         // With a fixed period P, a non-emitting phase cannot be an
         // ok_1 candidate; its ok_2 predicate matters only as the double
         // of an already-qualified earlier phase. Keep the unrestricted
@@ -574,7 +589,42 @@ bool verify_gun_with_options(const Pattern2D& pat,
         // Advance sim2 up to 3 * Pg to verify k = 1, 2, 3 and capture G_{Pg}, G_{2 Pg}, G_{3 Pg}
         // Notice sim2 might already be past Pg if search_max_p > Pg, so we simulate a clean grid
         // for G_0 -> G_{Pg} -> G_{2 Pg} -> G_{3 Pg} while checking |G_t| > 0!
-        if (!advance_sim2_to(3 * Pg)) return false;
+        bool spliced=false;
+        std::array<CellSet,2> detached;
+        // Earlier possible primitive periods need their own exact 2*t samples.
+        // If there is any such candidate, retain the full native trajectory.
+        if(use_splice && cur_t==Pg &&
+           std::none_of(ok_1.begin()+1,ok_1.begin()+Pg,[](uint8_t f){return f!=0;})){
+            CellSet emission;
+            // The filtered source is already sorted; only its bbox and exact
+            // normalized coordinates are needed to test the independent orbit.
+            for(auto xy:fixed_snapshots[0].sorted_cells)if(!c0.keys.count(pack_xy64(xy.first,xy.second)))
+                emission.sorted_cells.push_back(xy);
+            emission.recompute_bbox();
+            std::array<detail::StreamPhasePosition,2> phase;
+            if(detail::splice_stream_periods(compiled,emission.to_norm_pattern(),emission.min_x,emission.min_y,
+                                             Pg,source_envelope,phase)) {
+                spliced=true;
+                for(int k=0;k<2;++k) {
+                    detached[k]=CellSet::from_pattern(phase[k].pat,phase[k].x,phase[k].y);
+                    auto& whole=fixed_snapshots[k+1];const auto& prior=fixed_snapshots[k];
+                    whole.sorted_cells.reserve(prior.size()+detached[k].size());
+                    std::set_union(prior.sorted_cells.begin(),prior.sorted_cells.end(),
+                                    detached[k].sorted_cells.begin(),detached[k].sorted_cells.end(),
+                                    std::back_inserter(whole.sorted_cells),[](auto a,auto b) {
+                                        return a.second<b.second || (a.second==b.second && a.first<b.first);
+                                    });
+                    whole.keys.reserve(2*whole.sorted_cells.size()+1);
+                    for(auto[x,y]:whole.sorted_cells)whole.keys.insert(pack_xy64(x,y));
+                    whole.recompute_bbox();
+                    // C_0 was present at P and is retained by the proved unions.
+                    bool clear=true;
+                    for(auto[x,y]:halo2_only)if(fixed_snapshots[k+1].keys.count(pack_xy64(x,y))){clear=false;break;}
+                    ok_2[size_t(k+2)*Pg]=clear;
+                }
+            }
+        }
+        if (!spliced && !advance_sim2_to(3 * Pg)) return false;
         if (!ok_2[static_cast<size_t>(Pg)] ||
             !ok_2[static_cast<size_t>(2 * Pg)] ||
             !ok_2[static_cast<size_t>(3 * Pg)]) {
@@ -637,6 +687,7 @@ bool verify_gun_with_options(const Pattern2D& pat,
         ships.reserve(comps.size());
 
         bool all_ships_ok = true;
+        bool all_ships_clear_k1 = true;
         for (const auto& comp : comps) {
             PureShipInfo si = detect_pure_spaceship(comp.pattern, comp.min_x, comp.min_y, compiled, 1024);
             if (!si.valid) {
@@ -649,6 +700,7 @@ bool verify_gun_with_options(const Pattern2D& pat,
                                                 c0.min_x, c0.max_x, c0.min_y, c0.max_y,
                                                 si.dx, si.dy);
             if (!clears_k1) {
+                all_ships_clear_k1 = false;
                 if (require_k1_bbox_clearance) {
                     all_ships_ok = false;
                     break;
@@ -722,14 +774,15 @@ bool verify_gun_with_options(const Pattern2D& pat,
 
         // Stream Additivity & 3-Cycle Exactness:
         // Evolve S_1 alone for Pg and 2*Pg gens
-        SparseTileGrid stream_grid(&compiled);
-        for (const auto& [x, y] : s1.sorted_cells) {
-            stream_grid.set_cell(x, y, true);
+        CellSet f_p1,f_p2;
+        if(spliced) {
+            f_p1=std::move(detached[0]);f_p2=std::move(detached[1]);
+        }else{
+            SparseTileGrid stream_grid(&compiled);
+            for(const auto& [x,y]:s1.sorted_cells)stream_grid.set_cell(x,y,true);
+            stream_grid.step(Pg);f_p1=CellSet::from_grid(stream_grid);
+            stream_grid.step(Pg);f_p2=CellSet::from_grid(stream_grid);
         }
-        stream_grid.step(Pg);
-        const CellSet f_p1 = CellSet::from_grid(stream_grid);
-        stream_grid.step(Pg);
-        const CellSet f_p2 = CellSet::from_grid(stream_grid);
 
         if (f_p1.size() != s1.size() || f_p2.size() != s1.size()) continue;
 
@@ -815,6 +868,7 @@ bool verify_gun_with_options(const Pattern2D& pat,
         out_record.source_index = 0;
         out_record.verified = true;
         out_record.backend = "cpu";
+        if (strict_on_success) *strict_on_success=all_ships_clear_k1;
         return true;
     }
 
@@ -1126,11 +1180,17 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
 
     const bool use_compact_motion = rule.kind==RuleKind::B3S23 &&
         [] {const char* e=std::getenv("GOLX_GUN_COMPACT_MOTION");return e&&std::string_view(e)=="1";}();
+    const bool use_flight = cfg.max_time_sec <= 0 && rule.kind==RuleKind::B3S23 &&
+        []{const char* e=std::getenv("GOLX_GUN_FLIGHT");return e&&std::string_view(e)=="1";}();
+    const bool use_mixed = use_flight && [] {const char* e=std::getenv("GOLX_GUN_FLIGHT_MIXED");return e&&std::string_view(e)=="1";}();
+    detail::FlightPlan flight;
+    auto flight_cache=[]() -> detail::FlightCache& {thread_local detail::FlightCache c;return c;};
     auto strip_outward_ships = [&](const SparseTileGrid& grid, Pattern2D& out_core,
                                    int64_t& out_ox, int64_t& out_oy,
                                    bool& had_ships) -> bool {
         had_ships = false;
         std::vector<MooreComponent> comps = extract_moore_components(grid);
+        if(use_flight && &grid==&sim)flight.load(comps,flight_cache());
         if (comps.size() < 2) return false;
 
         struct CompTag {
@@ -1153,7 +1213,9 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
                 if (it != motions.end()) {
                     ct.si = it->second;
                 } else {
-                    if(!use_compact_motion || !detail::compact_motion(pattern,compiled,32,ct.si.dx,ct.si.dy)) {
+                    const auto* known=(key&&use_flight)?&flight_cache()(key):nullptr;
+                    if(known&&known->period) {ct.si={known->dx,known->dy};}
+                    else if(!use_compact_motion || !detail::compact_motion(pattern,compiled,32,ct.si.dx,ct.si.dy)) {
                         const auto ship = detect_pure_spaceship(pattern, ct.mc.min_x, ct.mc.min_y, compiled, 32);
                         if (ship.valid) ct.si={ship.dx,ship.dy};
                     }
@@ -1232,7 +1294,13 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
     };
 
     // Strip causally disconnected inert bystander components from a verified gun core
-    auto peel_inert_bystanders = [&](Pattern2D& core_pat, int pg) {
+    // Fixed period, same rule, identical normalized core: the relaxed
+    // proof has executed every strict test except the immediate ray predicate.
+    // Record that one predicate alongside the accepted full proof. No cached
+    // result is used when phase-zero stripping changed the input set.
+    struct PeelProof { GunRecord rec; bool strict=false; };
+    const bool reuse_proof=[] { const char* e=std::getenv("GOLX_GUN_PEELED_PROOF");return e && std::string_view(e)=="1"; }();
+    auto peel_inert_bystanders = [&](Pattern2D& core_pat, int pg, PeelProof* proof) {
         std::vector<MooreComponent> comps = extract_moore_components(core_pat);
         if (comps.size() <= 1) return;
 
@@ -1272,14 +1340,17 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
             trimmed.cells.emplace_back(x - minx, y - miny);
         }
         GunRecord test_rec;
-        if (verify_gun_with_options(trimmed, rule, compiled, test_rec, pg, pg, false)) {
+        if (verify_gun_with_options(trimmed, rule, compiled, test_rec, pg, pg, false,
+                                    proof ? &proof->strict : nullptr)) {
             core_pat = std::move(trimmed);
+            if(proof) proof->rec=std::move(test_rec);
         }
     };
 
     // Phase selection: try advancing up to 4*Pg cycles (and 0..Pg-1 intra-cycle phases) so S_1 clears C_0 bbox
     auto try_phase_adjust_and_verify = [&](Pattern2D cand_core, int pg, int settle_g) -> bool {
-        peel_inert_bystanders(cand_core, pg);
+        PeelProof proof;
+        peel_inert_bystanders(cand_core, pg, reuse_proof?&proof:nullptr);
 
         // First try strict k1 bbox clearance across up to Pg phases (including phase 0)
         SparseTileGrid pgrid(&compiled);
@@ -1294,7 +1365,9 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
                 cur_core = pgrid.to_pattern();
             }
             GunRecord rec;
-            if (verify_gun_with_options(cur_core, rule, compiled, rec, pg, pg, true)) {
+            bool known = ph==0 && proof.rec.verified && !had_ships;
+            if (known ? proof.strict : verify_gun_with_options(cur_core, rule, compiled, rec, pg, pg, true)) {
+                if(known) rec=std::move(proof.rec);
                 rec.settle_gen = settle_g + ph;
                 rec.source_index = source_index;
                 rec.backend = backend_name;
@@ -1317,7 +1390,9 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
                 }
             }
             GunRecord rec;
-            if (verify_gun_with_options(cand_core, rule, compiled, rec, pg, pg, false)) {
+            const bool known = cycle==0 && proof.rec.verified;
+            if (known || verify_gun_with_options(cand_core, rule, compiled, rec, pg, pg, false)) {
+                if(known) rec=std::move(proof.rec);
                 rec.settle_gen = settle_g + cycle * pg;
                 rec.source_index = source_index;
                 rec.backend = backend_name;
@@ -1440,7 +1515,24 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
         return false;
     };
 
+    auto advance_flight=[&](int end,bool settling) {
+        const int span=end-cur_g;
+        if(!use_flight || span<=0)return true;
+        if(!flight.prove(span)){
+            if(!use_mixed){flight.reset();return true;}
+            return flight.advance_mixed(sim,span,[&](uint64_t pop){
+                pop_hist.push_back(pop);++cur_g;
+                return !(settling && (cur_g&63)==0 && cur_g<end && is_pop_settled());
+            });
+        }
+        for(int i=1;i<=span;i++){
+            pop_hist.push_back(flight.population(i));++cur_g;
+            if(settling && (cur_g&63)==0 && cur_g<end && is_pop_settled())return false;
+        }
+        flight.store(sim,span);return true;
+    };
     for (int cp : checkpoints) {
+        if(!advance_flight(cp,true))co_return false;
         while (cur_g < cp) {
             sim.step(1);
             ++cur_g;
@@ -1475,7 +1567,9 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
         if (!defer_probe && !(co_yield base_core) && probe_core(base_core, first_gen)) co_return true;
 
         if (has_later) {
-            for (int i = 0; i < delay; ++i) {
+            const int later_g=cur_g+delay;
+            advance_flight(later_g,false);
+            while(cur_g<later_g) {
                 sim.step();
                 ++cur_g;
                 const uint64_t p = sim.population();
