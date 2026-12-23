@@ -1,0 +1,568 @@
+--- a/src/cuda/gun_cuda.cu
++++ b/src/cuda/gun_cuda.cu
+@@ -15,6 +15,7 @@
+ #include "gpu_kernels_common.cuh"
+ #include "gun_witness_cone.hpp"
+ #include "gun_wide_absence.hpp"
++#include "gun_postpeel_trace.hpp"
+ #include <cstdlib>
+ 
+ namespace golx::cuda {
+@@ -380,8 +381,8 @@
+ //   - Promotes ONLY genuine >128x128 expanders to Stage C (256x256)
+ // =============================================================================
+ 
+-template <GpuRuleTier Tier, bool Columns = false>
+-__global__ void gun_stage_b_128_kernel(const uint32_t* __restrict__ d_b_indices,
++template <GpuRuleTier Tier, bool Columns, bool PostPeel>
++__device__ __forceinline__ void gun_stage_b_impl(const uint32_t* __restrict__ d_b_indices,
+                                        const uint64_t* __restrict__ d_b_rows,
+                                        const int* __restrict__ d_b_gen,
+                                        uint32_t num_b,
+@@ -390,7 +391,8 @@
+                                        uint32_t* __restrict__ d_c_indices,
+                                        uint4* __restrict__ d_c_rows,
+                                        int* __restrict__ d_c_gen,
+-                                       uint32_t* __restrict__ d_c_count) {
++                                       uint32_t* __restrict__ d_c_count,
++                                       detail::GunPostPeelTrace* __restrict__ proof_gen = nullptr) {
+     extern __shared__ uint32_t s_dyn_regs[];
+     __shared__ uint32_t s_plane[2][130][5];
+     __shared__ uint64_t s_w0[4];
+@@ -404,6 +406,7 @@
+     __shared__ uint32_t s_nships;
+     __shared__ uint32_t s_ship_blocked[8];
+     __shared__ int s_flag;
++    __shared__ unsigned s_events;
+     __shared__ uint32_t s_c_slot;
+ 
+     const uint32_t p_idx = blockIdx.x;
+@@ -415,6 +418,7 @@
+     const int y = static_cast<int>(tid);
+ 
+     if (tid == 0u) {
++        if constexpr (PostPeel) s_events = 0u;
+         for (int w = 0; w < 4; ++w) {
+             s_plane[0][0][w] = 0u;
+             s_plane[0][129][w] = 0u;
+@@ -450,6 +454,23 @@
+     bool rejected = false;
+     const bool has_ships = (c_gun_ships.num_entries > 0u);
+ 
++    // Brent samples only complete, nonempty post-peel states. A thread owns
++    // one row of the anchor; no fingerprints or truncated geometries are used.
++    // A uses this allocation only before B. B promotes at most num_b items
++    // into C's prefix. Its launch guarantees another num_b slots fit; each
++    // CTA owns a disjoint tail slot until the stream starts C.
++    uint4* const anchor_row = PostPeel ? d_c_rows + (size_t(num_b)+p_idx)*128u+tid : nullptr;
++
++    auto trace_end = [&](int reason) {
++        if constexpr (Columns) {
++            if (proof_gen) {
++                auto& tr = proof_gen[orig_idx];
++                if (tid == 0u) { tr.b_end = gen; tr.b_reason = reason + 1; }
++                tr.phase[tid][0] = cur.x; tr.phase[tid][1] = cur.y;
++                tr.phase[tid][2] = cur.z; tr.phase[tid][3] = cur.w;
++            }
++        }
++    };
+     auto load_row = [&](int b, int row_slot) -> uint4 {
+         return make_uint4(s_plane[b][row_slot][0], s_plane[b][row_slot][1],
+                           s_plane[b][row_slot][2], s_plane[b][row_slot][3]);
+@@ -558,6 +579,16 @@
+                 }
+                 __syncthreads();
+ 
++                // An overflowing cap chooses an unspecified eight matches.
++                // Never extend a deterministic interval through this event,
++                // even if every selected ship happens to be blocked.
++                const bool canonical = s_nships <= 8u;
++                if constexpr (PostPeel) {
++                    if (!canonical) {
++                        if (tid == 0u) s_events = 0u;
++                        if (tid == 0u && proof_gen) ++proof_gen[orig_idx].ambiguous;
++                    }
++                }
+                 const uint32_t nships = (s_nships > 8u) ? 8u : s_nships;
+                 if (nships > 0u) {
+                     const uint32_t r4_chk[4] = {cur.x, cur.y, cur.z, cur.w};
+@@ -588,10 +619,41 @@
+                             match_streak = 0;
+                             last_match_dp = -1;
+                         }
++                        if constexpr (PostPeel)
++                            if (canonical && gen >= 64 && tid == 0u) ++s_events;
+                         if (!__syncthreads_or((cur.x | cur.y | cur.z | cur.w) != 0u)) {
+                             rejected = true;
+                             break;
+                         }
++                        if constexpr (PostPeel) {
++                            if (gen >= 64 && canonical) {
++                                // Same full even board at two eligible events implies
++                                // same future decisions: odd state is recomputed, p2
++                                // is skipped once, and the match streak is reset.
++                                // Both events are 0 mod 4 in the fixed cadence. A
++                                // ring slot can be used only when age > 4*d + 4,
++                                // so its compared sample was strictly after this
++                                // event, regardless of the prior fill or rotation.
++                                bool equal = false;
++                                const unsigned event = s_events;
++                                if (event > 1u) {
++                                    const uint4 a = *anchor_row;
++                                    equal = __syncthreads_and(cur.x == a.x && cur.y == a.y &&
++                                                              cur.z == a.z && cur.w == a.w);
++                                }
++                                if (equal) {
++                                    trace_end(1);
++                                    if (tid == 0u) {
++                                        d_hit_flags[orig_idx] = 1u; // native B-at-horizon reason
++                                        if (proof_gen) proof_gen[orig_idx].generation = gen;
++                                    }
++                                    return;
++                                }
++                                // Anchor after events 1,2,4,8,... . The int
++                                // horizon and four-tick cadence bound the counter.
++                                if ((event & (event-1u)) == 0u) *anchor_row = cur;
++                            }
++                        }
+                     }
+                 }
+             }
+@@ -657,11 +719,13 @@
+     }
+ 
+     if (rejected) {
++        trace_end(0);
+         if (tid == 0u) d_hit_flags[orig_idx] = 0u;
+         return;
+     }
+ 
+     if (border) {
++        trace_end(2);
+         if (tid == 0u) {
+             s_c_slot = atomicAdd(d_c_count, 1u);
+             d_c_indices[s_c_slot] = orig_idx;
+@@ -672,9 +736,40 @@
+         return;
+     }
+ 
++    trace_end(1);
+     if (tid == 0u) d_hit_flags[orig_idx] = 1u;
+ }
+ 
++template <GpuRuleTier Tier, bool Columns = false>
++__global__ void gun_stage_b_128_kernel(
++    const uint32_t* ids, const uint64_t* rows, const int* generations, uint32_t n,
++    int horizon, uint8_t* flags, uint32_t* c_ids, uint4* c_rows, int* c_gens,
++    uint32_t* c_count) {
++    gun_stage_b_impl<Tier, Columns, false>(
++        ids, rows, generations, n, horizon, flags, c_ids, c_rows, c_gens, c_count, nullptr);
++}
++
++// Apply the occupancy bound only to this new physical backend.
++template <GpuRuleTier Tier, bool Columns = false>
++__global__ __launch_bounds__(128,8) void gun_stage_b_postpeel_128_kernel(
++    const uint32_t* ids, const uint64_t* rows, const int* generations, uint32_t n,
++    int horizon, uint8_t* flags, uint32_t* c_ids, uint4* c_rows, int* c_gens,
++    uint32_t* c_count) {
++    gun_stage_b_impl<Tier, Columns, true>(
++        ids, rows, generations, n, horizon, flags, c_ids, c_rows, c_gens, c_count, nullptr);
++}
++
++// Same implementation, separate observable instantiations for the hardware
++// oracle so trace addresses never increase production register pressure.
++template <bool PostPeel>
++__global__ __launch_bounds__(128,8) void gun_stage_b_trace_128_kernel(
++    const uint32_t* ids, const uint64_t* rows, const int* generations, uint32_t n,
++    int horizon, uint8_t* flags, uint32_t* c_ids, uint4* c_rows, int* c_gens,
++    uint32_t* c_count, detail::GunPostPeelTrace* trace) {
++    gun_stage_b_impl<GpuRuleTier::IntPatch, true, PostPeel>(
++        ids, rows, generations, n, horizon, flags, c_ids, c_rows, c_gens, c_count, trace);
++}
++
+ // =============================================================================
+ // Stage C Kernel: 256x256 Full-Horizon Gun Filter (128 threads/block = 2 rows/thread)
+ //   - Double-buffered s_plane[2][258][9] (last word pads the shared stride)
+@@ -1378,7 +1473,7 @@
+                          uint32_t chunk_n,
+                          int screen_gen,
+                          int max_gen,
+-                         int max_period) {
++                         int max_period, detail::GunPostPeelTrace* postpeel_proof = nullptr) {
+     const bool need_regs = (Tier == GpuRuleTier::Robdd3Lut);
+     const size_t dyn_bytes = need_regs ? (static_cast<size_t>(plan.num_regs) * 128u * sizeof(uint32_t)) : 0u;
+     const int base_horizon = std::max(screen_gen, max_gen);
+@@ -1420,9 +1515,35 @@
+ 
+     const uint32_t nb = ws.h_counts[0];
+     if (nb > 0u) {
+-        gun_stage_b_128_kernel<Tier, Columns><<<nb, 128, dyn_bytes, ws.stream>>>(
+-            ws.d_b_indices, ws.d_b_rows, ws.d_b_gen, nb, gpu_horizon,
+-            ws.d_hit_flags, ws.d_c_indices, ws.d_c_rows, ws.d_c_gen, ws.d_c_count);
++        // Separate compiled backend: no extra register state in the ordinary
++        // B3 / generic kernels. The center-column specialization has long
++        // deterministic emitting orbits; eligibility comes from the LUT, not
++        // the seed, batch index, geometry or benchmark.
++        bool launched = false;
++        if constexpr (Columns) {
++            const char* v = std::getenv("GOLX_GUN_POSTPEEL_CYCLE");
++            const bool postpeel = v && *v == '1' && nb <= chunk_n/2u;
++            if (postpeel_proof) {
++                if (postpeel)
++                    gun_stage_b_trace_128_kernel<true><<<nb, 128, dyn_bytes, ws.stream>>>(
++                        ws.d_b_indices, ws.d_b_rows, ws.d_b_gen, nb, gpu_horizon,
++                        ws.d_hit_flags, ws.d_c_indices, ws.d_c_rows, ws.d_c_gen, ws.d_c_count, postpeel_proof);
++                else
++                    gun_stage_b_trace_128_kernel<false><<<nb, 128, dyn_bytes, ws.stream>>>(
++                        ws.d_b_indices, ws.d_b_rows, ws.d_b_gen, nb, gpu_horizon,
++                        ws.d_hit_flags, ws.d_c_indices, ws.d_c_rows, ws.d_c_gen, ws.d_c_count, postpeel_proof);
++                launched = true;
++            } else if (postpeel) {
++                gun_stage_b_postpeel_128_kernel<Tier, Columns><<<nb, 128, dyn_bytes, ws.stream>>>(
++                    ws.d_b_indices, ws.d_b_rows, ws.d_b_gen, nb, gpu_horizon,
++                    ws.d_hit_flags, ws.d_c_indices, ws.d_c_rows, ws.d_c_gen, ws.d_c_count);
++                launched = true;
++            }
++        }
++        if (!launched)
++            gun_stage_b_128_kernel<Tier, Columns><<<nb, 128, dyn_bytes, ws.stream>>>(
++                ws.d_b_indices, ws.d_b_rows, ws.d_b_gen, nb, gpu_horizon,
++                ws.d_hit_flags, ws.d_c_indices, ws.d_c_rows, ws.d_c_gen, ws.d_c_count);
+         if (cudaGetLastError() != cudaSuccess) return false;
+ 
+         if (cudaMemcpyAsync(&ws.h_counts[1], ws.d_c_count, sizeof(uint32_t), cudaMemcpyDeviceToHost, ws.stream) != cudaSuccess ||
+@@ -1458,7 +1579,7 @@
+                    uint32_t chunk_n,
+                    int screen_gen,
+                    int max_gen,
+-                   int max_period) {
++                   int max_period, detail::GunPostPeelTrace* postpeel_proof = nullptr) {
+     switch (plan.tier) {
+         case GpuRuleTier::B3S23Fast:
+             return dispatch_gun_stages<GpuRuleTier::B3S23Fast>(
+@@ -1472,7 +1593,8 @@
+             if (plan.use_center_columns()) {
+                 return dispatch_gun_stages<GpuRuleTier::IntPatch, true>(
+                     ws, plan, source_mode, base_soup_idx, prefix_len, sym_spec,
+-                    prng_seed_hash, width, height, density_pct, chunk_n, screen_gen, max_gen, max_period);
++                    prng_seed_hash, width, height, density_pct, chunk_n, screen_gen, max_gen,
++                    max_period, postpeel_proof);
+             }
+             return dispatch_gun_stages<GpuRuleTier::IntPatch>(
+                 ws, plan, source_mode, base_soup_idx, prefix_len, sym_spec,
+@@ -1718,7 +1840,7 @@
+     (void)lease.ws->ensure(0,0,0);
+ }
+ 
+-bool screen_guns_reaction_cuda_ptr(const GpuRulePlan& plan,
++static bool screen_guns_reaction_impl(const GpuRulePlan& plan,
+                                    const std::array<uint64_t, 64>* seeds,
+                                    size_t count,
+                                    int screen_gen,
+@@ -1726,7 +1848,7 @@
+                                    int min_period,
+                                    int max_period,
+                                    const GpuShipPeelTable* ship_table,
+-                                   std::vector<uint8_t>& out_hit_flags) {
++                                   std::vector<uint8_t>& out_hit_flags, detail::GunPostPeelTrace* proof) {
+     (void)min_period;
+     out_hit_flags.assign(count, 0u);
+     if (!is_cuda_available()) return false;
+@@ -1761,7 +1883,8 @@
+         }
+ 
+         if (!run_gun_chunk(ws, device_plan, 2, 0ULL, 0u, dummy_sym, 0ULL, 0, 0, 0,
+-                           chunk_n, eff_screen_gen, eff_max_gen, max_period)) {
++                           chunk_n, eff_screen_gen, eff_max_gen, max_period,
++                           proof ? proof + offset : nullptr)) {
+             return false;
+         }
+ 
+@@ -1772,6 +1895,34 @@
+     return true;
+ }
+ 
++bool screen_guns_reaction_cuda_ptr(const GpuRulePlan& plan,
++                                   const std::array<uint64_t, 64>* seeds, size_t count,
++                                   int screen_gen, int max_gen, int min_period, int max_period,
++                                   const GpuShipPeelTable* table, std::vector<uint8_t>& flags) {
++    return screen_guns_reaction_impl(plan, seeds, count, screen_gen, max_gen,
++                                     min_period, max_period, table, flags, nullptr);
++}
++
++// Test-only observation of the actual device branch. Production callers
++// pass nullptr: no diagnostic allocation, host transfer, or stream wait.
++bool detail::trace_postpeel_cuda(const GpuRulePlan& plan,
++                                 const std::vector<std::array<uint64_t,64>>& seeds,
++                                 const GpuShipPeelTable& table, int horizon,
++                                 std::vector<uint8_t>& flags, std::vector<detail::GunPostPeelTrace>& generations) {
++    generations.assign(seeds.size(), {});
++    if (seeds.empty()) { flags.clear(); return true; }
++    const size_t nbytes = seeds.size() * sizeof(detail::GunPostPeelTrace);
++    detail::GunPostPeelTrace* trace = nullptr;
++    if (cudaMalloc(&trace, nbytes) != cudaSuccess) return false;
++    const bool ok = cudaMemset(trace, 0, nbytes) == cudaSuccess &&
++        cudaDeviceSynchronize() == cudaSuccess &&
++        screen_guns_reaction_impl(plan, seeds.data(), seeds.size(), horizon, horizon,
++                                  4, 256, &table, flags, trace) &&
++        cudaMemcpy(generations.data(), trace, nbytes, cudaMemcpyDeviceToHost) == cudaSuccess;
++    cudaFree(trace);
++    return ok;
++}
++
+ bool screen_guns_reaction_cuda(const GpuRulePlan& plan,
+                                const std::vector<std::array<uint64_t, 64>>& seeds,
+                                int screen_gen,
+--- /dev/null
++++ b/src/cuda/gun_postpeel_trace.hpp
+@@ -0,0 +1,16 @@
++#pragma once
++#include "golx/cuda/gun_cuda.hpp"
++// Test-only facade; no changes to the public screen or fixed-core interfaces.
++namespace golx::cuda::detail {
++struct GunPostPeelTrace {
++    int generation = 0;
++    unsigned ambiguous = 0;
++    int b_end = 0, b_reason = 0; // 0 = not admitted; otherwise raw B reason + 1
++    uint32_t phase[128][4]{};
++};
++#ifdef GOLX_HAS_CUDA
++bool trace_postpeel_cuda(const GpuRulePlan&, const std::vector<std::array<uint64_t,64>>&,
++                         const GpuShipPeelTable&, int horizon,
++                         std::vector<uint8_t>& flags, std::vector<GunPostPeelTrace>& trace);
++#endif
++}
+--- /dev/null
++++ b/tests/test_gun_postpeel_cycle.cpp
+@@ -0,0 +1,231 @@
++// Different fill levels, rotations and deliberately matching stale hashes may
++// change a native detector only if they remain visible after an anchor peel.
++// Compare every original predicate with an independently indexed event log.
++#include "golx/common/rle.hpp"
++#include "golx/common/hashsoup.hpp"
++#include "golx/core/bit_sim.hpp"
++#include "golx/cuda/soup_cuda.hpp"
++#include "../src/cuda/gun_postpeel_trace.hpp"
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <iostream>
++#include <random>
++#include <stdexcept>
++#include <string>
++#include <vector>
++using namespace golx;
++using Rows = std::array<uint64_t,64>;
++static void require(bool cond, const char* message) { if (!cond) throw std::runtime_error(message); }
++
++static void history_oracle() {
++    std::mt19937 rng(0x58f72c41);
++    size_t decisions=0, hits=0, rejected_stale=0;
++    for (int experiment=0; experiment<600; ++experiment) {
++        const unsigned initial=rng()%200;
++        std::array<unsigned,64> slots; for(auto& x:slots)x=rng()%6;
++        unsigned ring_count=initial;
++        int absolute=64+4*(rng()%250); int last_peel=absolute;
++        int ring_dp=-1,list_dp=-1,ring_run=0,list_run=0;
++        std::vector<unsigned> since;
++        for(int i=0;i<420;++i,absolute+=4) {
++            // Alternating stationary, periodic and noisy emission intervals.
++            if(i==0 || rng()%58==0) {
++                last_peel=absolute;since.clear();ring_dp=list_dp=-1;ring_run=list_run=0;
++            }
++            const unsigned value=experiment%3==0 ? (i%5) : experiment%3==1 ? rng()%6 : ((i/72)&1 ? 0 : i%17);
++            int m=-1;
++            for(int d=1;d<=63&&unsigned(d)<=ring_count;++d) {
++                if(slots[(ring_count-d)&63]!=value)continue;
++                if(absolute-last_peel>4*d+4){m=d;break;}
++                ++rejected_stale;
++            }
++            int l=-1;
++            for(int j=int(since.size())-1;j>=2 && int(since.size())-j<=63;--j)
++                if(since[j]==value){l=int(since.size())-j;break;}
++            auto detect=[](int found,int& prev,int& streak){
++                if(found>0&&found==prev)++streak;
++                else{prev=found;streak=(found>0);}
++                return streak>=2;
++            };
++            require(m==l,"pre-peel hash ring influenced a post-peel decision");
++            const bool r=detect(m,ring_dp,ring_run);
++            require(r==detect(l,list_dp,list_run),"streak changed after anchor");
++            hits+=r;++decisions;
++            slots[ring_count++&63]=value;since.push_back(value);
++        }
++    }
++    require(hits>1000&&rejected_stale>1000,"weak cadence oracle coverage");
++    std::cout<<"history oracle: "<<decisions<<" full slot decisions; "<<hits<<" detects; "<<rejected_stale<<" protected stale matches\n";
++}
++
++struct Case {Rows seed{}; bool clean_emitter=false; bool packed_ships=false;};
++static std::vector<Case> fixtures(const cuda::GpuShipPeelTable& ships) {
++    std::vector<Case> out;
++    std::mt19937 rng(91371);
++    for(int i=0;i<56;i++){
++        Case c; int x0=(i*7)%48,y0=(i*17)%48;
++        for(int y=0;y<12;++y)for(int x=0;x<14;++x)if(rng()%5<2)c.seed[y+y0]|=uint64_t{1}<<(x+x0);
++        out.push_back(c);
++    }
++    auto add=[](Case& c,const Pattern2D& p,int dx,int dy,int op){
++        for(auto [x,y]:p.cells) {
++            if(op&1) x=p.width-1-x;
++            if(op&2) y=p.height-1-y;
++            if(op&4) std::swap(x,y);
++            require(0<=dx+x&&dx+x<64&&0<=dy+y&&dy+y<64,"fixture out of coordinates");
++            c.seed[dy+y]|=uint64_t{1}<<(dx+x);
++        }
++    };
++    // Two minimal independent starting cores of the center-toggle rule;
++    // rotated/shifted, with its emitted ships in all four directions.
++    for(auto rle:{"3b2o$ob2o$bo2bo$3o$o8$o$3o$bo2bo$ob2o$3b2o!","3bo$3o$3o10$3o$3o$3bo!"}) {
++        const auto p=parse_rle(rle);
++        for(int k=0;k<8;++k)for(auto pos:{std::pair<int,int>{22,19},{4,9},{39,37}}) {
++            Case c; c.clean_emitter=true;add(c,p,pos.first,pos.second,k);out.push_back(c);
++        }
++        for(int k=0;k<8;++k) {Case c;add(c,p,11,19,k);c.seed[20+k]|=uint64_t{1}<<(12+k);out.push_back(c);}
++    }
++    // Ten identical horizontal outgoing ships at the same x cross the B rim
++    // together. The eight unblocked entries actually processed are unordered;
++    // the other two must make ANY encompassing interval ineligible.
++    const cuda::GpuShipEntry* e=nullptr;
++    for(unsigned i=0;i<ships.num_entries;++i) {
++        const auto& t=ships.entries[i];if(t.dx<0&&t.dy==0&&t.h<=4&&t.w<=5){e=&t;break;}
++    }
++    require(e!=nullptr,"missing horizontal fixture ship");
++    for(int x0:{0,5,16,26}) for(int n:{7,8,9,10}) {
++        Case c;c.packed_ships=n>8;
++        for(int i=0;i<n;++i)for(int y=0;y<e->h;++y)for(int x=0;x<e->w;++x)
++            if(e->bb&(uint64_t{1}<<(8*y+x)))c.seed[6*i+y]|=uint64_t{1}<<(x+x0);
++        out.push_back(c);
++    }
++    // True border-256 exits under an alternate (not benchmark) seed prefix.
++    for(int k:{127,145,229,348,405}) {
++        const auto h=hashsoup("postpeel-independent-case-"+std::to_string(k),"D2_+1");
++        Case c;const int cx=(64-h.width)/2,cy=(64-h.height)/2;
++        for(int y=0;y<h.height;++y)c.seed[cy+y]=h.rows[y]<<cx;
++        out.push_back(c);
++    }
++    // A fixed block beside a disconnected period-two apparatus, in both row
++    // orientations and with activity straddling the original 32-bit seam.
++    for(int op:{0,4}) {Case c;
++        add(c,parse_rle("2o$2o!"),6,6,0);
++        add(c,parse_rle("3o!"),31,35,op);out.push_back(c);
++    }
++    out.push_back({});
++    return out;
++}
++
++static void mode(bool on) {
++#ifdef _WIN32
++    _putenv_s("GOLX_GUN_POSTPEEL_CYCLE",on?"1":"0");
++#else
++    setenv("GOLX_GUN_POSTPEEL_CYCLE",on?"1":"0",1);
++#endif
++}
++
++int main(int argc, char** argv) {
++    history_oracle();
++    const auto r=parse_rule("B3/S2-i34q");const CompiledRule cr(r);
++    const auto table=cuda::build_gpu_ship_peel_table(cr);const auto f=fixtures(table);
++    std::cout<<"prepared "<<f.size()<<" seeds\n";
++#ifdef GOLX_HAS_CUDA
++    if(!cuda::is_cuda_available()){std::cout<<"SKIP: no GPU\n";return 0;}
++    const auto plan=cuda::build_gpu_rule_plan(cr);
++    if(argc==2 && std::string(argv[1])=="--actual-g4") {
++        using Trace=cuda::detail::GunPostPeelTrace;
++        std::vector<Rows> jobs(32768);
++        for(size_t i=0;i<jobs.size();++i) {
++            const auto p=hashsoup("m5_int_gun_"+std::to_string(i),"D2_+1");
++            for(int y=0;y<p.height;++y) jobs[i][(64-p.height)/2+y]=p.rows[y]<<((64-p.width)/2);
++        }
++        std::vector<Trace> a,b;std::vector<uint8_t> fa,fb;
++        mode(false);require(cuda::detail::trace_postpeel_cuda(plan,jobs,table,2048,fa,a),"original actual G4");
++        mode(true);require(cuda::detail::trace_postpeel_cuda(plan,jobs,table,2048,fb,b),"optimized actual G4");
++        require(fa==fb&&fb.size()==jobs.size(),"actual G4 raw flags mismatch");
++        uint64_t total=14695981039346656037ull;int nh=0,np=0;
++        for(size_t i=0;i<jobs.size();++i) {
++            const auto& x=a[i];const auto& y=b[i];
++            require(!x.generation&&!y.ambiguous,"unexpected ambiguous actual input");
++            if(!y.generation) require(x.b_reason==y.b_reason&&x.b_end==y.b_end&&
++                !std::memcmp(x.phase,y.phase,sizeof(x.phase)),"actual G4 legacy rejection or promotion changed");
++            else require(x.b_end==6144&&x.b_reason==2&&y.b_reason==2&&y.b_end==y.generation&&
++                         y.generation%4==0,"actual G4 reference horizon changed");
++            uint64_t sig=14695981039346656037ull;
++            auto word=[&](uint32_t v){for(unsigned j=0;j<4;++j){sig^=(v>>(8*j))&255u;sig*=1099511628211ull;}};
++            word(fb[i]);word(y.generation);word(y.b_end);word(y.b_reason);
++            for(const auto& row:y.phase)for(uint32_t q:row)word(q);
++            for(unsigned j=0;j<8;++j){total^=(sig>>(8*j))&255u;total*=1099511628211ull;}
++            nh+=fb[i]!=0;np+=y.generation!=0;
++        }
++        std::cout<<"actual G4: "<<jobs.size()<<" complete per-source endpoint reason/generation/phase records; raw="<<nh
++                 <<" postpeel="<<np<<" digest="<<std::hex<<total<<std::dec<<std::endl;
++        require(nh==189 && np==51 && total==0xb009e19f1d1e649bull,"actual G4 literal endpoint digest");
++        return 0;
++    }
++    std::vector<Rows> seeds;for(const auto& c:f)seeds.push_back(c.seed);
++    // The generic opportunistic backend borrows disjoint unused promotion
++    // space. Empty inputs occupy source slots but cannot produce B jobs.
++    seeds.resize(2*seeds.size());
++    int positives=0,overflow=0;size_t compared=0;
++    // Goldens were produced independently: serial literal ship selection,
++    // complete 64/128/256-square host boards, native hash ring, same event
++    // sampling, and every candidate run on past the proof until termination.
++    // Hash only canonical fixtures; an ambiguous subset is intentionally
++    // unspecified, and tested for final status against the old GPU below.
++    constexpr uint64_t signatures[] = {
++        0x95f8de384c65d706ull, 0x9ab411fd781d1f7dull, 0xd8b4799bf90089dull, 0x3cb55d85a5880a07ull, 0x1bfdcfde1099e9bull, 0xdc19363fcca6beb9ull, 0x7dd68e68b28740bcull
++    };
++    size_t group=0; size_t boundary=0;
++    for(int horizon:{61,64,127,191,254,256,3003}) {
++        uint64_t signature=14695981039346656037ull;
++        std::vector<uint8_t> legacy,fast;std::vector<cuda::detail::GunPostPeelTrace> t0,t1;
++        mode(false);require(cuda::detail::trace_postpeel_cuda(plan,seeds,table,horizon,legacy,t0),"original device screen");
++        mode(true);require(cuda::detail::trace_postpeel_cuda(plan,seeds,table,horizon,fast,t1),"cycle device screen");
++        std::vector<uint8_t> public_raw;
++        require(cuda::screen_guns_reaction_cuda(plan,seeds,horizon,4,256,public_raw,horizon,&table) &&
++                public_raw==fast,"diagnostic vs production raw screen");
++        require(legacy.size()==seeds.size()&&legacy==fast,"raw screen reason changed");
++        for(size_t i=0;i<seeds.size();++i) {
++            require(!t0[i].generation&&!t0[i].ambiguous,"proof unexpectedly running in legacy path");
++            const int ceiling=horizon>=256?std::max(horizon+4096,6144):horizon;
++            if(t1[i].generation) {
++                require(fast[i]==1&&t1[i].generation>=64&&t1[i].generation%4==0&&t1[i].generation<=ceiling,"invalid recurrence trace");
++                if(i<f.size()&&f[i].clean_emitter)++positives;
++            }
++            if(i<f.size()&&f[i].packed_ships&&t1[i].ambiguous)++overflow;
++            if(i<f.size() && !f[i].packed_ships) {
++                const auto& a=t0[i];const auto& b=t1[i];
++                if (!b.generation)
++                    require(a.b_reason==b.b_reason && a.b_end==b.b_end &&
++                            !std::memcmp(a.phase,b.phase,sizeof(a.phase)),"native non-proof endpoint changed");
++                else require(a.b_reason==2 && b.b_reason==2 && b.b_end==b.generation &&
++                             a.b_end==(ceiling & ~1), "native B horizon did not match the proof");
++                auto word=[&](uint32_t v) {
++                    for(unsigned j=0;j<4;++j) { signature^=(v>>(8*j))&255u; signature*=1099511628211ull; }
++                };
++                word(fast[i]);word(b.generation);word(b.b_end);word(b.b_reason);
++                for(const auto& row:b.phase) for(uint32_t q:row) word(q);
++            }
++            boundary+=fast[i]==2;
++            ++compared;
++        }
++        if(signature!=signatures[group])std::cerr<<"horizon "<<horizon<<" CPU vs GPU trace: "<<std::hex<<signatures[group]<<" vs "<<signature<<std::dec<<'\n';
++        require(signature==signatures[group++],"first device proof generation or native endpoint disagrees with the literal oracle");
++    }
++    require(boundary>=10,"native border exits not exercised");
++    require(positives>=48,"clean gun full-board recurrence never triggered");
++    require(overflow>0,"eight-match ambiguity guard was not exercised");
++    // Every pattern starts on the A border; no spare B-sized tail remains.
++    // Public semantics must be provided by the normal no-certificate kernel.
++    const std::vector<Rows> full(17,[] {Rows x{};x[0]=7u;x[20]=uint64_t(3)<<20;return x;}());
++    std::vector<uint8_t> fallback;std::vector<cuda::detail::GunPostPeelTrace> tf;
++    require(cuda::detail::trace_postpeel_cuda(plan,full,table,256,fallback,tf),"insufficient-scratch call");
++    for(const auto& t:tf) require(!t.generation&&!t.ambiguous,"borrowed an occupied promotion slot");
++    std::cout<<"T4-compatible screen: "<<compared<<" whole raw decisions, "<<positives<<" clean emitter certificates and "<<overflow<<" actual overflowing convoy cases\n";
++#endif
++    return 0;
++}
