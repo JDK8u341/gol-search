@@ -1,0 +1,50 @@
+--- a/docs/CUDA_STARTUP.md
++++ b/docs/CUDA_STARTUP.md
+@@ -39,3 +39,24 @@
+ original timer. Its G2 process wall was effectively unchanged (1.001×), so
+ there is no automatic in-engine override. For comparisons, use the launcher
+ for both binaries or for neither, and record both engine and wall times.
++
++## Which setting matters?
++
++A second diagnostic isolated one setting per fresh process. On this driver,
++primary-context creation took 115.7 ms by default, 66.9 ms with two connections,
++and 53.9 ms with one. Changing only the preload or module/data loading setting
++left it at 113.8–115.5 ms. These are initialization diagnostics, not search times.
++
++For a short **G2** search, the simpler per-command option is
++`CUDA_DEVICE_MAX_CONNECTIONS=2 ./build/golx ...`. With the other three variables
++unset, V4b was faster with two vs default in four of five pairs (median paired
++ratio 1.234×). Going from two to one made G2 slower in all five direct pairs.
++For short **G4**, two beat default and one beat two in all five pairs. Do **not**
++set this globally: for long-running G1, one connection lost to two in four
++of five pairs, and two beat default only twice.
++
++With two connections given to **both** historical and current binaries, observed
++G1/G2/G4 engine speedups were 2.476×/4.057×/6.732× respectively; at one connection
++they were 1.827×/4.794×/7.145×. These are separate, variable five-pair runs, not a
++reason to favor one for G2 over the direct test, and none replaces the official
++unmodified-environment performance gate.
+--- a/docs/CUDA_STARTUP.zh-CN.md
++++ b/docs/CUDA_STARTUP.zh-CN.md
+@@ -30,3 +30,20 @@
+ CLI 原有的 CUDA 可用性检查发生在引擎计时开始之前。另一个实验保留原计时边界，在该检查
+ 之后、刚进入引擎计时段时设置同样的变量，G2 外部进程耗时几乎不变（1.001×），因此不在
+ 引擎中自动覆盖。对照时应当两边同时用或同时不用这项设置，并同时记录引擎耗时与进程耗时。
++
++## 主要是哪一项设置起作用？
++
++第二组实验每次新开进程，只改一项。该驱动默认创建主上下文需要 115.7 毫秒；
++仅设置两条连接后为 66.9 毫秒，一条为 53.9 毫秒。只改预加载、模块或数据加载
++仍需 113.8～115.5 毫秒。这是初始化诊断，不等于搜索整体耗时。
++
++短时 **G2** 搜索可只在当前命令前加
++`CUDA_DEVICE_MAX_CONNECTIONS=2 ./build/golx ...`。其它三项均未设置时，
++V4b 的两条连接比默认快了 4/5 组，配对倍率中位数为 1.234×；直接从两条改为
++一条，G2 的五组都更慢。短时 **G4** 中，两条胜默认、一条胜两条，都是 5/5。
++**不要全局设置**：较长的 G1 一条对两条输了 4/5 组，两条对默认只赢了 2/5 组。
++
++同时给历史版和当前版设置两条连接时，G1/G2/G4 的引擎倍率分别为
++2.476×/4.057×/6.732×；同时用一条时为 1.827×/4.794×/7.145×。
++这是各自独立、有波动的五组比较；判断 G2 用一条还是两条应看直接对照。
++这些结果不能替代默认环境下的正式达标测试。
