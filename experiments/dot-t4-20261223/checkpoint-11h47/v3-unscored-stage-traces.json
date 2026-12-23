@@ -1,0 +1,811 @@
+{
+  "v3_g1_assist_counters": [
+    "GOLX_R24_SPARE quanta=1541 iterations=24656 finished=65",
+    "GOLX_R24_SPARE quanta=1617 iterations=25872 finished=66",
+    "GOLX_R24_SPARE quanta=770 iterations=12320 finished=37",
+    "GOLX_R24_SPARE quanta=1442 iterations=23061 finished=68",
+    "GOLX_R24_SPARE quanta=1463 iterations=23408 finished=55",
+    "GOLX_R24_SPARE quanta=231 iterations=3696 finished=6",
+    "GOLX_R24_SPARE quanta=1457 iterations=23312 finished=68",
+    "GOLX_R24_SPARE quanta=1559 iterations=24931 finished=84",
+    "GOLX_R24_SPARE quanta=154 iterations=2464 finished=5",
+    "GOLX_R24_SPARE quanta=1419 iterations=22704 finished=66",
+    "GOLX_R24_SPARE quanta=154 iterations=2464 finished=5",
+    "GOLX_R24_SPARE quanta=1667 iterations=26672 finished=77",
+    "GOLX_R24_SPARE quanta=1560 iterations=24960 finished=73",
+    "GOLX_R24_SPARE quanta=1414 iterations=22624 finished=76",
+    "GOLX_R24_SPARE quanta=741 iterations=11841 finished=25",
+    "GOLX_R24_SPARE quanta=1395 iterations=22319 finished=75",
+    "GOLX_R24_SPARE quanta=1448 iterations=23159 finished=60",
+    "GOLX_R24_SPARE quanta=699 iterations=11183 finished=31",
+    "GOLX_R24_SPARE quanta=315 iterations=5040 finished=12",
+    "GOLX_R24_BATCH groups=112 jobs=4412 accepted_waves=259191 capacity=1 H2D=8180652 D2H=15225724 evolve_ms=764.310 driver_ms=929.033",
+    "GOLX_R24_ASSIST GPU_wait_checks=10442 useful_quanta=10439",
+    "GOLX_R24_BATCH groups=102 jobs=4374 accepted_waves=255135 capacity=2 H2D=8052924 D2H=15191408 evolve_ms=693.076 driver_ms=844.797",
+    "GOLX_R24_ASSIST GPU_wait_checks=10610 useful_quanta=10607"
+  ],
+  "v3_gun_stage_raw": {
+    "G4": [
+      {
+        "extract_components": [
+          534,
+          35,
+          307160
+        ],
+        "filter_core_halo": [
+          56,
+          2,
+          10943
+        ],
+        "is_pop_settled": [
+          700,
+          11,
+          4122
+        ],
+        "peel_inert": [
+          51,
+          51,
+          21265880
+        ],
+        "phase_adjust": [
+          51,
+          51,
+          44671866
+        ],
+        "probe_core": [
+          377,
+          48,
+          6220899
+        ],
+        "probe_step": [
+          20513,
+          162,
+          85871
+        ],
+        "pure_ship_fallback": [
+          698,
+          89,
+          619212
+        ],
+        "sim_advance": [
+          33408,
+          261,
+          155355
+        ],
+        "sim_delay": [
+          3616,
+          29,
+          34283
+        ],
+        "strict_verify": [
+          80,
+          80,
+          35663912
+        ],
+        "strip_outward": [
+          534,
+          68,
+          1493447
+        ]
+      },
+      {
+        "extract_components": [
+          534,
+          34,
+          263082
+        ],
+        "filter_core_halo": [
+          56,
+          2,
+          10602
+        ],
+        "is_pop_settled": [
+          700,
+          12,
+          2484
+        ],
+        "peel_inert": [
+          51,
+          51,
+          20345575
+        ],
+        "phase_adjust": [
+          51,
+          51,
+          42891463
+        ],
+        "probe_core": [
+          377,
+          48,
+          8043926
+        ],
+        "probe_step": [
+          20513,
+          161,
+          88940
+        ],
+        "pure_ship_fallback": [
+          695,
+          87,
+          514483
+        ],
+        "sim_advance": [
+          33408,
+          262,
+          145986
+        ],
+        "sim_delay": [
+          3616,
+          29,
+          44602
+        ],
+        "strict_verify": [
+          80,
+          80,
+          34504585
+        ],
+        "strip_outward": [
+          534,
+          67,
+          1087002
+        ]
+      }
+    ],
+    "G5": [
+      {
+        "compact_motion": [
+          42467,
+          683,
+          1794892
+        ],
+        "extract_components": [
+          6949,
+          450,
+          23507771
+        ],
+        "gpu_narrow": [
+          46,
+          46,
+          86196355
+        ],
+        "gpu_wide": [
+          48,
+          48,
+          58117705
+        ],
+        "is_pop_settled": [
+          19363,
+          323,
+          108804
+        ],
+        "probe_core": [
+          374,
+          69,
+          20933273
+        ],
+        "probe_step": [
+          97573,
+          770,
+          1502780
+        ],
+        "sim_advance": [
+          1148240,
+          8978,
+          11507806
+        ],
+        "sim_delay": [
+          47072,
+          377,
+          1338219
+        ],
+        "strip_outward": [
+          6949,
+          885,
+          82509050
+        ]
+      },
+      {
+        "compact_motion": [
+          42467,
+          683,
+          1736759
+        ],
+        "extract_components": [
+          6949,
+          450,
+          19547889
+        ],
+        "gpu_narrow": [
+          46,
+          46,
+          87861277
+        ],
+        "gpu_wide": [
+          48,
+          48,
+          57483556
+        ],
+        "is_pop_settled": [
+          19363,
+          323,
+          106235
+        ],
+        "probe_core": [
+          374,
+          69,
+          20053938
+        ],
+        "probe_step": [
+          97573,
+          770,
+          1502523
+        ],
+        "sim_advance": [
+          1148240,
+          8978,
+          11350939
+        ],
+        "sim_delay": [
+          47072,
+          377,
+          1264423
+        ],
+        "strip_outward": [
+          6949,
+          885,
+          79239104
+        ]
+      }
+    ],
+    "G6": [
+      {
+        "compact_motion": [
+          11318,
+          192,
+          2561338
+        ],
+        "extract_components": [
+          3418,
+          230,
+          5356645
+        ],
+        "filter_core_halo": [
+          14,
+          5,
+          29583
+        ],
+        "gpu_narrow": [
+          39,
+          39,
+          65790139
+        ],
+        "gpu_wide": [
+          39,
+          39,
+          21949567
+        ],
+        "is_pop_settled": [
+          6827,
+          125,
+          23234
+        ],
+        "make_seeds": [
+          1,
+          1,
+          102580675
+        ],
+        "peel_inert": [
+          14,
+          14,
+          822675
+        ],
+        "phase_adjust": [
+          14,
+          14,
+          3860101
+        ],
+        "probe_core": [
+          36,
+          13,
+          3499643
+        ],
+        "probe_step": [
+          6100,
+          51,
+          103119
+        ],
+        "pure_ship_fallback": [
+          14,
+          5,
+          15493
+        ],
+        "sim_advance": [
+          389696,
+          3052,
+          2461090
+        ],
+        "sim_delay": [
+          20080,
+          166,
+          291606
+        ],
+        "strict_verify": [
+          14,
+          14,
+          2844608
+        ],
+        "strip_outward": [
+          3418,
+          446,
+          21602390
+        ]
+      },
+      {
+        "compact_motion": [
+          11318,
+          192,
+          541181
+        ],
+        "extract_components": [
+          3418,
+          230,
+          7461959
+        ],
+        "filter_core_halo": [
+          14,
+          5,
+          27562
+        ],
+        "gpu_narrow": [
+          39,
+          39,
+          54018652
+        ],
+        "gpu_wide": [
+          39,
+          39,
+          21155744
+        ],
+        "is_pop_settled": [
+          6827,
+          125,
+          24074
+        ],
+        "make_seeds": [
+          1,
+          1,
+          89318802
+        ],
+        "peel_inert": [
+          14,
+          14,
+          859448
+        ],
+        "phase_adjust": [
+          14,
+          14,
+          3773773
+        ],
+        "probe_core": [
+          36,
+          13,
+          4072315
+        ],
+        "probe_step": [
+          6100,
+          51,
+          129041
+        ],
+        "pure_ship_fallback": [
+          14,
+          5,
+          17216
+        ],
+        "sim_advance": [
+          389696,
+          3052,
+          2584247
+        ],
+        "sim_delay": [
+          20080,
+          166,
+          283186
+        ],
+        "strict_verify": [
+          14,
+          14,
+          2714234
+        ],
+        "strip_outward": [
+          3418,
+          446,
+          24354103
+        ]
+      }
+    ]
+  },
+  "v3_soup_trace": {
+    "G1": {
+      "apis": {
+        "cuKernelGetName": [
+          1235,
+          0.381854,
+          0.016698
+        ],
+        "cuLibraryGetKernel": [
+          10,
+          0.007968,
+          0.001121
+        ],
+        "cuLibraryLoadData": [
+          1,
+          0.244815,
+          0.244815
+        ],
+        "cuModuleGetLoadingMode": [
+          1,
+          0.001849,
+          0.001849
+        ],
+        "cudaEventCreateWithFlags_v3020": [
+          4,
+          0.060762000000000004,
+          0.020643
+        ],
+        "cudaEventDestroy_v3020": [
+          2,
+          0.0064080000000000005,
+          0.00346
+        ],
+        "cudaEventQuery_v3020": [
+          16075,
+          35.102497,
+          3.019413
+        ],
+        "cudaEventRecord_v3020": [
+          201,
+          2.063996,
+          0.793657
+        ],
+        "cudaEventSynchronize_v3020": [
+          18,
+          88.258264,
+          72.21933
+        ],
+        "cudaFreeHost_v3020": [
+          6,
+          27.059881999999998,
+          8.784812
+        ],
+        "cudaFree_v3020": [
+          18,
+          9.002172,
+          2.442097
+        ],
+        "cudaHostAlloc_v3020": [
+          10,
+          55.327352,
+          11.306435
+        ],
+        "cudaLaunchKernel_v7000": [
+          1235,
+          17.605151,
+          1.291821
+        ],
+        "cudaMalloc_v3020": [
+          63,
+          160.724814,
+          141.312963
+        ],
+        "cudaMemcpyAsync_v3020": [
+          1030,
+          17.910043,
+          2.040713
+        ],
+        "cudaMemcpyToSymbol_v3020": [
+          2,
+          5.32492,
+          5.311742
+        ],
+        "cudaMemcpy_v3020": [
+          1,
+          0.008049,
+          0.008049
+        ],
+        "cudaMemsetAsync_v3020": [
+          7,
+          0.100209,
+          0.017327
+        ],
+        "cudaStreamCreateWithFlags_v5000": [
+          4,
+          0.529749,
+          0.460512
+        ],
+        "cudaStreamDestroy_v5050": [
+          2,
+          0.04811,
+          0.027908
+        ],
+        "cudaStreamSynchronize_v3020": [
+          297,
+          338.18277,
+          15.941849
+        ]
+      },
+      "binary_sha256": "25cd0d010d9200790d734ef339384fb38a57bc0c3d4e3032822fa29c4d8de96c",
+      "copies": [
+        [
+          1,
+          483,
+          18643783,
+          2.44089
+        ],
+        [
+          2,
+          550,
+          115144524,
+          9.51819
+        ]
+      ],
+      "kernel_span_ms": 2711.440568,
+      "kernels": {
+        "generate_soup_seeds_kernel": {
+          "calls": 7,
+          "max_ms": 0.25449,
+          "median_us": 243.45,
+          "ms_sum": 1.46758
+        },
+        "stage_a_pipeline_kernel": {
+          "calls": 7,
+          "max_ms": 1.497465,
+          "median_us": 1206.081,
+          "ms_sum": 7.714041
+        },
+        "stage_b2_256_kernel": {
+          "calls": 7,
+          "max_ms": 53.341504,
+          "median_us": 49731.298,
+          "ms_sum": 311.715118
+        },
+        "stage_b3_512_kernel": {
+          "calls": 7,
+          "max_ms": 2.647644,
+          "median_us": 1664.917,
+          "ms_sum": 11.77
+        },
+        "stage_b_128_kernel": {
+          "calls": 7,
+          "max_ms": 23.175244,
+          "median_us": 20143.705,
+          "ms_sum": 127.377523
+        },
+        "wire_gather": {
+          "calls": 240,
+          "max_ms": 0.007039,
+          "median_us": 3.7439999999999998,
+          "ms_sum": 0.915465
+        },
+        "wire_load": {
+          "calls": 240,
+          "max_ms": 0.162491,
+          "median_us": 37.135,
+          "ms_sum": 9.842631
+        },
+        "wire_offsets": {
+          "calls": 240,
+          "max_ms": 0.004864,
+          "median_us": 1.856,
+          "ms_sum": 0.510958
+        },
+        "wire_pack": {
+          "calls": 240,
+          "max_ms": 0.142268,
+          "median_us": 65.9025,
+          "ms_sum": 15.993511
+        },
+        "wire_run": {
+          "calls": 240,
+          "max_ms": 14.822562,
+          "median_us": 6509.976500000001,
+          "ms_sum": 1632.960428
+        }
+      },
+      "largest_no_kernel_gaps_ms": [
+        107.365679,
+        65.567813,
+        63.50128,
+        62.52642,
+        60.294221,
+        54.212783,
+        47.859854,
+        41.465046,
+        39.690148,
+        38.591712,
+        36.445527,
+        19.309742,
+        12.517086,
+        11.498391,
+        9.830403
+      ],
+      "source_digest": "e5d218886b26cc29f587137596451e999256126ba2d620af7a9ca4ca502859cf",
+      "trace_overlap_duty": 0.6346758185702561,
+      "true_kernel_union_ms": 1720.885762
+    },
+    "G2": {
+      "apis": {
+        "cuKernelGetName": [
+          16,
+          0.004611,
+          0.00073
+        ],
+        "cuLibraryGetKernel": [
+          4,
+          0.003267,
+          0.001133
+        ],
+        "cuModuleGetLoadingMode": [
+          1,
+          0.000889,
+          0.000889
+        ],
+        "cudaEventCreateWithFlags_v3020": [
+          2,
+          0.016161000000000002,
+          0.009155
+        ],
+        "cudaEventRecord_v3020": [
+          8,
+          0.053966,
+          0.010773
+        ],
+        "cudaEventSynchronize_v3020": [
+          8,
+          32.967018,
+          23.530612
+        ],
+        "cudaHostAlloc_v3020": [
+          4,
+          2.330553,
+          1.327154
+        ],
+        "cudaLaunchKernel_v7000": [
+          16,
+          0.743229,
+          0.232234
+        ],
+        "cudaMalloc_v3020": [
+          33,
+          180.92008099999998,
+          179.163458
+        ],
+        "cudaMemcpyAsync_v3020": [
+          28,
+          0.16598,
+          0.018141
+        ],
+        "cudaMemcpyToSymbol_v3020": [
+          2,
+          4.746937,
+          4.735417
+        ],
+        "cudaMemcpy_v3020": [
+          1,
+          0.008376,
+          0.008376
+        ],
+        "cudaMemsetAsync_v3020": [
+          4,
+          0.040508,
+          0.01348
+        ],
+        "cudaStreamCreateWithFlags_v5000": [
+          2,
+          0.046118,
+          0.036821
+        ],
+        "cudaStreamSynchronize_v3020": [
+          2,
+          0.010091000000000001,
+          0.008188
+        ]
+      },
+      "binary_sha256": "25cd0d010d9200790d734ef339384fb38a57bc0c3d4e3032822fa29c4d8de96c",
+      "copies": [
+        [
+          1,
+          3,
+          15027,
+          0.004832
+        ],
+        [
+          2,
+          28,
+          5056264,
+          0.473428
+        ]
+      ],
+      "kernel_span_ms": 81.674843,
+      "kernels": {
+        "generate_soup_seeds_kernel": {
+          "calls": 4,
+          "max_ms": 0.330807,
+          "median_us": 307.0165,
+          "ms_sum": 1.000295
+        },
+        "stage_a_pipeline_kernel": {
+          "calls": 4,
+          "max_ms": 6.090434,
+          "median_us": 5979.572499999999,
+          "ms_sum": 18.589661
+        },
+        "stage_b2_256_kernel": {
+          "calls": 4,
+          "max_ms": 4.087542,
+          "median_us": 3210.5405,
+          "ms_sum": 12.328576
+        },
+        "stage_b_128_kernel": {
+          "calls": 4,
+          "max_ms": 13.746588,
+          "median_us": 13452.9635,
+          "ms_sum": 42.490387999999996
+        }
+      },
+      "largest_no_kernel_gaps_ms": [
+        5.459794,
+        1.528025,
+        0.184219,
+        0.031455,
+        0.023679,
+        0.015936,
+        0.003104,
+        0.003008,
+        0.002656,
+        0.002496,
+        0.002496,
+        0.002336,
+        0.002304,
+        0.00224,
+        0.002175
+      ],
+      "source_digest": "d5576271794e81d00dcd4a6f1353c59b5405d543ad9ae70e1a0adb3822a94c69",
+      "trace_overlap_duty": 0.911038420973763,
+      "true_kernel_union_ms": 74.40892
+    }
+  },
+  "v3_source_aligned_timeline": {
+    "G1": {
+      "callback_without_computing_kernel_ms": 759.4771229999999,
+      "engine_ms": 2804.063149,
+      "first_device_from_engine_ms": 209.750613,
+      "first_view_from_engine_ms": 383.004812,
+      "gpu_kernel_union_ms": 1786.480718,
+      "gpu_union_within_callbacks_ms": 1615.419783,
+      "host_callback_union_ms": 2374.896906,
+      "last_resident_to_engine_end_ms": 42.11965,
+      "no_compute_kernel_after_last_ms": 42.11965,
+      "primary_pipeline_union_ms": 587.853416,
+      "resident_union_ms": 1198.627302,
+      "simultaneous_resident_and_primary_ms": 0,
+      "trace_exact_output_digest": "e5d218886b26cc29f587137596451e999256126ba2d620af7a9ca4ca502859cf",
+      "view_count": 7
+    },
+    "G2": {
+      "callback_without_computing_kernel_ms": 21.394724999999994,
+      "engine_ms": 293.071533,
+      "first_device_from_engine_ms": 189.427796,
+      "first_view_from_engine_ms": 216.748666,
+      "gpu_kernel_union_ms": 78.611413,
+      "gpu_union_within_callbacks_ms": 52.45797,
+      "host_callback_union_ms": 73.852695,
+      "last_resident_to_engine_end_ms": null,
+      "no_compute_kernel_after_last_ms": 13.300525,
+      "primary_pipeline_union_ms": 78.611413,
+      "resident_union_ms": 0,
+      "simultaneous_resident_and_primary_ms": 0,
+      "trace_exact_output_digest": "d5576271794e81d00dcd4a6f1353c59b5405d543ad9ae70e1a0adb3822a94c69",
+      "view_count": 4
+    }
+  }
+}
