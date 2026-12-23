@@ -1,0 +1,89 @@
+{
+  "events": {
+    "peel_due": {
+      "n": 114353,
+      "active": 1588347,
+      "alloc": 7878685,
+      "committed_dirty": 0,
+      "nonempty": 0
+    },
+    "possible_peel": {
+      "n": 27880,
+      "active": 479979,
+      "alloc": 2304237,
+      "committed_dirty": 0,
+      "nonempty": 0
+    },
+    "ray_due": {
+      "n": 190040,
+      "active": 3359664,
+      "alloc": 13307599,
+      "committed_dirty": 0,
+      "nonempty": 0
+    },
+    "ambiguous_ray": {
+      "n": 67020,
+      "active": 1383378,
+      "alloc": 5236464,
+      "committed_dirty": 0,
+      "nonempty": 0
+    },
+    "component_check": {
+      "n": 2157,
+      "active": 14591,
+      "alloc": 154039,
+      "committed_dirty": 0,
+      "nonempty": 0
+    },
+    "finish": {
+      "n": 2608,
+      "active": 2896,
+      "alloc": 163916,
+      "committed_dirty": 0,
+      "nonempty": 0
+    },
+    "unfiltered_unique": {
+      "n": 281489,
+      "active": 4522505,
+      "alloc": 19620959,
+      "committed_dirty": 3640864,
+      "nonempty": 12638090
+    },
+    "filtered_unique": {
+      "n": 93961,
+      "active": 1789898,
+      "alloc": 7358791,
+      "committed_dirty": 1526247,
+      "nonempty": 4253157
+    }
+  },
+  "peaks_per_worker_soups_max_alloc_max_active_reloads": [
+    [
+      1358,
+      444,
+      78,
+      4
+    ],
+    [
+      1250,
+      882,
+      72,
+      1
+    ]
+  ],
+  "hypothetical_one_way_bytes": {
+    "unfiltered_unique": {
+      "all_core_planes": 3767224128,
+      "committed_core_planes": 699045888,
+      "full_metadata_at_32B": 627870688,
+      "active_ids_at_4B": 18090020
+    },
+    "filtered_unique": {
+      "all_core_planes": 1412887872,
+      "committed_core_planes": 293039424,
+      "full_metadata_at_32B": 235481312,
+      "active_ids_at_4B": 7159592
+    }
+  },
+  "scope": "Counts only, no measured device I/O. Changed means native 4-generation commit since previous checkpoint; host-side additions/reinjections and reset require separate upload. Every commit charged full 2 x 24 x u32 core. Initial/final snapshots, both directions, unbounded replay and launch latency not included."
+}
