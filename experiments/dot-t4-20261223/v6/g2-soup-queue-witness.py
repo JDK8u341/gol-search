@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Unscored actual routing diagnostic for the 1e012426 patch applied to 486dfd72.
+
+  python g2-soup-queue-witness.py build TREE EXISTING_CUDA_RELEASE_BUILD NEW_DIR
+  python g2-soup-queue-witness.py capture NEW_DIR G2 -- ORIGINAL_SOUP_ARGUMENTS
+  # Also run capture ... G1/G3/G4. Include "soup"/"gun" and its original "--backend gpu" or "--gpu".
+  # Dot with real CUDA binary but no GPU: "capture-nogpu" instead of "capture".
+Production binaries/source stay untouched. Each diagnostic forwards original
+CUDA calls. Only original executable and unscored sidecar results are compared;
+there is no timing score or warmup. Do not upload any generated inputs/reports.
+"""
+from pathlib import Path
+import hashlib,json,os,re,shlex,subprocess,sys,tempfile
+HASHES={
+'src/engines/soup_engine.cpp':'542f10b5ef00b89b965085c724ab15ac05d134fb04d7fa8d3175e965aa465a3f',
+'src/engines/gun_engine.cpp':'b554b0dc3815bd087226448fe04f0b6bf0862cc4a4a1ebebf8184fb8e5d07827',
+'src/engines/soup_cli_context.hpp':'c262a330b18e161b6bc99f9cfea2c4caea00e775cb150b25c581bbea6cddb2df',
+'src/engines/standalone_cuda_connections.hpp':'fb767d9d4581254da53e198aeb8c43b98c61cf1eb0236ccdff6160e04c73595c',
+'src/engines/gun_cli_context.hpp':'89d0fe0aede907797b1f56d10ce5a44414087dfe0a9cf219aa815b8130841ced',
+'src/cuda/soup_pipeline_topology.hpp':'8e179fd6f5a7d3926d6dca9130f3a85161f33967a4720f7bc57b23a6a67669e9',
+'src/cuda/soup_cuda.cu':'e9c6abf5ebb7a120178c170b435cc919369ea7a8ba3074506f630f60d54b2ce8',
+'src/cuda/gun_cuda.cu':'d3e7f14e26be9e261a6d6ae8cc028d34ca2650dd0860f42f32533c18929a58cc',
+'src/cli/main.cpp':'a6d1cdef5bdbc3d5cf562972ed199fbc03bdce74d5eb8570c51eca9db5dc4ebe',
+'include/golx/cuda/soup_cuda.hpp':'2ae17e208a66bc3fe2d795757ae4a36025afcd4b69c54948ce543c817f42351e'}
+Q,C='CUDA_DEVICE_MAX_CONNECTIONS','CUDA_DEVICE_MAX_COPY_CONNECTIONS'
+def need(b,s):
+ if not b:raise SystemExit('queue-witness: '+s)
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+def marked(s,a,b,n):
+ need(s.count(a)==n,'non-unique original clock anchor '+a);return s.replace(a,a+b)
+WRAPS=('cudaGetDeviceCount','cudaStreamCreateWithFlags','cudaStreamDestroy','cudaLaunchKernel','cudaLaunchKernelExC','cudaMemcpyAsync')
+WRAPPER=r"""
+#include <cuda_runtime_api.h>
+#include <pthread.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+namespace {
+struct S{cudaStream_t s;unsigned k,c;bool alive;}; S ss[256]{};unsigned last=0,peak=0,live=0,foreign=0,probes=0;
+pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+struct Hold{Hold(){pthread_mutex_lock(&lock);}~Hold(){pthread_mutex_unlock(&lock);}};
+const char* val(const char* key){
+ const char*v=std::getenv(key);if(!v)return "unset";if(!*v)return "empty";
+ for(const char*t:{"1","2","3","4","8"})if(!std::strcmp(v,t))return t;return "other";
+}
+long long now(){timespec t{};clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*1000000000LL+t.tv_nsec;}
+void mark(const char* key,unsigned a=0,int b=0){
+ std::fprintf(stderr,"QW %s %u %d %s %s %lld\n",key,a,b,val("CUDA_DEVICE_MAX_CONNECTIONS"),val("CUDA_DEVICE_MAX_COPY_CONNECTIONS"),now());
+}
+void work(cudaStream_t s,bool kernel){
+ if(!s)return;Hold h;for(unsigned i=last;i>0;i--)if(ss[i].alive&&ss[i].s==s){
+  if(kernel)++ss[i].k;else ++ss[i].c;return;
+ }++foreign;
+}
+void leave(){Hold h;mark("exit");}
+}
+extern "C" void qclock(const char* key){Hold h;mark(key);
+ if(std::strstr(key,".end")){
+  for(unsigned i=1;i<=last;i++)std::fprintf(stderr,"QW streams %u %u %u\n",i,ss[i].k,ss[i].c);
+  std::fprintf(stderr,"QW summary %u %u %u\n",last,peak,foreign);
+ }
+}
+extern "C" cudaError_t __real_cudaGetDeviceCount(int*);
+extern "C" cudaError_t __wrap_cudaGetDeviceCount(int*n){
+ unsigned id;{Hold h;id=++probes;if(id==1)std::atexit(leave);mark("probe.begin",id);}
+ auto e=__real_cudaGetDeviceCount(n);{Hold h;mark("probe.end",id,e==cudaSuccess&&n?*n:-1);}return e;
+}
+extern "C" cudaError_t __real_cudaStreamCreateWithFlags(cudaStream_t*,unsigned);
+extern "C" cudaError_t __wrap_cudaStreamCreateWithFlags(cudaStream_t*s,unsigned f){
+ auto e=__real_cudaStreamCreateWithFlags(s,f);if(e==cudaSuccess&&s){Hold h;if(last+1>=256)std::abort();
+ ss[++last]={*s,0,0,true};if(++live>peak)peak=live;mark("stream.create",last,static_cast<int>(f));}return e;
+}
+extern "C" cudaError_t __real_cudaStreamDestroy(cudaStream_t);
+extern "C" cudaError_t __wrap_cudaStreamDestroy(cudaStream_t s){
+ auto e=__real_cudaStreamDestroy(s);if(e==cudaSuccess&&s){Hold h;for(unsigned i=last;i>0;i--)
+ if(ss[i].alive&&ss[i].s==s){ss[i].alive=false;--live;break;}}return e;
+}
+extern "C" cudaError_t __real_cudaLaunchKernel(const void*,dim3,dim3,void**,size_t,cudaStream_t);
+extern "C" cudaError_t __wrap_cudaLaunchKernel(const void*f,dim3 g,dim3 b,void**a,size_t n,cudaStream_t s){
+ auto e=__real_cudaLaunchKernel(f,g,b,a,n,s);if(e==cudaSuccess)work(s,true);return e;
+}
+extern "C" cudaError_t __real_cudaLaunchKernelExC(const cudaLaunchConfig_t*,const void*,void**);
+extern "C" cudaError_t __wrap_cudaLaunchKernelExC(const cudaLaunchConfig_t* c,const void*f,void**a){
+ auto e=__real_cudaLaunchKernelExC(c,f,a);if(e==cudaSuccess&&c)work(c->stream,true);return e;
+}
+extern "C" cudaError_t __real_cudaMemcpyAsync(void*,const void*,size_t,cudaMemcpyKind,cudaStream_t);
+extern "C" cudaError_t __wrap_cudaMemcpyAsync(void*d,const void*p,size_t n,cudaMemcpyKind k,cudaStream_t s){
+ auto e=__real_cudaMemcpyAsync(d,p,n,k,s);if(e==cudaSuccess)work(s,false);return e;
+}
+"""
+def build(tr,build_dir,output):
+ tr,b,out=map(lambda p:Path(p).resolve(),(tr,build_dir,output));out.mkdir(exist_ok=True,parents=True)
+ need(not any(out.iterdir()),'use a new empty output directory');ref=b/'golx';before=sha(ref)
+ for p,h in HASHES.items():need(sha(tr/p)==h,'unrecognized source: '+p)
+ cache=(b/'CMakeCache.txt').read_text();need(re.search(r'^GOLX_ENABLE_CUDA:BOOL=ON$',cache,re.M),'real CUDA build required')
+ need(re.search(r'^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$',cache,re.M)[1]==str(tr),'source/build differ')
+ flags=(b/'CMakeFiles/golx_lib.dir/flags.make').read_text()
+ args=[x for k in ('CXX_DEFINES','CXX_INCLUDES','CXX_FLAGS') for x in shlex.split(re.search(r'^'+k+r' = ?(.*)$',flags,re.M)[1])]
+ need('-DGOLX_HAS_CUDA=1' in args,'real CUDA only');cpp=re.search(r'^CMAKE_CXX_COMPILER:[^=]+=(.*)$',cache,re.M)[1]
+ nv=Path(re.search(r'^CMAKE_CUDA_COMPILER:[^=]+=(.*)$',cache,re.M)[1]).resolve().parent.parent
+ cudaincs=[p for p in [nv/'include',*nv.glob('targets/*/include'),Path('/usr/local/cuda/include'),Path('/usr/include')] if (p/'cuda_runtime_api.h').is_file()]
+ need(cudaincs,'CUDA API headers missing')
+ def obj(label,text,source_path=None):
+  src=out/(label+'.cpp');o=out/(label+'.o');src.write_text(text);extra=[]
+  if source_path:
+   # Preserve actual soup-only build definitions such as GOLX_HAS_RESIDENT24.
+   f='CMakeFiles/golx_lib.dir/'+source_path+'.o'
+   for match in re.finditer(r'^# Custom (defines|options): '+re.escape(f)+r'_(?:DEFINES|OPTIONS) = (.*)$',flags,re.M):
+    extra += [('-D' if match[1]=='defines' else '')+a for a in match[2].split(';') if a]
+   if source_path.endswith('/soup_engine.cpp') and re.search(r'^GOLX_EXPERIMENTAL_RESIDENT24:BOOL=ON$',cache,re.M):
+    need('-DGOLX_HAS_RESIDENT24=1' in args+extra,'missing build-specific resident definition')
+  subprocess.run([cpp,*args,*extra,'-I'+str(tr/'src/engines'),'-I'+str(cudaincs[0]),'-c',str(src),'-o',str(o)],cwd=b,check=True)
+  return str(o)
+ objects=[];head='extern "C" void qclock(const char*);\n'
+ for mode,first,last,n in [('soup','t0','t1',4),('gun','t_start','t_end',1)]:
+  p='src/engines/'+mode+'_engine.cpp';s=(tr/p).read_text()
+  for v,ev,m in ((first,'begin',1),(last,'end',n)):
+   anchor='const auto '+v+' = std::chrono::steady_clock::now();';s=marked(s,anchor,' qclock("'+mode+'.'+ev+'");',m)
+  objects.append(obj(mode,head+s,p))
+ objects.append(obj('wrap','#include <initializer_list>\n'+WRAPPER))
+ link=[t for t in shlex.split((b/'CMakeFiles/golx.dir/link.txt').read_text()) if not t.startswith('-Wl,--dependency-file=')]
+ idx=[i for i,x in enumerate(link) if x.endswith('/src/cli/main.cpp.o')];need(len(idx)==1 and link.count('-o')==1,'unsupported link command')
+ exe=out/'golx-unscored';link[link.index('-o')+1]=str(exe);link[idx[0]+1:idx[0]+1]=objects+['-Wl,--wrap='+fn for fn in WRAPS]
+ subprocess.run(link,cwd=b,check=True);need(sha(ref)==before,'reference binary modified')
+ (out/'build.json').write_text(json.dumps(dict(ref=str(ref),sha=before,diagnostic=sha(exe))))
+ print('BUILD_OK real CUDA, production original ELF unchanged',before)
+def capture(out,case,args,hardware):
+ out=Path(out);m=json.loads((out/'build.json').read_text());ref=Path(m['ref']);diag=out/'golx-unscored'
+ need(sha(ref)==m['sha'] and sha(diag)==m['diagnostic'],'ELF changed')
+ need(Q not in os.environ and C not in os.environ,'start without inherited queue presets; only diagnostic override scenarios will set them')
+ need(case in ('G1','G2','G3','G4'),'case must be G1/G2/G3/G4')
+ mode='gun' if case=='G4' else 'soup'
+ need(args and args[0]==mode and ('--gpu' in args or any(args[i:i+2]==['--backend','gpu'] for i in range(len(args)))),'supply requested original GPU CLI entry')
+ # Redirect any original report arguments into an independently private output;
+ # normalize only original timing fields. No sample records leave this process.
+ safe=[];i=0
+ while i<len(args):
+  if args[i] in ('--json','--out'):i+=2
+  else:safe.append(args[i]);i+=1
+ def run(exe,env,d):
+  r=subprocess.run([str(exe),*safe,'--json',str(d)],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+  need(r.returncode==0,'CLI failed: '+str(r.returncode))
+  stderr=r.stderr.decode().splitlines();qw=[l.split() for l in stderr if l.startswith('QW ')]
+  stderr=[l for l in stderr if not l.startswith('QW ')]
+  report=json.loads(d.read_bytes());d.unlink()
+  if mode=='soup':
+   for k in ('elapsed_sec','soups_per_sec'):
+    need(k in report,'missing native soup report field '+k);del report[k]
+  norm=re.sub(rb'\b(?:elapsed|rate)=[0-9]+(?:\.[0-9]+)?s?\b',b'timing=NA',r.stdout)
+  return (norm,stderr,report),qw
+ # In G4 vary its own switch as in the accepted source; also enable the soup
+ # switch to check it never interferes. Else leave G4 switch enabled throughout.
+ jobs=[('OFF',0,None,None),('ON',1,None,None)]
+ if case=='G2':jobs += [('USER_MAX',1,'4',None),('USER_COPY',1,None,'2'),('USER_BOTH',1,'4','2')]
+ elif case=='G4':jobs += [('USER_MAX',1,'4',None)]
+ canonical=None
+ with tempfile.TemporaryDirectory() as folder:
+  for job,opt,user_q,user_copy in jobs:
+   env=dict(os.environ);env['GOLX_GUN_CLI_SINGLE_QUEUE']=str(opt if mode=='gun' else 1);env['GOLX_SOUP_CLI_TWO_QUEUES']=str(opt if mode!='gun' else 1)
+   if user_q is not None:env[Q]=user_q
+   if user_copy is not None:env[C]=user_copy
+   d=Path(folder)/'report.json'
+   baseline,empty=run(ref,env,d);actual,trace=run(diag,env,d)
+   need(not empty and actual==baseline,'reference vs witness output, records or warning changed at '+job)
+   if canonical is None:canonical=baseline
+   else:need(actual==canonical,'control vs mode full original output/warning changed at '+job)
+   needs_scope=job=='ON' and case in ('G2','G4')
+   orig_q=user_q or 'unset';orig_c=user_copy or 'unset';scoped_q=('2' if case=='G2' else '1') if needs_scope else orig_q
+   events=[(row[1],int(row[2]),int(row[3]),row[4],row[5],int(row[6])) for row in trace if row[1] not in ('streams','summary')]
+   starts=[x for x in events if x[0]==mode+'.begin'];ends=[x for x in events if x[0]==mode+'.end'];exits=[x for x in events if x[0]=='exit']
+   need(len(starts)==len(ends)==len(exits)==1,'engine marker or exit missing '+job)
+   b,e=starts[0][-1],ends[0][-1];need(b<e<=exits[0][-1],'timer order')
+   need(all(x[3:5]==(orig_q,orig_c) for x in (starts[0],ends[0],exits[0])),'queue inheritance/restoration mismatch '+job)
+   a={x[1]:x for x in events if x[0]=='probe.begin'};z={x[1]:x for x in events if x[0]=='probe.end'}
+   need(a and a.keys()==z.keys() and 1 in a,'missing first real cudaGetDeviceCount')
+   need(all(a[j][-1]<=r[-1] and r[3:5]==a[j][3:5]==(scoped_q,orig_c) for j,r in z.items()),'queue at actual probes changed '+job)
+   region=lambda j: 'before' if z[j][-1]<=b else 'inside' if b<=a[j][-1]<=z[j][-1]<=e else 'outside'
+   need(region(1)==('inside' if needs_scope else 'before'),'first CUDA call not in expected region')
+   need(all(region(j)=='inside' for j in a if j!=1) and any(region(j)=='inside' for j in a),'unexpected later calls')
+   need(all((x[2]>0)==hardware for x in z.values()),'actual device availability differs from test mode')
+   created=[x for x in events if x[0]=='stream.create'];rows=[tuple(map(int,v[2:])) for v in trace if v[1]=='streams']
+   sums=[tuple(map(int,v[2:])) for v in trace if v[1]=='summary'];need(len(sums)==1,'stream summary missing')
+   n,peak,foreign=sums[0];need(n==len(created)==len(rows) and foreign==0,'unknown call stream or stream missing '+job)
+   need(all(b<=x[-1]<=e and x[2]==1 and x[3:5]==(scoped_q,orig_c) for x in created),'stream creation outside engine, wrong flags, or incorrect environment')
+   if hardware:
+    need(n>0 and len([x for x in rows if x[1]+x[2]>0])>0,'test did not route real work')
+    if case in ('G2','G4'):
+     expected=2 if case=='G2' else 1
+     need(n==peak==expected and all(k>0 and c>0 for _,k,c in rows),'real launched/copying streams differ from plan '+job)
+    else:
+     # The generic plan permits additional resident/deferred streams, but whether a
+     # particular callback uses them depends on the input/flags. Report, do not assume.
+     need(peak>=2 and sum(k>0 and c>0 for _,k,c in rows)>=2,'producer slots did not both do real work '+job)
+   else:need(n==peak==0,'no-device fallback unexpectedly created streams')
+   print(json.dumps(dict(case=case,mode=job,device='T4_UNSCORED' if hardware else 'REAL_CUDA_NO_DEVICE',first=region(1),queue_at_first=a[1][3],copy_at_first=a[1][4],first_probe_ms=round((z[1][-1]-a[1][-1])*1e-6,3),first_vs_engine_ms=round((a[1][-1]-b)*1e-6,3),peak_live_nonblocking=peak,streams=[dict(id=s,kernels=k,copies=c) for s,k,c in rows],original_output='exact',restored=True),sort_keys=True),flush=True)
+ print('QUEUE_WITNESS_OK',case,('T4_UNSCORED' if hardware else 'REAL_CUDA_NO_DEVICE'),len(jobs),flush=True)
+if __name__=='__main__':
+ a=sys.argv[1:]
+ if len(a)==4 and a[0]=='build':build(*a[1:])
+ elif len(a)>=6 and a[0] in ('capture','capture-nogpu') and a[3]=='--':capture(a[1],a[2],a[4:],a[0]=='capture')
+ else:raise SystemExit(__doc__)
