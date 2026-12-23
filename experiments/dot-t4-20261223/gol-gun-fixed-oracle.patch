@@ -1,0 +1,196 @@
+diff --git a/include/golx/cuda/gun_cuda.hpp b/include/golx/cuda/gun_cuda.hpp
+index 78fc48b..277de0e 100644
+--- a/include/golx/cuda/gun_cuda.hpp
++++ b/include/golx/cuda/gun_cuda.hpp
+@@ -31,6 +31,13 @@ bool exact_gun_checkpoint_cuda(const GpuRulePlan& plan,
+ // Prepare the reusable stream without allocating a speculative workspace.
+ void prepare_gun_reaction_stream();
+ 
++// A translated floating core fits only if its radius-two halo is initially
++// interior. A negative result certifies absence of the exact fixed-core
++// predicate over the requested generations, never absence of all guns.
++struct alignas(16) CudaFixedGunCore { uint32_t rows[128][4]{}; };
++bool possible_gun_core_cuda(const GpuRulePlan&, const std::vector<CudaFixedGunCore>&,
++                            int min_period,int max_period,std::vector<uint8_t>& status);
++
+ struct CudaGunSoupRequest {
+     uint64_t start_idx = 0;
+     uint32_t count = 0;
+@@ -73,6 +80,7 @@ bool screen_guns_reaction_cuda(const GpuRulePlan& plan,
+                                const GpuShipPeelTable* ship_table = nullptr);
+ 
+ #ifndef GOLX_HAS_CUDA
++inline bool possible_gun_core_cuda(const GpuRulePlan&, const std::vector<CudaFixedGunCore>&, int,int,std::vector<uint8_t>&) { return false; }
+ inline void prepare_gun_reaction_stream() {}
+ inline bool exact_gun_checkpoint_cuda(const GpuRulePlan&,
+                                       const std::vector<std::array<uint64_t, 64>>&,
+diff --git a/src/cuda/gun_cuda.cu b/src/cuda/gun_cuda.cu
+index 78d9388..7e41497 100644
+--- a/src/cuda/gun_cuda.cu
++++ b/src/cuda/gun_cuda.cu
+@@ -1058,6 +1058,55 @@ __global__ void exact_checkpoint_kernel(const detail::DeviceRulePlan* plan,
+     if (!tid) out.valid=!any;
+ }
+ 
++// Reject only if *every* unbounded phase is known to fail the CPU's
++// fixed-core predicate. Exact equality on the radius-two dilation means all
++// original cells survive and no cell in the exclusion halo is live. The
++// "outside" bit supplies the required strictly larger population.
++template <GpuRuleTier Tier>
++__global__ void fixed_probe_kernel(const detail::DeviceRulePlan* plan,
++                                   const CudaFixedGunCore* seeds,int min_p,int max_p,uint8_t* status) {
++    __shared__ uint4 plane[2][132];
++    __shared__ uint32_t flags[2][4];
++    const int tid=threadIdx.x,lane=tid&31,warp=tid>>5,id=blockIdx.x;
++    const uint4 zero=make_uint4(0,0,0,0);
++    if (tid<2) for (int ph=0;ph<2;++ph) { plane[ph][tid]=zero;plane[ph][130+tid]=zero; }
++    const uint4 core=reinterpret_cast<const uint4*>(seeds+id)[tid];
++    uint4 cur=core;
++    plane[0][2+tid]=cur; __syncthreads();
++    uint32_t col[4]{};
++    for (int y=tid;y<tid+5;++y) {
++        const auto r=plane[0][y]; col[0]|=r.x;col[1]|=r.y;col[2]|=r.z;col[3]|=r.w;
++    }
++    uint32_t mask[4];
++    #pragma unroll
++    for(int w=0;w<4;++w) {
++        const auto c=col[w],l=w?col[w-1]:0u,r=w+1<4?col[w+1]:0u;
++        mask[w]=c|(c<<1)|(c<<2)|(c>>1)|(c>>2)|(l>>31)|(l>>30)|(r<<31)|(r<<30);
++    }
++    const bool seed_edge=(tid<2||tid>=126)&&(cur.x|cur.y|cur.z|cur.w) ||
++                         (cur.x&3u)||(cur.w&0xc0000000u);
++    if (__syncthreads_or(seed_edge)) { if(!tid)status[id]=2; return; }
++    for (int t=1;t<=max_p;++t) {
++        const int p=t&1;
++        auto z=detail::eval_rule_row128_tier<Tier>(*plan,nullptr,128u,tid,
++                     plane[p^1][tid+1],cur,plane[p^1][tid+3]);
++        const uint32_t diff=((z.x^core.x)&mask[0])|((z.y^core.y)&mask[1])|
++                            ((z.z^core.z)&mask[2])|((z.w^core.w)&mask[3]);
++        const uint32_t extra=(z.x&~mask[0])|(z.y&~mask[1])|(z.z&~mask[2])|(z.w&~mask[3]);
++        const bool edge=((tid<2||tid>=126)&&(z.x|z.y|z.z|z.w))||(z.x&3u)||(z.w&0xc0000000u);
++        const auto d=__any_sync(0xffffffffu,diff!=0), ex=__any_sync(0xffffffffu,extra!=0),
++                   ed=__any_sync(0xffffffffu,edge),live=__any_sync(0xffffffffu,(z.x|z.y|z.z|z.w)!=0);
++        if (!lane) flags[p][warp]=(d?1u:0u)|(ex?2u:0u)|(ed?4u:0u)|(live?8u:0u);
++        cur=z;plane[p][tid+2]=cur;__syncthreads();
++        const auto f=flags[p][0]|flags[p][1]|flags[p][2]|flags[p][3];
++        if ((f&4u) || (t>=min_p && (f&3u)==2u)) {
++            if(!tid) status[id]=(f&4u)?2u:1u; return;
++        }
++        if (!(f&8u)) break;
++    }
++    if (!tid) status[id]=0;
++}
++
+ struct GunCudaWorkspace {
+     cudaStream_t stream = nullptr;
+     uint8_t* d_prefix = nullptr;
+@@ -1397,6 +1446,34 @@ bool exact_gun_checkpoint_cuda(const GpuRulePlan& plan,
+     return true;
+ }
+ 
++bool possible_gun_core_cuda(const GpuRulePlan& plan,const std::vector<CudaFixedGunCore>& cores,
++                            int min_p,int max_p,std::vector<uint8_t>& result) {
++    result.clear();
++    if (min_p<1 || max_p<min_p || max_p>1024 || (plan.lut_words[0]&1u)) return false;
++    const auto dp=detail::make_device_plan(plan);
++    if (dp.tier!=GpuRuleTier::B3S23Fast && dp.tier!=GpuRuleTier::IntPatch) return false;
++    if (cores.empty()) return true;
++    GunWorkspaceLease lease;
++    auto& ws=*lease.ws;
++    const size_t block_n=std::min<size_t>(cores.size(),1024);
++    constexpr auto plan_n=(sizeof(detail::DeviceRulePlan)+511)/512;
++    if(!ws.ensure(std::max(plan_n,block_n),1,0))return false;
++    auto* dplan=reinterpret_cast<detail::DeviceRulePlan*>(ws.d_b_rows);
++    auto* din=reinterpret_cast<CudaFixedGunCore*>(ws.d_c_rows);
++    static_assert(sizeof(CudaFixedGunCore)==128*sizeof(uint4));
++    if(cudaMemcpyAsync(dplan,&dp,sizeof(dp),cudaMemcpyHostToDevice,ws.stream)!=cudaSuccess)return false;
++    result.resize(cores.size());
++    for(size_t off=0;off<cores.size();off+=block_n) {
++        const size_t n=std::min(block_n,cores.size()-off);
++        if(cudaMemcpyAsync(din,cores.data()+off,n*sizeof(*din),cudaMemcpyHostToDevice,ws.stream)!=cudaSuccess)return false;
++        if(dp.tier==GpuRuleTier::B3S23Fast)fixed_probe_kernel<GpuRuleTier::B3S23Fast><<<n,128,0,ws.stream>>>(dplan,din,min_p,max_p,ws.d_hit_flags);
++        else fixed_probe_kernel<GpuRuleTier::IntPatch><<<n,128,0,ws.stream>>>(dplan,din,min_p,max_p,ws.d_hit_flags);
++        if(cudaGetLastError()!=cudaSuccess || cudaMemcpyAsync(result.data()+off,ws.d_hit_flags,n,cudaMemcpyDeviceToHost,ws.stream)!=cudaSuccess ||
++           cudaStreamSynchronize(ws.stream)!=cudaSuccess)return false;
++    }
++    return true;
++}
++
+ bool screen_guns_soup_cuda(const GpuRulePlan& plan,
+                            const CudaGunSoupRequest& req,
+                            std::vector<CudaGunCandidateHit>& hits) {
+diff --git a/tests/test_gpu_gun_fixed_core.cpp b/tests/test_gpu_gun_fixed_core.cpp
+new file mode 100644
+index 0000000..7ed02d8
+--- /dev/null
++++ b/tests/test_gpu_gun_fixed_core.cpp
+@@ -0,0 +1,69 @@
++// Independent unbounded sparse replay, with optional real per-probe geometries.
++#include <array>
++#include <bit>
++#include <chrono>
++#include <cstdint>
++#include <fstream>
++#include <iostream>
++#include <random>
++#include <stdexcept>
++#include <string>
++#include <utility>
++#include <vector>
++#include "golx/common/rle.hpp"
++#include "golx/core/bit_sim.hpp"
++#include "golx/cuda/soup_cuda.hpp"
++#include "golx/cuda/gun_cuda.hpp"
++using Core=golx::cuda::CudaFixedGunCore;
++static void check(bool x,const char* t){if(!x)throw std::runtime_error(t);}
++static void add(Core& c,int x,int y){c.rows[y][x/32]|=uint32_t(1)<<(x%32);}
++static int oracle(const Core& seed,const golx::CompiledRule& rule,int lo,int hi) {
++    golx::SparseTileGrid s(&rule);
++    std::vector<std::pair<int,int>> original,halo;
++    std::array<uint8_t,128*128> mask{};
++    for(int y=0;y<128;++y)for(int w=0;w<4;++w)for(uint32_t v=seed.rows[y][w];v;v&=v-1) {
++        const int x=32*w+std::countr_zero(v);s.set_cell(x,y,true);original.emplace_back(x,y);
++        for(int yy=std::max(0,y-2);yy<=std::min(127,y+2);++yy)
++            for(int xx=std::max(0,x-2);xx<=std::min(127,x+2);++xx)mask[128*yy+xx]=1;
++    }
++    for(auto[x,y]:original)mask[128*y+x]=0;
++    for(int y=0;y<128;++y)for(int x=0;x<128;++x)if(mask[128*y+x])halo.emplace_back(x,y);
++    for(int t=0;t<=hi;++t) {
++        if(t)s.step();
++        int64_t x0,y0,x1,y1;
++        if(!s.bounding_box(x0,y0,x1,y1))return 0;
++        if(x0<2||y0<2||x1>125||y1>125)return 2;
++        if(t<lo||s.population()<=original.size())continue;
++        bool same=true;
++        for(auto[x,y]:original)if(!s.get_cell(x,y)){same=false;break;}
++        if(same)for(auto[x,y]:halo)if(s.get_cell(x,y)){same=false;break;}
++        if(same)return 1;
++    }
++    return 0;
++}
++static std::vector<Core> fixtures(){
++    std::vector<Core> result;std::mt19937_64 rng(594312);
++    for(int j=0;j<80;++j){Core c;int bx=10+j%60,by=15+j%41;for(int y=0;y<16;++y)for(int x=0;x<17;++x)if(rng()&1)add(c,x+bx,y+by);result.push_back(c);}
++    for(auto rle:{"24bo$22bobo$12b2o6b2o$11bo3bo4b2o$2o8bo5bo3b2o$2o8bo3bob2o4bobo$10bo5bo7bo$11bo3bo$12b2o!","2o$2o!","bo$2bo$3o!","o!"}) {
++        auto p=golx::parse_rle(rle);for(int shift:{0,23,45}){Core c;for(auto[x,y]:p.cells)add(c,x+shift,y+shift);result.push_back(c);}
++    }return result;
++}
++static std::vector<Core> read_inputs(const char* path,int& lo,int& hi,size_t& too_large){
++   std::ifstream f(path,std::ios::binary);check(f.good(),"cannot open recorded test inputs");std::vector<Core> all;
++   for(;;){uint32_t h[7];f.read(reinterpret_cast<char*>(h),sizeof(h));if(f.eof()&&f.gcount()==0)break;
++       check(f.good()&&h[6]<128*256&&h[4]<=160&&h[5]<=160,"corrupt fixture header");
++       if(all.empty()){lo=h[2];hi=h[3];}else check(h[2]==uint32_t(lo)&&h[3]==uint32_t(hi),"mixed periods");
++       const bool fits=h[4]<=120&&h[5]<=120;Core c;int dx=(128-int(h[4]))/2,dy=(128-int(h[5]))/2;
++       for(unsigned i=0;i<h[6];++i){uint8_t xy[2];f.read(reinterpret_cast<char*>(xy),2);check(f.good()&&xy[0]<h[4]&&xy[1]<h[5],"corrupt fixture cell");if(fits)add(c,dx+xy[0],dy+xy[1]);}if(fits)all.push_back(c);else ++too_large;
++   }return all;
++}
++static void run(const char*name,const std::vector<Core>& cores,int lo,int hi) {
++    auto rs=golx::parse_rule(name);golx::CompiledRule cr(rs);auto gp=golx::cuda::build_gpu_rule_plan(cr);
++    std::vector<uint8_t> d;auto now=[](){return std::chrono::steady_clock::now();};auto st=now();
++    check(golx::cuda::possible_gun_core_cuda(gp,cores,lo,hi,d),"GPU call failed");auto t1=now();check(d.size()==cores.size(),"truncated probe result");
++    std::array<unsigned,3> cnt{};for(size_t i=0;i<cores.size();++i){int expected=oracle(cores[i],cr,lo,hi);check(expected==d[i],"fixed-core certificate mismatch");++cnt[expected];}
++    std::cout<<name<<" periods "<<lo<<".."<<hi<<" inputs="<<cores.size()<<" certified_negative="<<cnt[0]<<" possible="<<cnt[1]<<" fallback="<<cnt[2]
++             <<" device_call_s="<<std::chrono::duration<double>(t1-st).count()<<" unbounded_reference_s="<<std::chrono::duration<double>(now()-t1).count()<<std::endl;
++}
++int main(int argc,char**argv){if(!golx::cuda::is_cuda_available()){std::cout<<"SKIP: no CUDA device\n";return 0;}if(argc==3){int lo=4,hi=256;size_t large=0;auto f=read_inputs(argv[2],lo,hi,large);run(argv[1],f,lo,hi);std::cout<<"large_fallback="<<large<<'\n';return 0;}
++auto f=fixtures();for(auto name:{"B3/S23","B3/S2-i34q"})for(auto it: {std::pair{1,15},std::pair{4,256},std::pair{37,91}})run(name,f,it.first,it.second);}

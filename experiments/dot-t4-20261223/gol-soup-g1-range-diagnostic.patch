@@ -1,0 +1,65 @@
+diff --git a/src/cuda/soup_cuda.cu b/src/cuda/soup_cuda.cu
+index 7a2ccb0..307b0b9 100644
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -4,6 +4,7 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <mutex>
+ #include <string>
+@@ -44,6 +45,10 @@ struct alignas(8) StageBMeta {
+     int32_t gen;
+ };
+ 
++// Diagnostic build only. Half-open range leaves all other soups on R2.
++struct CarryProbe { uint64_t begin, end; unsigned rollback_mask, log; };
++__constant__ CarryProbe c_carry_probe;
++
+ struct alignas(16) B3Meta {
+     uint32_t local_idx;
+     int32_t gen;
+@@ -2349,7 +2354,9 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+             allow_odd_phase && d_peeled_out != nullptr) {
+             if (tid == 0u) {
+                 bool all_gliders = true;
+-                bool track_512 = !is_sample && (Tier == GpuRuleTier::B3S23Fast);
++                const uint64_t abs_idx = base_soup_idx + soup_local_idx;
++                bool track_512 = !is_sample && (Tier == GpuRuleTier::B3S23Fast) &&
++                    abs_idx >= c_carry_probe.begin && abs_idx < c_carry_probe.end;
+                 for (uint32_t pi = 0u; pi < s_npeeled; ++pi) {
+                     const PeeledSoupShip& ps = s_peeled[pi];
+                     track_512 = track_512 && ps.w == 3 && ps.h == 3 &&
+@@ -2946,6 +2953,16 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+             }
+         }
+ 
++        if (tracked) {
++            const bool terminal = (p2_eq || empty_512 || gen >= max_gen) && !border_512;
++            const unsigned reason = ray_failed ? 2u : terminal ? 0u : 1u;
++            if (tid == 0 && c_carry_probe.log) printf("GOLX_CARRY %llu kind=%u from=%d to=%d nship=%u\n",
++                static_cast<unsigned long long>(base_soup_idx + soup_local_idx), reason, meta.gen, gen, meta.peeled_cnt);
++            // Bit 0 forces rollback of successful terminal items; bit 1
++            // forces rollback of validated 512 -> CPU items. 3 is the
++            // R2 handoff reconstructed via a full 256 x 2 snapshot.
++            if (c_carry_probe.rollback_mask & (terminal ? 1u : 2u)) ray_failed = true;
++        }
+         if (ray_failed) {
+             // Recovery uses the two immutable 256-square handoff phases
+             // and the ORIGINAL 256-coordinate tracks, not the unchecked
+@@ -3811,6 +3828,13 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
+     } sync_guard{ws};
+ 
+     const auto device_plan = detail::make_device_plan(plan);
++    auto probe_num = [](const char* name, uint64_t def) {
++        if (const char* value = std::getenv(name)) return uint64_t(std::strtoull(value, nullptr, 10));
++        return def;
++    };
++    const CarryProbe probe{probe_num("GOLX_CARRY_BEGIN", 0), probe_num("GOLX_CARRY_END", UINT64_MAX),
++        static_cast<unsigned>(probe_num("GOLX_CARRY_ROLLBACK", 0)), static_cast<unsigned>(probe_num("GOLX_CARRY_LOG", 0))};
++    if (cudaMemcpyToSymbol(c_carry_probe, &probe, sizeof(probe)) != cudaSuccess) return false;
+     if (cudaMemcpyToSymbol(c_soup_plan, &device_plan, sizeof(device_plan)) != cudaSuccess) {
+         return false;
+     }
