@@ -1,0 +1,173 @@
+diff --git a/src/engines/gun_engine.cpp b/src/engines/gun_engine.cpp
+index e6f3484..1e7fd43 100644
+--- a/src/engines/gun_engine.cpp
++++ b/src/engines/gun_engine.cpp
+@@ -1,5 +1,6 @@
+ #include "golx/progress.hpp"
+ #include "gun_compact_motion.hpp"
++#include "gun_negative_core.hpp"
+ #include "golx/engines/gun_engine.hpp"
+ 
+ #include <algorithm>
+@@ -1056,7 +1057,14 @@ struct ShipMotion {
+     int64_t dx;
+     int64_t dy;
+ };
+-using MotionCache = std::unordered_map<uint64_t, ShipMotion>;
++static bool core_memo_enabled() {
++    static const bool e=[] {const char* v=std::getenv("GOLX_GUN_EXACT_CORE_MEMO");
++        return v&&std::string_view(v)=="1";}();
++    return e;
++}
++struct MotionCache : std::unordered_map<uint64_t, ShipMotion> {
++    detail::GunNegativeCoreMemo cpu_no_core;
++};
+ 
+ // A routine stops only at its own exact necessary-condition probe. Each
+ // suspended Pattern2D belongs to its coroutine frame; the scheduler either
+@@ -1353,7 +1361,7 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
+         int64_t dx, dy;
+         bool excluded = false;
+     };
+-    auto probe_core = [&](const Pattern2D& core, int settle_gen, LaterCore* later = nullptr) {
++    auto do_probe = [&](const Pattern2D& core, int settle_gen, LaterCore* later) {
+         probe.clear();
+         probe.load_pattern(core);
+         const uint64_t core_pop = probe.population();
+@@ -1400,6 +1408,18 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
+         return false;
+     };
+ 
++    // A failed search is independent of source index and absolute origin. The
++    // optional later-core witness only avoids work on an independently checked
++    // second phase: a cached failure never provides that unrelated witness.
++    const bool memo_ok=core_memo_enabled() && cfg.max_time_sec<=0 &&
++                       !desktop::enabled.load(std::memory_order_relaxed);
++    auto probe_core = [&](const Pattern2D& core,int gen,LaterCore* later=nullptr) {
++        if(!memo_ok)return do_probe(core,gen,later);
++        if(motions.cpu_no_core.has(core))return false;
++        const bool ok=do_probe(core,gen,later);
++        if(!ok)motions.cpu_no_core.negative(core);
++        return ok;
++    };
+     int cur_g = 0;
+     const size_t hist_len = static_cast<size_t>(max_p) + 64u;
+     std::vector<uint64_t> pop_hist;
+@@ -2000,6 +2020,10 @@ GunResult run_gun_search(const GunConfig& cfg,
+         const bool use_wide=use_fixed_batch && [] {const char* e=std::getenv("GOLX_GPU_FIXED_WIDE");return e&&std::string_view(e)=="1";}();
+         const int fixed_bound=use_wide?248:120;
+         const int original_device=use_fixed_batch ? cuda::gun_probe_device() : -1;
++        // Only the serialized verification coordinator owns this cache. A CUDA
++        // capacity/edge fallback, possible hit or failed call is never a proof.
++        const bool reuse_gpu_negative=use_fixed_batch && core_memo_enabled();
++        detail::GunNegativeCoreMemo gpu_no_core;
+         auto verify = [&](const Indices& hits, bool gpu,
+                           const std::vector<cuda::CudaGunCheckpoint>& state) {
+             if (hits.empty()) return;
+@@ -2041,6 +2065,7 @@ GunResult run_gun_search(const GunConfig& cfg,
+                     for(size_t i=0;i<tasks.size();++i) {
+                         auto& task=tasks[i];if(task.done())continue;
+                         pending=true;const auto& c=*task.h.promise().query;
++                        if(reuse_gpu_negative && gpu_no_core.has(c)){task.h.promise().skip=true;continue;}
+                         if(c.width>120||c.height>120){if(use_wide)wide_idxs.push_back(i);continue;}
+                         if(pack(c,cores.emplace_back(),128))idxs.push_back(i);else cores.pop_back();
+                     }
+@@ -2051,6 +2076,7 @@ GunResult run_gun_search(const GunConfig& cfg,
+                        cert.size()==idxs.size()) {
+                         for(size_t i=0;i<cert.size();++i) {
+                             tasks[idxs[i]].h.promise().skip=(cert[i]==0);
++                            if(reuse_gpu_negative && cert[i]==0)gpu_no_core.negative(*tasks[idxs[i]].h.promise().query);
+                             if(use_wide && cert[i]==2)wide_idxs.push_back(idxs[i]);
+                         }
+                     }
+@@ -2060,7 +2086,10 @@ GunResult run_gun_search(const GunConfig& cfg,
+                             if(pack(*tasks[i].h.promise().query,wide.emplace_back(),256))valid.push_back(i);else wide.pop_back();
+                         }
+                         if(!valid.empty() && cuda::possible_wide_gun_core_cuda(gpu_plan,wide,lo,hi,cert) && cert.size()==valid.size())
+-                            for(size_t j=0;j<cert.size();++j) tasks[valid[j]].h.promise().skip=(cert[j]==0);
++                            for(size_t j=0;j<cert.size();++j) {
++                                tasks[valid[j]].h.promise().skip=(cert[j]==0);
++                                if(reuse_gpu_negative && cert[j]==0)gpu_no_core.negative(*tasks[valid[j]].h.promise().query);
++                            }
+                     }
+                 }
+                 for(size_t i=0;i<tasks.size();++i)if(tasks[i].result())chunk_recs.push_back(std::move(outputs[i]));
+diff --git a/src/engines/gun_negative_core.hpp b/src/engines/gun_negative_core.hpp
+new file mode 100644
+index 0000000..2423142
+--- /dev/null
++++ b/src/engines/gun_negative_core.hpp
+@@ -0,0 +1,44 @@
++// Exact negative results only. One owner (search, immutable rule, min/max period,
++// proof policy) per memo; never shared across different configurations. A hash only
++// selects a slot: the full multiset of normalized coordinates has to match.
++#pragma once
++#include "golx/common/types.hpp"
++#include <algorithm>
++#include <cstdint>
++#include <vector>
++namespace golx::detail {
++class GunNegativeCoreMemo {
++    struct Entry {uint64_t tag=0;int w=0,h=0;std::vector<uint16_t> cells;};
++    std::vector<Entry> map_;
++    std::vector<uint16_t> key_;
++    unsigned bits_;
++    static uint64_t mix(uint64_t x) {x^=x>>23;x*=UINT64_C(0x2127599bf4325c37);return x^(x>>47);}
++    bool tag(const Pattern2D& p,uint64_t& h)const{
++        if(p.width<1||p.width>256||p.height<1||p.height>256||
++           p.cells.empty()||p.cells.size()>512)return false;
++        h=UINT64_C(0x9e3779b97f4a7c15)*uint64_t((p.width-1)*256+(p.height-1));
++        for(const auto& [x,y]:p.cells){if(unsigned(x)>=unsigned(p.width)||unsigned(y)>=unsigned(p.height))return false;
++           h+=mix(unsigned((y<<8)|x)+UINT64_C(0x37ec0dbd));}
++        h=mix(h+UINT64_C(0x165667b19e3779f9)*p.cells.size());return true;
++    }
++    void ordered(const Pattern2D& p) {
++        key_.clear();key_.reserve(p.cells.size());
++        for(auto [x,y]:p.cells)key_.push_back(uint16_t((y<<8)|x));
++        if(!std::is_sorted(key_.begin(),key_.end()))std::sort(key_.begin(),key_.end());
++    }
++public:
++    // At most 2048 direct-mapped entries, 512 cells each; no unbounded global state.
++    explicit GunNegativeCoreMemo(unsigned bits=11):bits_(std::min(bits,11u)) {}
++    bool has(const Pattern2D& p) {
++        if(map_.empty())return false;
++        uint64_t h;if(!tag(p,h))return false;const auto& s=map_[size_t(h)&(map_.size()-1)];
++        if(s.tag!=h||s.w!=p.width||s.h!=p.height||s.cells.size()!=p.cells.size())return false;
++        ordered(p);return s.cells==key_;
++    }
++    void negative(const Pattern2D& p) {
++        uint64_t h;if(!tag(p,h))return;if(map_.empty())map_.resize(size_t(1)<<bits_);
++        auto& s=map_[size_t(h)&(map_.size()-1)];ordered(p);
++        s.tag=h;s.w=p.width;s.h=p.height;s.cells=key_;
++    }
++};
++}
+diff --git a/tests/test_gun_negative_memo.cpp b/tests/test_gun_negative_memo.cpp
+new file mode 100644
+index 0000000..10dd979
+--- /dev/null
++++ b/tests/test_gun_negative_memo.cpp
+@@ -0,0 +1,23 @@
++#include "../src/engines/gun_negative_core.hpp"
++#include <algorithm>
++#include <iostream>
++#include <random>
++#include <stdexcept>
++using namespace golx;
++void check(bool b){if(!b)throw std::runtime_error("incorrect negative certificate reuse");}
++int main(){
++    // A single slot forces every unrelated shape to collide; same coordinates
++    // in a different order are safe, missing/duplicated/changed coordinates aren't.
++    detail::GunNegativeCoreMemo m(0),independent(0);std::mt19937 rng(9381095);
++    size_t n=0;
++    for(int i=0;i<10000;++i){
++        Pattern2D p;p.width=1+rng()%70;p.height=2+rng()%72;
++        int k=1+rng()%100;for(int j=0;j<k;++j)p.cells.emplace_back(rng()%p.width,rng()%p.height);
++        m.negative(p);check(m.has(p));auto q=p;std::shuffle(q.cells.begin(),q.cells.end(),rng);check(m.has(q));check(!independent.has(q));
++        q=p;q.cells[0].second=(q.cells[0].second+1)%q.height;check(!m.has(q));m.negative(q);check(m.has(q));check(!m.has(p));
++        q.cells.push_back(q.cells[0]);check(!m.has(q));q=p;q.width++;check(!m.has(q));++n;
++    }
++    Pattern2D bad;bad.width=257;bad.height=2;bad.cells={{0,0}};m.negative(bad);check(!m.has(bad));
++    bad.width=2;bad.cells={{-1,0}};m.negative(bad);check(!m.has(bad));
++    std::cout<<n<<" forced-collision, multiset/order, bounds and owner-isolation cases passed\n";
++}
