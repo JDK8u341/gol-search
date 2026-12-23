@@ -1,0 +1,50 @@
+--- a/src/engines/gun_engine.cpp
++++ b/src/engines/gun_engine.cpp
+@@ -330,7 +330,8 @@
+         if(a.ty!=b.ty)return a.ty<b.ty;
+         return a.y<b.y;
+     }
+-    Radius2Activity(const Pattern2D& p,const CompiledRule& compiled,int period) {
++    Radius2Activity(const Pattern2D& p,const CompiledRule& compiled,int period,
++                    const std::vector<MooreComponent>* components=nullptr) {
+         const auto base=CellSet::from_pattern(p);
+         auto halo=build_halo2_minus_core(base);
+         halo.insert(halo.end(),base.sorted_cells.begin(),base.sorted_cells.end());
+@@ -353,7 +354,27 @@
+             }
+         };
+         capture(true);
+-        for(int t=1;t<=period;++t){g.step(1);capture(false);}
++        // The caller only needs the existential touch decision per initial
++        // component. Accumulated activity never clears. If every component
++        // already has a witness, no continuation can affect the trim outcome.
++        std::vector<size_t> pending;
++        if(components) {
++            pending.reserve(components->size());
++            for(size_t i=0;i<components->size();++i) pending.push_back(i);
++        }
++        for(int t=1;t<=period;++t) {
++            g.step(1);
++            capture(false);
++            if(components && (t & (t-1))==0) {
++                pending.erase(std::remove_if(pending.begin(),pending.end(),[&](size_t i) {
++                    const auto& mc=(*components)[i];
++                    return std::any_of(mc.pattern.cells.begin(),mc.pattern.cells.end(),[&](const auto& c) {
++                        return touches(mc.min_x+c.first,mc.min_y+c.second);
++                    });
++                }),pending.end());
++                if(pending.empty()) break;
++            }
++        }
+     }
+     bool touches(int64_t x,int64_t y) const {
+         const int64_t xmin=x-2,xmax=x+2;
+@@ -1230,7 +1251,7 @@
+         std::vector<MooreComponent> comps = extract_moore_components(core_pat);
+         if (comps.size() <= 1) return;
+ 
+-        const Radius2Activity activity(core_pat,compiled,pg);
++        const Radius2Activity activity(core_pat,compiled,pg,&comps);
+ 
+         // Keep only components that touch active_halo
+         Pattern2D trimmed;
