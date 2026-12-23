@@ -35,6 +35,7 @@ enum GpuSoupResultFlag : uint32_t {
     GPU_SOUP_STABLE_512      = 1u << 12,
     GPU_SOUP_MAXGEN_512      = 1u << 13,
     GPU_SOUP_PROMOTE_CPU_512 = 1u << 14,
+    GPU_SOUP_SPARSE48_SNAPSHOT = 1u << 15,
 };
 
 struct alignas(4) GpuExportedShip {
@@ -59,6 +60,14 @@ struct alignas(8) GpuSoupCompactHeader {
 };
 
 // Zero-copy view into pinned host memory for parallel multi-threaded CPU consumption.
+// Optional exact native Tile48 checkpoint. kind 1/2 = fixed phase/limit;
+// 3/4 = population-triggered/forced verification (not a terminal assertion).
+struct GpuSparse48Snapshot {
+    enum : uint32_t { capacity=256 };
+    uint32_t kind, n;
+    int32_t at;
+    uint32_t cell[capacity]; // signed biased 15-bit x/y; bit 30: original Tile48 active
+};
 struct GpuSoupChunkView {
     uint64_t base_soup_idx = 0;
 
@@ -87,6 +96,8 @@ struct GpuSoupChunkView {
 
     uint64_t ash_counts[GpuAshStripPlan::kNumShapes]{};
     uint64_t ship_counts[GpuShipPeelTable::kMaxClasses]{};
+    uint32_t n_sparse48=0;
+    const GpuSparse48Snapshot* sparse48=nullptr;
 };
 
 struct GpuSoupResultItem {
@@ -104,6 +115,7 @@ struct GpuSoupResultItem {
 };
 
 struct GpuSoupBatchConfig {
+    bool native_sparse48_checkpoints=false;
     uint64_t total_soups = 0;
     std::string seed_prefix;
     std::string symmetry = "C1";

@@ -5415,6 +5415,9 @@ struct WorkerContext {
 
             const int tg = g.total_gen();
             if (g.active_tiles.empty() || g.live_pop == 0 || tg >= cfg.max_gen) {
+#ifdef GOLX_VERIFY_SPARSE48
+                audit_sparse48(g,g.active_tiles.empty()||g.live_pop==0?1u:2u);
+#endif
                 finish_stage_b_grid(g, false);
                 continue;
             }
@@ -5425,6 +5428,9 @@ struct WorkerContext {
             }
 
             if (force_check || (tg >= g.next_check_gen && g.is_pop_periodic())) {
+#ifdef GOLX_VERIFY_SPARSE48
+                audit_sparse48(g,force_check?4u:3u);
+#endif
                 extract_fast_comps_48(g);
                 const int large_max_p = (force_check || tg >= 2048) ? 256 : 32;
                 if (check_fast_comps_stabilized(large_max_p)) {
@@ -7040,6 +7046,42 @@ struct WorkerContext {
         }
     }
 
+#ifdef GOLX_VERIFY_SPARSE48
+    struct Audit48 {cuda::GpuSparse48Snapshot snap; int width;};
+    std::map<uint64_t,Audit48> s48audit; unsigned s48matched=0,s48bad=0,s48outside=0,s48types[5]{};
+    void audit_sparse48(const FastSparseGrid48&g,unsigned why){
+        auto it=s48audit.find(g.soup_idx);if(it==s48audit.end())return;
+        auto &v=it->second.snap;const int limit=it->second.width;std::vector<uint32_t> cells;bool outside=false;
+        for(const auto&t:g.tiles)for(int ly=0;ly<48;ly++){uint64_t b=t.rows[0][ly];while(b){const int x=t.tx*48+ctz64(b),y=t.ty*48+ly;b&=b-1;
+            outside|=x<0||y<0||x>=limit||y>=limit;cells.push_back(uint32_t(x+16384)|(uint32_t(y+16384)<<15)|(uint32_t(t.active)<<30));}}
+        std::sort(cells.begin(),cells.end());bool ok=v.kind==why&&v.at==g.total_gen()&&v.n==cells.size()&&v.n<=v.capacity;
+        if(ok){std::sort(v.cell,v.cell+v.n);ok=std::equal(cells.begin(),cells.end(),v.cell);}
+        if(ok){++s48matched;s48outside+=outside;++s48types[why];}else{++s48bad;std::fprintf(stderr,"SPARSE48_WRONG soup=%llu nativeGen=%d nativeWhy=%u pktGen=%d pktWhy=%u\n",(unsigned long long)g.soup_idx,g.total_gen(),why,v.at,v.kind);}
+        s48audit.erase(it);
+    }
+#endif
+    unsigned sparse48_trials=0,sparse48_finished=0;
+    bool consume_sparse48(const cuda::GpuSoupChunkView&v,const cuda::GpuSoupCompactHeader&h,uint64_t si){
+        if(use_tile24 || !(h.flags&cuda::GPU_SOUP_SPARSE48_SNAPSHOT) || h.peeled_cnt ||
+           !v.sparse48 || h.peeled_off>=v.n_sparse48)return false;
+        const auto&z=v.sparse48[h.peeled_off];
+        if(z.kind<1 || z.kind>4 || z.n>cuda::GpuSparse48Snapshot::capacity || z.at<=h.gen || z.at>cfg.max_gen || ((z.at-h.gen)&7))return false;
+        ++sparse48_trials;
+        auto&g=scratch_grid48;g.reset();g.start_gen=h.gen;g.gen=z.at-h.gen;g.soup_idx=si;g.in_use=true;
+        for(unsigned i=0;i<z.n;i++){
+            uint32_t p=z.cell[i];int x=int(p&32767u)-16384,y=int((p>>15)&32767u)-16384;
+            int tx=x>=0?x/48:-((-x+47)/48),ty=y>=0?y/48:-((-y+47)/48);
+            uint32_t id=g.get_or_create_tile(tx,ty);auto&t=g.tiles[id];const auto bit=1ull<<(x-tx*48);
+            if(t.rows[0][y-ty*48]&bit){g.reset();return false;}
+            t.rows[0][y-ty*48]|=bit;++t.pop;++g.live_pop;
+            if(p&(1u<<30))g.mark_active(id);
+        }
+        if(z.kind<3){finish_stage_b_grid(g,false);return true;}
+        extract_fast_comps_48(g);
+        if(!check_fast_comps_stabilized((z.kind==4 || z.at>=2048)?256:32)){g.reset();return false;}
+        finish_stage_b_grid(g,true);return true;
+    }
+
     template <int NLanes>
     void process_gpu_view_generic(const cuda::GpuSoupChunkView& view,
                                   std::atomic<size_t>& next_item,
@@ -7048,6 +7090,7 @@ struct WorkerContext {
         const size_t n_b = view.n_b_items;
         const size_t n_b2 = view.n_b2_items;
         const size_t n_b3 = view.n_b3_items;
+        const bool v_sparse48_active=view.n_sparse48!=0;
         const size_t total = n_a + n_b + n_b2 + n_b3;
         const size_t kBatch = (!order && total >= 2048) ? 8 : 1;
 
@@ -7073,6 +7116,15 @@ struct WorkerContext {
             const size_t end = std::min(total, start + kBatch);
             for (size_t pos = start; pos < end; ++pos) {
                 const size_t idx = order ? order[pos] : pos;
+                if(v_sparse48_active && idx<n_a+n_b+n_b2){
+                    const auto& sh=idx<n_a?view.a_headers[idx]:(idx<n_a+n_b?view.b_headers[idx-n_a]:view.b2_headers[idx-n_a-n_b]);
+#if defined(GOLX_VERIFY_SPARSE48)
+                    if((sh.flags&cuda::GPU_SOUP_SPARSE48_SNAPSHOT)&&sh.peeled_off<view.n_sparse48&&view.sparse48)
+                        s48audit[view.base_soup_idx+sh.local_idx]={view.sparse48[sh.peeled_off],idx<n_a?64:idx<n_a+n_b?128:256};
+#else
+                    if((sh.flags&cuda::GPU_SOUP_SPARSE48_SNAPSHOT)&&consume_sparse48(view,sh,view.base_soup_idx+sh.local_idx)){++sparse48_finished;++stage_b_promoted;continue;}
+#endif
+                }
                 if (idx < n_a) {
                     const cuda::GpuSoupCompactHeader& h = view.a_headers[idx];
                     const uint64_t soup_idx = view.base_soup_idx + h.local_idx;
@@ -7450,6 +7502,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
             cuda::build_gpu_ship_peel_table(compiled, &ship_class_codes);
 
         cuda::GpuSoupBatchConfig bcfg;
+        bcfg.native_sparse48_checkpoints=true;
         bcfg.total_soups = total_soups;
         bcfg.seed_prefix = prefix;
         bcfg.symmetry = cfg.symmetry;
@@ -7752,6 +7805,10 @@ SoupResult run_soup_search(const SoupConfig& cfg,
         if (gpu_ok) {
             for (const auto& wptr : workers) {
                 const WorkerContext& ctx = *wptr;
+#ifdef GOLX_VERIFY_SPARSE48
+                std::fprintf(stderr,"SPARSE48_NATIVE_PART matched=%u wrong=%u unvisited=%zu escaped=%u fixed=%u limit=%u population=%u forced=%u\n",ctx.s48matched,ctx.s48bad,ctx.s48audit.size(),ctx.s48outside,ctx.s48types[1],ctx.s48types[2],ctx.s48types[3],ctx.s48types[4]);
+#endif
+                if(ctx.sparse48_trials&&std::getenv("GOLX_SOUP_SPARSE48_STATS")) std::fprintf(stderr,"SPARSE48_CHECK accepted=%u attempts=%u\n",ctx.sparse48_finished,ctx.sparse48_trials);
                 if (ctx.forest_attempts && std::getenv("GOLX_SOUP_FOREST_STATS"))
                     std::fprintf(stderr, "GOLX_FOREST accepted=%llu attempts=%llu\n",
                         (unsigned long long)ctx.forest_accepts,(unsigned long long)ctx.forest_attempts);

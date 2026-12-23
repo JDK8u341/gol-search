@@ -1,6 +1,7 @@
 #include "golx/progress.hpp"
 #include "gun_compact_motion.hpp"
 #include "gun_flight.hpp"
+#include "gun_adaptive_rows.hpp"
 #include "golx/engines/gun_engine.hpp"
 
 #include <algorithm>
@@ -18,6 +19,8 @@
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <memory>
+#include <type_traits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -183,7 +186,7 @@ struct CellSet {
         return cs;
     }
 
-    static CellSet from_grid(const SparseTileGrid& grid) {
+    template<class World> static CellSet from_grid(const World& grid) {
         int64_t gx = 0, gy = 0;
         Pattern2D p = grid.to_pattern(&gx, &gy);
         return from_pattern(p, gx, gy);
@@ -260,7 +263,7 @@ std::vector<std::pair<int64_t, int64_t>> build_halo2_minus_core(const CellSet& c
     return out;
 }
 
-bool check_grid_core_and_halo(const SparseTileGrid& grid,
+template<class World> bool check_grid_core_and_halo(const World& grid,
                               const CellSet& c0,
                               const std::vector<std::pair<int64_t, int64_t>>& halo2_only,
                               bool require_nonempty_extra) {
@@ -320,6 +323,16 @@ struct PreparedCoreCheck {
         }
         return true;
     }
+    bool check(const detail::AdaptiveGunRows& g) {
+        if(!g.packed())return check(g.native());
+        if(g.population()<core_size)return false;
+        auto has=[&](const Row& a){return (g.row32(a.tx,a.ty,a.y)&a.mask)==a.mask;};
+        if(!has(core[missing]))return false;
+        for(size_t i=0;i<core.size();++i)if(!has(core[i])){missing=i;return false;}
+        for(const auto& a:halo)if(g.row32(a.tx,a.ty,a.y)&a.mask)return false;
+        return true;
+    }
+
 };
 
 // The inert-bystander test ultimately queries a radius-two neighborhood
@@ -336,7 +349,13 @@ struct Radius2Activity {
         if(a.ty!=b.ty)return a.ty<b.ty;
         return a.y<b.y;
     }
+    detail::AdaptiveActivityRect rectangle;
     Radius2Activity(const Pattern2D& p,const CompiledRule& compiled,int period) {
+        if(detail::AdaptiveGunRows::enabled(compiled) && !p.cells.empty() &&
+           p.width>0 && p.width<=60 && p.height>0 && p.height<=132) {
+            detail::AdaptiveGunRows g(&compiled);g.load_pattern(p);
+            if(rectangle.prepare(g,p,period))return;
+        }
         const auto base=CellSet::from_pattern(p);
         auto halo=build_halo2_minus_core(base);
         halo.insert(halo.end(),base.sorted_cells.begin(),base.sorted_cells.end());
@@ -362,6 +381,7 @@ struct Radius2Activity {
         for(int t=1;t<=period;++t){g.step(1);capture(false);}
     }
     bool touches(int64_t x,int64_t y) const {
+        if(!rectangle.delta.empty())return rectangle.touches(x,y);
         const int64_t xmin=x-2,xmax=x+2;
         const int32_t first_tx=static_cast<int32_t>(xmin>>5),last_tx=static_cast<int32_t>(xmax>>5);
         for(int dy=-2;dy<=2;++dy){
@@ -462,13 +482,13 @@ std::string build_gun_apgcode(const Pattern2D& core_norm,
     return "yl" + std::to_string(gun_period) + "_" + w;
 }
 
-bool verify_gun_with_options(const Pattern2D& pat,
+template<class World> bool verify_gun_impl(const Pattern2D& pat,
                              const RuleSpec& rule,
                              const CompiledRule& compiled,
                              GunRecord& out_record,
                              int expected_period,
                              int max_period,
-                             bool require_k1_bbox_clearance, bool* strict_on_success=nullptr) {
+                             bool require_k1_bbox_clearance, bool* strict_on_success) {
     if (rule.lut[0] != 0) {
         throw std::invalid_argument("verify_gun_pattern does not support B0 rules (lut[0] == 1)");
     }
@@ -496,10 +516,10 @@ bool verify_gun_with_options(const Pattern2D& pat,
     // snapshots from the mandatory minimality/clearance simulation.
     std::array<CellSet, 3> fixed_snapshots;
 
-    SparseTileGrid sim2(&compiled);
-    for (const auto& [x, y] : c0.sorted_cells) {
-        sim2.set_cell(x, y, true);
-    }
+    World sim2(&compiled);
+    if constexpr(std::is_same_v<World,SparseTileGrid>) {
+        for(const auto& [x,y]:c0.sorted_cells)sim2.set_cell(x,y,true);
+    } else sim2.load_pattern(pat);
 
     const bool use_splice = expected_period>0 && expected_period<=4096 &&
         []{const char* e=std::getenv("GOLX_GUN_STREAM_SPLICE");return e&&std::string_view(e)=="1";}();
@@ -513,7 +533,7 @@ bool verify_gun_with_options(const Pattern2D& pat,
         if (sim2.population() == 0) return false;
         if(use_splice && !(t&1) && t<expected_period) {
             detail::StreamBounds b;
-            if(!b.read(sim2))return false;
+            if(!sim2.bounding_box(b.x0,b.y0,b.x1,b.y1))return false;
             source_envelope.push_back(b);
         }
         // With a fixed period P, a non-emitting phase cannot be an
@@ -874,6 +894,18 @@ bool verify_gun_with_options(const Pattern2D& pat,
     }
 
     return false;
+}
+
+bool verify_gun_with_options(const Pattern2D& pat,
+                             const RuleSpec& rule,
+                             const CompiledRule& compiled,
+                             GunRecord& out_record,
+                             int expected_period,
+                             int max_period,
+                             bool require_k1_bbox_clearance, bool* strict_on_success=nullptr) {
+    if(detail::AdaptiveGunRows::enabled(compiled))
+        return verify_gun_impl<detail::AdaptiveGunRows>(pat,rule,compiled,out_record,expected_period,max_period,require_k1_bbox_clearance,strict_on_success);
+    return verify_gun_impl<SparseTileGrid>(pat,rule,compiled,out_record,expected_period,max_period,require_k1_bbox_clearance,strict_on_success);
 }
 
 // =============================================================================
@@ -1405,19 +1437,9 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
     };
 
     // A cell that failed containment often rules out many successive phases.
-    SparseTileGrid probe(&compiled);
-    auto contains = [&](const Pattern2D& pattern, size_t& missing, int64_t dx, int64_t dy) {
-        const auto& anchor = pattern.cells[missing];
-        if (!probe.get_cell(dx + anchor.first, dy + anchor.second)) return false;
-        for (size_t i = 0; i < pattern.cells.size(); ++i) {
-            const auto& [x, y] = pattern.cells[i];
-            if (!probe.get_cell(dx + x, dy + y)) {
-                missing = i;
-                return false;
-            }
-        }
-        return true;
-    };
+    SparseTileGrid sparse_probe(&compiled);
+    std::unique_ptr<detail::AdaptiveGunRows> adaptive_probe;
+    if(detail::AdaptiveGunRows::enabled(compiled))adaptive_probe=std::make_unique<detail::AdaptiveGunRows>(&compiled);
 
     // Gun search checks two cores 16 generations apart. If the first core
     // reaches the second exactly, their simulations share a trajectory.
@@ -1430,7 +1452,21 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
         int64_t dx, dy;
         bool excluded = false;
     };
-    auto probe_core = [&](const Pattern2D& core, int settle_gen, LaterCore* later = nullptr) {
+    auto run_probe = [&](auto& probe,const Pattern2D& core, int settle_gen, LaterCore* later) {
+        auto contains = [&](const Pattern2D& pattern, size_t& missing, int64_t dx, int64_t dy) {
+            const auto& anchor = pattern.cells[missing];
+            if (!probe.get_cell(dx + anchor.first, dy + anchor.second)) return false;
+            for (size_t i = 0; i < pattern.cells.size(); ++i) {
+                const auto& [x, y] = pattern.cells[i];
+                if (!probe.get_cell(dx + x, dy + y)) {
+                    missing = i;
+                    return false;
+                }
+            }
+            return true;
+        };
+
+
         probe.clear();
         probe.load_pattern(core);
         const uint64_t core_pop = probe.population();
@@ -1477,6 +1513,10 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
         return false;
     };
 
+    auto probe_core = [&](const Pattern2D& core,int settle_gen,LaterCore* later=nullptr) {
+        return adaptive_probe ? run_probe(*adaptive_probe,core,settle_gen,later)
+                              : run_probe(sparse_probe,core,settle_gen,later);
+    };
     int cur_g = 0;
     const size_t hist_len = static_cast<size_t>(max_p) + 64u;
     std::vector<uint64_t> pop_hist;

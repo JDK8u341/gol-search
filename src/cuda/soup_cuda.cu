@@ -69,6 +69,7 @@ struct alignas(16) BatchCounters {
     uint32_t next_b3;
     uint32_t ash_counts[GpuAshStripPlan::kNumShapes];
     uint32_t ship_counts[GpuShipPeelTable::kMaxClasses];
+    uint32_t n_sparse48;
 };
 
 // A Stage-A promotion still counts as a Stage-B job. Only complete,
@@ -3190,7 +3191,11 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
 // Persistent Double-Buffered Pipeline Context
 // -----------------------------------------------------------------------------
 
+#include "soup_sparse48.cuh"
+
 struct StreamSlot {
+    GpuSparse48Snapshot* d_sparse48=nullptr, *h_sparse48=nullptr;
+    unsigned* d_s48jobs=nullptr;
     detail::CudaStreamParking parking;
     cudaStream_t stream = nullptr;
     uint64_t* d_init_64 = nullptr;
@@ -3244,6 +3249,7 @@ struct StreamSlot {
             end += (bytes + 15u) & ~size_t(15);
             return pos;
         };
+        const size_t sn=reserve(sizeof(*h_sparse48)*std::min<unsigned>(sparse48::maxjobs,c.n_sparse48));
         const size_t a = reserve(sizeof(*h_a_headers) * c.n_a_items);
         const size_t b = reserve(sizeof(*h_b_headers) * c.n_b_items);
         const size_t b2 = reserve(sizeof(*h_b2_headers) * c.n_b2_items);
@@ -3262,6 +3268,7 @@ struct StreamSlot {
             host_buffer = replacement;
             host_capacity = capacity;
         }
+        h_sparse48 = reinterpret_cast<GpuSparse48Snapshot*>(host_buffer + sn);
         h_a_headers = reinterpret_cast<GpuSoupCompactHeader*>(host_buffer + a);
         h_b_headers = reinterpret_cast<GpuSoupCompactHeader*>(host_buffer + b);
         h_b2_headers = reinterpret_cast<GpuSoupCompactHeader*>(host_buffer + b2);
@@ -3294,6 +3301,8 @@ struct PipelineWorkspace {
             StreamSlot& sl = slots[s];
             sl.parking.reset();
             if (sl.stream) cudaStreamDestroy(sl.stream);
+            if(sl.d_sparse48)cudaFree(sl.d_sparse48);
+            if(sl.d_s48jobs)cudaFree(sl.d_s48jobs);
             if (sl.d_init_64) cudaFree(sl.d_init_64);
             if (sl.d_counts) cudaFree(sl.d_counts);
             if (sl.d_a_headers) cudaFree(sl.d_a_headers);
@@ -3589,6 +3598,7 @@ bool launch_soup_tier(StreamSlot& sl,
 GpuSoupChunkView make_chunk_view(const StreamSlot& sl, uint64_t base_idx, uint32_t peeled_cap) {
     const BatchCounters& c = *sl.h_counts;
     GpuSoupChunkView v{};
+    v.sparse48=sl.h_sparse48;v.n_sparse48=std::min<unsigned>(sparse48::maxjobs,c.n_sparse48);
     v.base_soup_idx = base_idx;
     v.n_a_items = c.n_a_items;
     v.a_headers = sl.h_a_headers;
@@ -3876,6 +3886,12 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
     if (cudaMemcpyToSymbol(c_soup_plan, &device_plan, sizeof(device_plan)) != cudaSuccess) {
         return false;
     }
+    const char* s48env=std::getenv("GOLX_GPU_SOUP_SPARSE48");
+    bool use_s48=cfg.native_sparse48_checkpoints && device_plan.use_center_columns() && s48env && s48env[0]=='1';
+    if(use_s48)for(auto& sl:ws.slots){
+        if(!sl.d_sparse48 && cudaMalloc(&sl.d_sparse48,sizeof(GpuSparse48Snapshot)*sparse48::maxjobs)!=cudaSuccess){(void)cudaGetLastError();use_s48=false;break;}
+        if(!sl.d_s48jobs && cudaMalloc(&sl.d_s48jobs,sizeof(unsigned)*sparse48::maxjobs)!=cudaSuccess){(void)cudaGetLastError();use_s48=false;break;}
+    }
     const char* fleet_env=std::getenv("GOLX_GPU_SOUP_FLEET");
     const bool fleet=device_plan.use_center_columns() && fleet_env && *fleet_env=='1';
     if (fleet) {
@@ -3981,6 +3997,11 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
         }
 
         if (!dispatch_tier(sl, base_idx, cnt)) return false;
+        if(use_s48){
+            sparse48::gather<<<std::min<unsigned>((cnt+127u)/128u,64u),128,0,sl.stream>>>(sl.d_counts,sl.d_a_headers,sl.d_b_headers,sl.d_b2_headers,sl.d_s48jobs,sparse48::maxjobs);
+            sparse48::run<<<std::min<unsigned>(cnt,128u),sparse48::threads,0,sl.stream>>>(sl.d_a_headers,sl.d_b_headers,sl.d_b2_headers,sl.d_a_payload,reinterpret_cast<const uint64_t*>(sl.d_b_payload),reinterpret_cast<const uint64_t*>(sl.d_b2_payload),sl.d_s48jobs,&sl.d_counts->n_sparse48,sparse48::maxjobs,cfg.max_gen,sl.d_sparse48);
+            if(cudaGetLastError()!=cudaSuccess)return false;
+        }
 
         if (cudaMemcpyAsync(sl.h_counts, sl.d_counts, sizeof(BatchCounters),
                             cudaMemcpyDeviceToHost, sl.stream) != cudaSuccess) {
@@ -3993,6 +4014,7 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
         StreamSlot& sl = ws.slots[s];
         const BatchCounters& c = *sl.h_counts;
         if (!sl.prepare_output(ws.cap_peeled)) return false;
+        if(c.n_sparse48 && cudaMemcpyAsync(sl.h_sparse48,sl.d_sparse48,sizeof(GpuSparse48Snapshot)*std::min<unsigned>(sparse48::maxjobs,c.n_sparse48),cudaMemcpyDeviceToHost,sl.stream)!=cudaSuccess)return false;
         if (c.n_a_items > 0u) {
             if (cudaMemcpyAsync(sl.h_a_headers, sl.d_a_headers,
                                 static_cast<size_t>(c.n_a_items) * sizeof(GpuSoupCompactHeader),
