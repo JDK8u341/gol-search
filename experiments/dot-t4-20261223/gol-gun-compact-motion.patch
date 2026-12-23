@@ -1,0 +1,132 @@
+diff --git a/src/engines/gun_compact_motion.hpp b/src/engines/gun_compact_motion.hpp
+new file mode 100644
+index 0000000..6bb87ad
+--- /dev/null
++++ b/src/engines/gun_compact_motion.hpp
+@@ -0,0 +1,46 @@
++#pragma once
++#include "golx/common/types.hpp"
++#include "golx/rules/rule_compiler.hpp"
++#include <array>
++#include <bit>
++#include <cstring>
++#include <cstdint>
++namespace golx::detail {
++// Radius-one, B0-free rules only. Since the previous state had no occupied
++// boundary cell, the current fixed-board step exactly matches the infinite grid.
++// Border contact delegates all decisions to the unbounded baseline.
++inline bool compact_motion(const Pattern2D& shape,const CompiledRule& rule,int horizon,
++                           int64_t& dx,int64_t& dy) {
++    dx=dy=0;
++    if(shape.width<1 || shape.height<1 || shape.width>60 || shape.height>60 ||
++       shape.cells.empty() || horizon<1)return false;
++    alignas(64) uint64_t rows[3][64]={};
++    const int ox=(64-shape.width)/2,oy=(64-shape.height)/2;
++    uint64_t orig[64]{};
++    for(auto [x,y]:shape.cells) {
++        if(unsigned(x)>=unsigned(shape.width)||unsigned(y)>=unsigned(shape.height))return false;
++        orig[y]|=uint64_t{1}<<x;
++    }
++    for(int y=0;y<shape.height;++y)rows[0][oy+y]=orig[y]<<ox;
++    for(int t=1;t<=horizon;++t) {
++        uint64_t* dst=rows[t%3];const uint64_t* cur=rows[(t-1)%3];
++        rule.step_64x64(cur,dst);
++        // An already periodic stationary trajectory cannot revisit the
++        // starting shape by nonzero translation in its infinite future.
++        if(std::memcmp(dst,cur,sizeof(rows[0]))==0 || (t>=2 && std::memcmp(dst,rows[(t-2)%3],sizeof(rows[0]))==0))return true;
++        uint64_t bits=0;
++        for(int y=0;y<64;++y)bits|=dst[y];
++        if(!bits)return true;
++        if(dst[0]||dst[63]||(bits&0x8000000000000001ULL))return false;
++        const int x0=std::countr_zero(bits);
++        if(64-std::countl_zero(bits)-x0!=shape.width)continue;
++        int y0=0;while(!dst[y0])++y0;
++        if(y0+shape.height>64 || !dst[y0+shape.height-1])continue;
++        bool same=true;
++        for(int y=0;y<shape.height&&same;++y)same=dst[y0+y]==(orig[y]<<x0);
++        for(int y=y0+shape.height;y<64&&same;++y)same=(dst[y]==0);
++        if(same){dx=x0-ox;dy=y0-oy;return true;}
++    }
++    return true;
++}
++}
+diff --git a/src/engines/gun_engine.cpp b/src/engines/gun_engine.cpp
+index 1795396..e6f3484 100644
+--- a/src/engines/gun_engine.cpp
++++ b/src/engines/gun_engine.cpp
+@@ -1,4 +1,5 @@
+ #include "golx/progress.hpp"
++#include "gun_compact_motion.hpp"
+ #include "golx/engines/gun_engine.hpp"
+ 
+ #include <algorithm>
+@@ -1122,6 +1123,8 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
+         checkpoints.push_back(max_gen);
+     }
+ 
++    const bool use_compact_motion = rule.kind==RuleKind::B3S23 &&
++        [] {const char* e=std::getenv("GOLX_GUN_COMPACT_MOTION");return e&&std::string_view(e)=="1";}();
+     auto strip_outward_ships = [&](const SparseTileGrid& grid, Pattern2D& out_core,
+                                    int64_t& out_ox, int64_t& out_oy,
+                                    bool& had_ships) -> bool {
+@@ -1149,8 +1152,10 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
+                 if (it != motions.end()) {
+                     ct.si = it->second;
+                 } else {
+-                    const auto ship = detect_pure_spaceship(pattern, ct.mc.min_x, ct.mc.min_y, compiled, 32);
+-                    if (ship.valid) ct.si = {ship.dx, ship.dy};
++                    if(!use_compact_motion || !detail::compact_motion(pattern,compiled,32,ct.si.dx,ct.si.dy)) {
++                        const auto ship = detect_pure_spaceship(pattern, ct.mc.min_x, ct.mc.min_y, compiled, 32);
++                        if (ship.valid) ct.si={ship.dx,ship.dy};
++                    }
+                     if (key && motions.size() < 4096) motions.emplace(key, ct.si);
+                 }
+                 ct.is_ship = ct.si.dx != 0 || ct.si.dy != 0;
+diff --git a/tests/test_gun_compact_motion.cpp b/tests/test_gun_compact_motion.cpp
+new file mode 100644
+index 0000000..132d904
+--- /dev/null
++++ b/tests/test_gun_compact_motion.cpp
+@@ -0,0 +1,42 @@
++#include "../src/engines/gun_compact_motion.hpp"
++#include "golx/core/bit_sim.hpp"
++#include "golx/common/rle.hpp"
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <iostream>
++#include <random>
++#include <stdexcept>
++using namespace golx;
++static std::pair<int64_t,int64_t> reference(const Pattern2D& p,const CompiledRule& r,int hi){
++    SparseTileGrid g(&r);g.load_pattern(p,117,-53);auto xs=p.cells;std::sort(xs.begin(),xs.end());
++    for(int t=1;t<=hi;++t){g.step();if(!g.population())return {};if(g.population()!=xs.size())continue;
++        int64_t x,y;auto z=g.to_pattern(&x,&y);if(z.width!=p.width||z.height!=p.height)continue;
++        std::sort(z.cells.begin(),z.cells.end());if(z.cells==xs)return{x-117,y+53};}
++    return {};
++}
++int main(){
++    std::mt19937_64 rng(903468);int checked=0,fallback=0,positive=0;
++    for(const auto* name:{"B3/S23","B3/S2-i34q"}){
++        CompiledRule cr(parse_rule(name));auto run=[&](const Pattern2D& p,int hi){
++            int64_t dx,dy;auto ref=reference(p,cr,hi);
++            if(!detail::compact_motion(p,cr,hi,dx,dy)){++fallback;return;}
++            if(std::pair{dx,dy}!=ref)throw std::runtime_error("wrong compact motion");
++            ++checked;positive+=bool(dx||dy);
++        };
++        for(int i=0;i<2100;++i){int w=1+rng()%40,h=1+rng()%38;SparseTileGrid sim(&cr);
++            int n=1+rng()%32;for(int j=0;j<n;++j)sim.set_cell(rng()%w,rng()%h,true);
++            auto p=sim.to_pattern();run(p,1+rng()%48);}
++        // Opposite-moving LWSSs: exact unbounded input, guaranteed fallback
++        // before gaining or losing a live cell outside the finite window.
++        Pattern2D outward;outward.width=60;outward.height=4;
++        auto wship=parse_rle("bo2bo$o4b$o3bo$4o!");
++        for(auto [x,y]:wship.cells){outward.cells.emplace_back(x,y);outward.cells.emplace_back(59-x,y);}
++        run(outward,48);
++        for(const char* s:{"bo$2bo$3o!","bo2bo$o4b$o3bo$4o!","2o$2o!","3o!","2bo$2o$bo!"}){
++            auto p=parse_rle(s);for(int i=1;i<=38;++i)run(p,i);
++        }
++    }
++    if(!positive||!fallback||checked<4000) throw std::runtime_error("insufficient oracle coverage");
++    std::cout<<"compact unbounded motion comparisons "<<checked<<" including "<<positive<<" translated, "<<fallback<<" delegated\n";
++}
