@@ -1,0 +1,3 @@
+# Separate T4 ablations and G5/G6 historical comparison
+
+These are independent trials and not one integrated result. The actual compact-motion candidate equals checkpoint source 50b7b9e plus gol-gun-compact-motion.patch (see exact source and binary hashes in manifest), with fixed/wide/compact flags. Against old43 using one warmup and five full timed pairs, G5 15.1145× passed, G6 8.9643× did not; all outputs matched. Do not combine with the distinct G6 10.54× result at checkpoint-10h12. Raw ablations include failed and successful trials and the G1 control diagnostic; they do not change upstream benchmark or certify later combinations. Device tests only Colab T4, CPU only Dot cloud.

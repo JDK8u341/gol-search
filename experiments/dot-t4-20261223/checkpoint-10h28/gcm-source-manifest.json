@@ -1,0 +1,24 @@
+{
+  "base": "50b7b9e8aa979dc86bbbf8f374c5f99be63de6af",
+  "patch": "f9cb430d6e646164ea36c7fd3ac6dac1739640f88088682bcb406310c64c2e0d",
+  "binary": "f0376cb4bb49cf09d803e80ff51d296f8cef824e59b994fa5ba66195121bde3d",
+  "file_sha256": {
+    "src/engines/gun_compact_motion.hpp": "091fe7628e4f7dd43a5a36181d5cb991dbcc9912fd752f031449ee7c66912b76",
+    "src/engines/gun_engine.cpp": "db8694dd39dbd51cd2244caa79e5417f2d9fcaa36b46de334d2733da312ba1c1",
+    "tests/test_gun_compact_motion.cpp": "25399fca0a9e4d2c201e9f877bd2f3dea3cba5d644eb99f5b512e86a18a9759e"
+  },
+  "env": {
+    "GOLX_GPU_FIXED_PROBE": "1",
+    "GOLX_GPU_FIXED_WIDE": "1",
+    "GOLX_GUN_COMPACT_MOTION": "1"
+  },
+  "oracle": {
+    "G4-flags-0.bin": true,
+    "G4-flags-1.bin": true,
+    "G5-flags-0.bin": true,
+    "G5-flags-1.bin": true,
+    "G6-flags-0.bin": true,
+    "G6-flags-1.bin": true,
+    "G6-seeds.bin": true
+  }
+}

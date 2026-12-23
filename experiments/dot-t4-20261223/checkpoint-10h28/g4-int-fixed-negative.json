@@ -1,0 +1,79 @@
+{
+  "run": {
+    "before": "/content/golx_t4_benchmark/scoped-int-fixed-candidate/golx-off",
+    "after": "/content/golx_t4_benchmark/scoped-int-fixed-candidate/golx-on",
+    "backend": "gpu",
+    "threads": 2,
+    "quick": false,
+    "warmup": 1,
+    "cases": {
+      "G4_gun_INT_soup": {
+        "trials": {
+          "before": [
+            {
+              "engine_s": 0.249,
+              "wall_s": 0.4626836240004195
+            },
+            {
+              "engine_s": 0.2276,
+              "wall_s": 0.4321816089995991
+            },
+            {
+              "engine_s": 0.2286,
+              "wall_s": 0.4340264490001573
+            },
+            {
+              "engine_s": 0.2224,
+              "wall_s": 0.4222090120001667
+            },
+            {
+              "engine_s": 0.2262,
+              "wall_s": 0.4257029649998003
+            }
+          ],
+          "after": [
+            {
+              "engine_s": 0.2477,
+              "wall_s": 0.46022717999949236
+            },
+            {
+              "engine_s": 0.2528,
+              "wall_s": 0.4630478660001245
+            },
+            {
+              "engine_s": 0.2321,
+              "wall_s": 0.4386162270002387
+            },
+            {
+              "engine_s": 0.2312,
+              "wall_s": 0.43818223800008127
+            },
+            {
+              "engine_s": 0.223,
+              "wall_s": 0.42383414300002187
+            }
+          ]
+        },
+        "engine_s": {
+          "before": 0.2276,
+          "after": 0.2321,
+          "speedup": 0.980611805256355
+        },
+        "wall_s": {
+          "before": 0.4321816089995991,
+          "after": 0.4386162270002387,
+          "speedup": 0.9853297310848554
+        }
+      }
+    }
+  },
+  "flags": {
+    "G5-flags-0.bin": true,
+    "G6-flags-0.bin": true,
+    "G6-seeds.bin": true,
+    "G5-flags-1.bin": true,
+    "G4-flags-0.bin": true,
+    "G4-flags-1.bin": true,
+    "G6-flags-1.bin": true
+  }
+}

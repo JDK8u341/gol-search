@@ -1,0 +1,1324 @@
+{
+  "manifest": {
+    "base": "50b7b9e8aa979dc86bbbf8f374c5f99be63de6af",
+    "patch": "f9cb430d6e646164ea36c7fd3ac6dac1739640f88088682bcb406310c64c2e0d",
+    "binary": "f0376cb4bb49cf09d803e80ff51d296f8cef824e59b994fa5ba66195121bde3d",
+    "file_sha256": {
+      "src/engines/gun_compact_motion.hpp": "091fe7628e4f7dd43a5a36181d5cb991dbcc9912fd752f031449ee7c66912b76",
+      "src/engines/gun_engine.cpp": "db8694dd39dbd51cd2244caa79e5417f2d9fcaa36b46de334d2733da312ba1c1",
+      "tests/test_gun_compact_motion.cpp": "25399fca0a9e4d2c201e9f877bd2f3dea3cba5d644eb99f5b512e86a18a9759e"
+    },
+    "env": {
+      "GOLX_GPU_FIXED_PROBE": "1",
+      "GOLX_GPU_FIXED_WIDE": "1",
+      "GOLX_GUN_COMPACT_MOTION": "1"
+    },
+    "oracle": {
+      "G4-flags-0.bin": true,
+      "G4-flags-1.bin": true,
+      "G5-flags-0.bin": true,
+      "G5-flags-1.bin": true,
+      "G6-flags-0.bin": true,
+      "G6-flags-1.bin": true,
+      "G6-seeds.bin": true
+    }
+  },
+  "runs": {
+    "ab_gun": {
+      "before": "/content/golx_t4_benchmark/selected-production/golx",
+      "after": "/content/golx_t4_benchmark/compact-motion-binary/golx",
+      "backend": "gpu",
+      "threads": 2,
+      "quick": false,
+      "warmup": 1,
+      "cases": {
+        "G5_gun_B3S23_soup": {
+          "trials": {
+            "before": [
+              {
+                "engine_s": 1.9476,
+                "wall_s": 2.085222624999915
+              },
+              {
+                "engine_s": 1.5006,
+                "wall_s": 1.6347258149999107
+              },
+              {
+                "engine_s": 1.5497,
+                "wall_s": 1.6841107270001885
+              },
+              {
+                "engine_s": 2.3203,
+                "wall_s": 2.4619869369998924
+              },
+              {
+                "engine_s": 1.5661,
+                "wall_s": 1.704498553999656
+              }
+            ],
+            "after": [
+              {
+                "engine_s": 1.4295,
+                "wall_s": 1.5641504430004716
+              },
+              {
+                "engine_s": 1.4283,
+                "wall_s": 1.5624272509994626
+              },
+              {
+                "engine_s": 1.3935,
+                "wall_s": 1.5281130960001974
+              },
+              {
+                "engine_s": 1.4922,
+                "wall_s": 1.6531951639999534
+              },
+              {
+                "engine_s": 1.4269,
+                "wall_s": 1.5611821860002237
+              }
+            ]
+          },
+          "engine_s": {
+            "before": 1.5661,
+            "after": 1.4283,
+            "speedup": 1.0964783308828678
+          },
+          "wall_s": {
+            "before": 1.704498553999656,
+            "after": 1.5624272509994626,
+            "speedup": 1.0909298675565935
+          }
+        },
+        "G6_gun_B3S23_reaction": {
+          "trials": {
+            "before": [
+              {
+                "engine_s": 0.6538,
+                "wall_s": 0.792234630999701
+              },
+              {
+                "engine_s": 0.657,
+                "wall_s": 0.7917791519994353
+              },
+              {
+                "engine_s": 0.6459,
+                "wall_s": 0.7843980309999097
+              },
+              {
+                "engine_s": 0.9361,
+                "wall_s": 1.0810039079997296
+              },
+              {
+                "engine_s": 0.9829,
+                "wall_s": 1.1264209979999578
+              }
+            ],
+            "after": [
+              {
+                "engine_s": 0.644,
+                "wall_s": 0.7781345659996077
+              },
+              {
+                "engine_s": 0.6232,
+                "wall_s": 0.7579973020001489
+              },
+              {
+                "engine_s": 0.6209,
+                "wall_s": 0.7560356530002537
+              },
+              {
+                "engine_s": 0.6711,
+                "wall_s": 0.8314849909993427
+              },
+              {
+                "engine_s": 0.7188,
+                "wall_s": 0.857406887000252
+              }
+            ]
+          },
+          "engine_s": {
+            "before": 0.657,
+            "after": 0.644,
+            "speedup": 1.0201863354037268
+          },
+          "wall_s": {
+            "before": 0.792234630999701,
+            "after": 0.7781345659996077,
+            "speedup": 1.0181203426967418
+          }
+        }
+      }
+    },
+    "old_gun": {
+      "before": "/content/golx_t4_benchmark/old/build/golx",
+      "after": "/content/golx_t4_benchmark/compact-motion-binary/golx",
+      "backend": "gpu",
+      "threads": 2,
+      "quick": false,
+      "warmup": 1,
+      "cases": {
+        "G5_gun_B3S23_soup": {
+          "trials": {
+            "before": [
+              {
+                "engine_s": 23.0342,
+                "wall_s": 23.23354346999986
+              },
+              {
+                "engine_s": 23.4901,
+                "wall_s": 23.689593260999573
+              },
+              {
+                "engine_s": 22.3608,
+                "wall_s": 22.569411782000316
+              },
+              {
+                "engine_s": 21.5359,
+                "wall_s": 21.73741870200047
+              },
+              {
+                "engine_s": 22.9906,
+                "wall_s": 23.214146274000086
+              }
+            ],
+            "after": [
+              {
+                "engine_s": 1.5211,
+                "wall_s": 1.6760272429992256
+              },
+              {
+                "engine_s": 1.4775,
+                "wall_s": 1.6104204339999342
+              },
+              {
+                "engine_s": 2.0797,
+                "wall_s": 2.2377380139996603
+              },
+              {
+                "engine_s": 1.4383,
+                "wall_s": 1.5718312260005405
+              },
+              {
+                "engine_s": 1.5866,
+                "wall_s": 1.7489988830002403
+              }
+            ]
+          },
+          "engine_s": {
+            "before": 22.9906,
+            "after": 1.5211,
+            "speedup": 15.114456643218725
+          },
+          "wall_s": {
+            "before": 23.214146274000086,
+            "after": 1.6760272429992256,
+            "speedup": 13.850697457911675
+          }
+        },
+        "G6_gun_B3S23_reaction": {
+          "trials": {
+            "before": [
+              {
+                "engine_s": 7.3317,
+                "wall_s": 7.546588267999141
+              },
+              {
+                "engine_s": 7.2384,
+                "wall_s": 7.460232859999451
+              },
+              {
+                "engine_s": 8.8361,
+                "wall_s": 9.059954801999993
+              },
+              {
+                "engine_s": 8.7136,
+                "wall_s": 8.918543351999688
+              },
+              {
+                "engine_s": 7.3875,
+                "wall_s": 7.617815597999652
+              }
+            ],
+            "after": [
+              {
+                "engine_s": 1.0319,
+                "wall_s": 1.2122651620002216
+              },
+              {
+                "engine_s": 0.9419,
+                "wall_s": 1.1028225239997482
+              },
+              {
+                "engine_s": 0.8085,
+                "wall_s": 0.9657051840003987
+              },
+              {
+                "engine_s": 0.6271,
+                "wall_s": 0.7619264380000459
+              },
+              {
+                "engine_s": 0.8241,
+                "wall_s": 0.9824987430001784
+              }
+            ]
+          },
+          "engine_s": {
+            "before": 7.3875,
+            "after": 0.8241,
+            "speedup": 8.964324717874044
+          },
+          "wall_s": {
+            "before": 7.617815597999652,
+            "after": 0.9824987430001784,
+            "speedup": 7.753511800674405
+          }
+        }
+      }
+    },
+    "cols": {
+      "before": "/content/golx_t4_benchmark/compact-motion-binary/golx",
+      "after": "/content/golx_t4_benchmark/scope-tlife-columns/golx",
+      "backend": "gpu",
+      "threads": 2,
+      "quick": false,
+      "warmup": 1,
+      "cases": {
+        "G2_soup_INT_tlife": {
+          "trials": {
+            "before": [
+              {
+                "engine_s": 0.263318,
+                "wall_s": 0.4721553199997288
+              },
+              {
+                "engine_s": 0.24478,
+                "wall_s": 0.4465164690000165
+              },
+              {
+                "engine_s": 0.310097,
+                "wall_s": 0.5002296449993082
+              },
+              {
+                "engine_s": 0.341569,
+                "wall_s": 0.5611571489998823
+              },
+              {
+                "engine_s": 0.37141,
+                "wall_s": 0.5947806220001439
+              }
+            ],
+            "after": [
+              {
+                "engine_s": 0.245888,
+                "wall_s": 0.45184304199938197
+              },
+              {
+                "engine_s": 0.234997,
+                "wall_s": 0.4392952489997697
+              },
+              {
+                "engine_s": 0.340632,
+                "wall_s": 0.5836380200007625
+              },
+              {
+                "engine_s": 0.309756,
+                "wall_s": 0.5362479079994955
+              },
+              {
+                "engine_s": 0.258682,
+                "wall_s": 0.48743722200015327
+              }
+            ]
+          },
+          "engine_s": {
+            "before": 0.310097,
+            "after": 0.258682,
+            "speedup": 1.1987575478773165
+          },
+          "wall_s": {
+            "before": 0.5002296449993082,
+            "after": 0.48743722200015327,
+            "speedup": 1.0262442473036064
+          }
+        },
+        "G3_soup_INT_semiexp": {
+          "trials": {
+            "before": [
+              {
+                "engine_s": 0.677905,
+                "wall_s": 0.9284042870003759
+              },
+              {
+                "engine_s": 0.63978,
+                "wall_s": 0.8251978709995456
+              },
+              {
+                "engine_s": 0.642636,
+                "wall_s": 0.8906613690005543
+              },
+              {
+                "engine_s": 0.655272,
+                "wall_s": 0.8425635379999221
+              },
+              {
+                "engine_s": 0.887065,
+                "wall_s": 1.1813624090000303
+              }
+            ],
+            "after": [
+              {
+                "engine_s": 0.783616,
+                "wall_s": 1.0553616919996784
+              },
+              {
+                "engine_s": 0.71975,
+                "wall_s": 0.9272613690000071
+              },
+              {
+                "engine_s": 0.77195,
+                "wall_s": 1.0409200820004116
+              },
+              {
+                "engine_s": 0.728271,
+                "wall_s": 0.9472285040001225
+              },
+              {
+                "engine_s": 1.108489,
+                "wall_s": 1.4270259550003175
+              }
+            ]
+          },
+          "engine_s": {
+            "before": 0.655272,
+            "after": 0.77195,
+            "speedup": 0.8488529049808925
+          },
+          "wall_s": {
+            "before": 0.8906613690005543,
+            "after": 1.0409200820004116,
+            "speedup": 0.855648175495765
+          }
+        },
+        "G4_gun_INT_soup": {
+          "trials": {
+            "before": [
+              {
+                "engine_s": 0.2169,
+                "wall_s": 0.4178588889999446
+              },
+              {
+                "engine_s": 0.2192,
+                "wall_s": 0.36660162399948604
+              },
+              {
+                "engine_s": 0.2128,
+                "wall_s": 0.3593562780006323
+              },
+              {
+                "engine_s": 0.1896,
+                "wall_s": 0.3227544100000159
+              },
+              {
+                "engine_s": 0.1957,
+                "wall_s": 0.3292470169999433
+              }
+            ],
+            "after": [
+              {
+                "engine_s": 0.2202,
+                "wall_s": 0.3688430860001972
+              },
+              {
+                "engine_s": 0.2189,
+                "wall_s": 0.41596751999986736
+              },
+              {
+                "engine_s": 0.204,
+                "wall_s": 0.34782243599966023
+              },
+              {
+                "engine_s": 0.1954,
+                "wall_s": 0.3314685389996157
+              },
+              {
+                "engine_s": 0.1886,
+                "wall_s": 0.3215152040002067
+              }
+            ]
+          },
+          "engine_s": {
+            "before": 0.2128,
+            "after": 0.204,
+            "speedup": 1.0431372549019609
+          },
+          "wall_s": {
+            "before": 0.3593562780006323,
+            "after": 0.34782243599966023,
+            "speedup": 1.0331601438182767
+          }
+        }
+      }
+    },
+    "apg": {
+      "before": "/content/golx_t4_benchmark/compact-motion-binary/golx",
+      "after": "/content/golx_t4_benchmark/scoped-apg-isolated/golx",
+      "backend": "gpu",
+      "threads": 2,
+      "quick": false,
+      "warmup": 1,
+      "cases": {
+        "G1_soup_B3S23": {
+          "trials": {
+            "before": [
+              {
+                "engine_s": 2.420275,
+                "wall_s": 2.5593367490000674
+              },
+              {
+                "engine_s": 2.913723,
+                "wall_s": 3.0789421420004146
+              },
+              {
+                "engine_s": 2.429529,
+                "wall_s": 2.568919122999432
+              },
+              {
+                "engine_s": 3.490923,
+                "wall_s": 3.6416659209999125
+              },
+              {
+                "engine_s": 2.705664,
+                "wall_s": 2.8498105589997067
+              }
+            ],
+            "after": [
+              {
+                "engine_s": 2.38201,
+                "wall_s": 2.5225564580005084
+              },
+              {
+                "engine_s": 3.205854,
+                "wall_s": 3.4150696400001834
+              },
+              {
+                "engine_s": 2.406951,
+                "wall_s": 2.545144509000238
+              },
+              {
+                "engine_s": 2.373099,
+                "wall_s": 2.5122527850007828
+              },
+              {
+                "engine_s": 2.403669,
+                "wall_s": 2.5482647119997637
+              }
+            ]
+          },
+          "engine_s": {
+            "before": 2.705664,
+            "after": 2.403669,
+            "speedup": 1.1256391791049434
+          },
+          "wall_s": {
+            "before": 2.8498105589997067,
+            "after": 2.545144509000238,
+            "speedup": 1.1197048139789694
+          }
+        },
+        "G3_soup_INT_semiexp": {
+          "trials": {
+            "before": [
+              {
+                "engine_s": 0.633288,
+                "wall_s": 0.8221398339992447
+              },
+              {
+                "engine_s": 0.738026,
+                "wall_s": 0.9473192709992873
+              },
+              {
+                "engine_s": 0.984692,
+                "wall_s": 1.2114609800000835
+              },
+              {
+                "engine_s": 0.76655,
+                "wall_s": 1.0482238909999069
+              },
+              {
+                "engine_s": 0.762818,
+                "wall_s": 1.0344016629996986
+              }
+            ],
+            "after": [
+              {
+                "engine_s": 0.663701,
+                "wall_s": 0.9154614879998917
+              },
+              {
+                "engine_s": 0.750319,
+                "wall_s": 1.0235065090000717
+              },
+              {
+                "engine_s": 1.069416,
+                "wall_s": 1.3491943050003101
+              },
+              {
+                "engine_s": 0.824174,
+                "wall_s": 1.0973377469999832
+              },
+              {
+                "engine_s": 0.72052,
+                "wall_s": 0.9330273180003132
+              }
+            ]
+          },
+          "engine_s": {
+            "before": 0.762818,
+            "after": 0.750319,
+            "speedup": 1.0166582480251734
+          },
+          "wall_s": {
+            "before": 1.0344016629996986,
+            "after": 1.0235065090000717,
+            "speedup": 1.0106449288830328
+          }
+        }
+      }
+    },
+    "ray": {
+      "before": "/content/golx_t4_benchmark/compact-motion-binary/golx",
+      "after": "/content/golx_t4_benchmark/ray-slack-isolated/golx",
+      "backend": "gpu",
+      "threads": 2,
+      "quick": false,
+      "warmup": 1,
+      "cases": {
+        "G1_soup_B3S23": {
+          "trials": {
+            "before": [
+              {
+                "engine_s": 2.610403,
+                "wall_s": 2.765916345999358
+              },
+              {
+                "engine_s": 2.629738,
+                "wall_s": 2.7933443160000024
+              },
+              {
+                "engine_s": 3.711201,
+                "wall_s": 3.9272919880004338
+              },
+              {
+                "engine_s": 2.570084,
+                "wall_s": 2.7268353680001383
+              },
+              {
+                "engine_s": 3.438774,
+                "wall_s": 3.607395035999616
+              }
+            ],
+            "after": [
+              {
+                "engine_s": 2.369463,
+                "wall_s": 2.5698577240000304
+              },
+              {
+                "engine_s": 2.511179,
+                "wall_s": 2.7277883619999557
+              },
+              {
+                "engine_s": 2.510296,
+                "wall_s": 2.7293387049994635
+              },
+              {
+                "engine_s": 2.508449,
+                "wall_s": 2.719864959000006
+              },
+              {
+                "engine_s": 2.827251,
+                "wall_s": 3.029332535999856
+              }
+            ]
+          },
+          "engine_s": {
+            "before": 2.629738,
+            "after": 2.510296,
+            "speedup": 1.0475808430559586
+          },
+          "wall_s": {
+            "before": 2.7933443160000024,
+            "after": 2.7277883619999557,
+            "speedup": 1.0240326393767523
+          }
+        }
+      }
+    },
+    "early": {
+      "before": "/content/golx_t4_benchmark/compact-motion-binary/golx",
+      "after": "/content/golx_t4_benchmark/g4-early-active-test/golx",
+      "backend": "gpu",
+      "threads": 2,
+      "quick": false,
+      "warmup": 1,
+      "cases": {
+        "G4_gun_INT_soup": {
+          "trials": {
+            "before": [
+              {
+                "engine_s": 0.2957,
+                "wall_s": 0.5157863539998289
+              },
+              {
+                "engine_s": 0.2372,
+                "wall_s": 0.4498565209996741
+              },
+              {
+                "engine_s": 0.2247,
+                "wall_s": 0.4334903459994166
+              },
+              {
+                "engine_s": 0.2142,
+                "wall_s": 0.3621553290004158
+              },
+              {
+                "engine_s": 0.2233,
+                "wall_s": 0.3715584189994843
+              }
+            ],
+            "after": [
+              {
+                "engine_s": 0.2781,
+                "wall_s": 0.49614344099973096
+              },
+              {
+                "engine_s": 0.2418,
+                "wall_s": 0.45864796200021374
+              },
+              {
+                "engine_s": 0.2251,
+                "wall_s": 0.4344932249996418
+              },
+              {
+                "engine_s": 0.2196,
+                "wall_s": 0.4187952830006907
+              },
+              {
+                "engine_s": 0.2156,
+                "wall_s": 0.36321322999992844
+              }
+            ]
+          },
+          "engine_s": {
+            "before": 0.2247,
+            "after": 0.2251,
+            "speedup": 0.9982230119946691
+          },
+          "wall_s": {
+            "before": 0.4334903459994166,
+            "after": 0.4344932249996418,
+            "speedup": 0.997691842029928
+          }
+        }
+      }
+    },
+    "int_overlap": {
+      "before": "/content/golx_t4_benchmark/g4-early-active-test/golx",
+      "after": "/content/golx_t4_benchmark/isotropic-gun-pipeline/golx",
+      "backend": "gpu",
+      "threads": 2,
+      "quick": false,
+      "warmup": 1,
+      "cases": {
+        "G4_gun_INT_soup": {
+          "trials": {
+            "before": [
+              {
+                "engine_s": 0.221,
+                "wall_s": 0.4285210090001783
+              },
+              {
+                "engine_s": 0.2158,
+                "wall_s": 0.4138994149998325
+              },
+              {
+                "engine_s": 0.2201,
+                "wall_s": 0.41885230600018986
+              },
+              {
+                "engine_s": 0.2178,
+                "wall_s": 0.4154347929998039
+              },
+              {
+                "engine_s": 0.2137,
+                "wall_s": 0.41287935899981676
+              }
+            ],
+            "after": [
+              {
+                "engine_s": 0.2195,
+                "wall_s": 0.42162059899965243
+              },
+              {
+                "engine_s": 0.2234,
+                "wall_s": 0.37295459999950253
+              },
+              {
+                "engine_s": 0.212,
+                "wall_s": 0.41331794599955174
+              },
+              {
+                "engine_s": 0.2114,
+                "wall_s": 0.35907055999996373
+              },
+              {
+                "engine_s": 0.2162,
+                "wall_s": 0.36311888599993836
+              }
+            ]
+          },
+          "engine_s": {
+            "before": 0.2178,
+            "after": 0.2162,
+            "speedup": 1.007400555041628
+          },
+          "wall_s": {
+            "before": 0.4154347929998039,
+            "after": 0.37295459999950253,
+            "speedup": 1.1139017805393956
+          }
+        }
+      }
+    },
+    "hybrid": {
+      "before": "/content/golx_t4_benchmark/exact-g1-hybrid/golx-off",
+      "after": "/content/golx_t4_benchmark/exact-g1-hybrid/golx-on",
+      "backend": "gpu",
+      "threads": 2,
+      "quick": false,
+      "warmup": 1,
+      "cases": {
+        "G1_soup_B3S23": {
+          "trials": {
+            "before": [
+              {
+                "engine_s": 3.724454,
+                "wall_s": 3.938614460000281
+              },
+              {
+                "engine_s": 2.376935,
+                "wall_s": 2.51534262199948
+              },
+              {
+                "engine_s": 3.419338,
+                "wall_s": 3.6372276689999126
+              },
+              {
+                "engine_s": 2.33565,
+                "wall_s": 2.4736297679992276
+              },
+              {
+                "engine_s": 2.849041,
+                "wall_s": 3.0503051609994145
+              }
+            ],
+            "after": [
+              {
+                "engine_s": 3.205082,
+                "wall_s": 3.382121354999981
+              },
+              {
+                "engine_s": 3.07294,
+                "wall_s": 3.2181574359992737
+              },
+              {
+                "engine_s": 3.313404,
+                "wall_s": 3.4817569099996035
+              },
+              {
+                "engine_s": 3.139905,
+                "wall_s": 3.282882712999708
+              },
+              {
+                "engine_s": 3.677411,
+                "wall_s": 3.825311612000405
+              }
+            ]
+          },
+          "engine_s": {
+            "before": 2.849041,
+            "after": 3.205082,
+            "speedup": 0.8889136065785525
+          },
+          "wall_s": {
+            "before": 3.0503051609994145,
+            "after": 3.382121354999981,
+            "speedup": 0.9018911034904102
+          }
+        }
+      }
+    },
+    "startup": {
+      "before": "/content/golx_t4_benchmark/selected-production/golx",
+      "after": "/content/golx_t4_benchmark/g2-prep-independent/golx",
+      "backend": "gpu",
+      "threads": 2,
+      "quick": false,
+      "warmup": 1,
+      "cases": {
+        "G2_soup_INT_tlife": {
+          "trials": {
+            "before": [
+              {
+                "engine_s": 0.250011,
+                "wall_s": 0.46432636299959995
+              },
+              {
+                "engine_s": 0.31936,
+                "wall_s": 0.5334084139994957
+              },
+              {
+                "engine_s": 0.318931,
+                "wall_s": 0.5261182979993464
+              },
+              {
+                "engine_s": 0.251343,
+                "wall_s": 0.47877073000017845
+              },
+              {
+                "engine_s": 0.246974,
+                "wall_s": 0.4520873980000033
+              }
+            ],
+            "after": [
+              {
+                "engine_s": 0.258289,
+                "wall_s": 0.4645895749999909
+              },
+              {
+                "engine_s": 0.29993,
+                "wall_s": 0.4979933519998667
+              },
+              {
+                "engine_s": 0.318422,
+                "wall_s": 0.5430711509998218
+              },
+              {
+                "engine_s": 0.294353,
+                "wall_s": 0.4761490380005853
+              },
+              {
+                "engine_s": 0.253384,
+                "wall_s": 0.4589925239997683
+              }
+            ]
+          },
+          "engine_s": {
+            "before": 0.251343,
+            "after": 0.294353,
+            "speedup": 0.8538829228851074
+          },
+          "wall_s": {
+            "before": 0.47877073000017845,
+            "after": 0.4761490380005853,
+            "speedup": 1.0055060323351739
+          }
+        },
+        "G3_soup_INT_semiexp": {
+          "trials": {
+            "before": [
+              {
+                "engine_s": 0.667878,
+                "wall_s": 0.9158982130002187
+              },
+              {
+                "engine_s": 0.709118,
+                "wall_s": 0.9667399899999509
+              },
+              {
+                "engine_s": 0.68433,
+                "wall_s": 0.9426609719994303
+              },
+              {
+                "engine_s": 1.023409,
+                "wall_s": 1.3020160539999779
+              },
+              {
+                "engine_s": 0.990178,
+                "wall_s": 1.293366191000132
+              }
+            ],
+            "after": [
+              {
+                "engine_s": 0.727281,
+                "wall_s": 0.9836188950002906
+              },
+              {
+                "engine_s": 0.722165,
+                "wall_s": 0.9847488380000868
+              },
+              {
+                "engine_s": 0.714897,
+                "wall_s": 0.9837885519991687
+              },
+              {
+                "engine_s": 0.773065,
+                "wall_s": 1.0453095370003211
+              },
+              {
+                "engine_s": 0.75983,
+                "wall_s": 1.0397283499996774
+              }
+            ]
+          },
+          "engine_s": {
+            "before": 0.709118,
+            "after": 0.727281,
+            "speedup": 0.9750261590774406
+          },
+          "wall_s": {
+            "before": 0.9667399899999509,
+            "after": 0.9847488380000868,
+            "speedup": 0.9817122424468052
+          }
+        }
+      }
+    },
+    "isolate1": {
+      "before": "/content/golx_t4_benchmark/g3-exact-isolated/golx",
+      "after": "/content/golx_t4_benchmark/g3-bitphase-isolated/golx",
+      "backend": "gpu",
+      "threads": 2,
+      "quick": false,
+      "warmup": 1,
+      "cases": {
+        "G1_soup_B3S23": {
+          "trials": {
+            "before": [
+              {
+                "engine_s": 2.965913,
+                "wall_s": 3.1448891290001484
+              },
+              {
+                "engine_s": 2.396525,
+                "wall_s": 2.534863552000388
+              },
+              {
+                "engine_s": 2.355619,
+                "wall_s": 2.494801278000523
+              }
+            ],
+            "after": [
+              {
+                "engine_s": 3.074557,
+                "wall_s": 3.2177945010007534
+              },
+              {
+                "engine_s": 2.303942,
+                "wall_s": 2.4412422240002343
+              },
+              {
+                "engine_s": 3.239664,
+                "wall_s": 3.3847025740005847
+              }
+            ]
+          },
+          "engine_s": {
+            "before": 2.396525,
+            "after": 3.074557,
+            "speedup": 0.7794700179570585
+          },
+          "wall_s": {
+            "before": 2.534863552000388,
+            "after": 3.2177945010007534,
+            "speedup": 0.7877642749442297
+          }
+        }
+      }
+    },
+    "isolate2": {
+      "before": "/content/golx_t4_benchmark/g3-pipeline-reference/golx",
+      "after": "/content/golx_t4_benchmark/g3-exact-isolated/golx",
+      "backend": "gpu",
+      "threads": 2,
+      "quick": false,
+      "warmup": 1,
+      "cases": {
+        "G1_soup_B3S23": {
+          "trials": {
+            "before": [
+              {
+                "engine_s": 2.302811,
+                "wall_s": 2.440659940999467
+              },
+              {
+                "engine_s": 2.849373,
+                "wall_s": 2.9957035000006726
+              },
+              {
+                "engine_s": 3.160634,
+                "wall_s": 3.322662527999455
+              }
+            ],
+            "after": [
+              {
+                "engine_s": 2.324957,
+                "wall_s": 2.4641706479997083
+              },
+              {
+                "engine_s": 2.303353,
+                "wall_s": 2.4415608319995954
+              },
+              {
+                "engine_s": 2.303059,
+                "wall_s": 2.445261909999317
+              }
+            ]
+          },
+          "engine_s": {
+            "before": 2.849373,
+            "after": 2.303353,
+            "speedup": 1.2370544158884895
+          },
+          "wall_s": {
+            "before": 2.9957035000006726,
+            "after": 2.445261909999317,
+            "speedup": 1.2251053712285198
+          }
+        }
+      }
+    },
+    "isolate3": {
+      "before": "/content/golx_t4_benchmark/round2_bin/golx",
+      "after": "/content/golx_t4_benchmark/g3-pipeline-reference/golx",
+      "backend": "gpu",
+      "threads": 2,
+      "quick": false,
+      "warmup": 1,
+      "cases": {
+        "G1_soup_B3S23": {
+          "trials": {
+            "before": [
+              {
+                "engine_s": 2.335282,
+                "wall_s": 2.473408675000428
+              },
+              {
+                "engine_s": 2.409413,
+                "wall_s": 2.5475180049998016
+              },
+              {
+                "engine_s": 2.413775,
+                "wall_s": 2.55346750300032
+              }
+            ],
+            "after": [
+              {
+                "engine_s": 2.331254,
+                "wall_s": 2.4930304770005023
+              },
+              {
+                "engine_s": 3.631999,
+                "wall_s": 3.782866164000552
+              },
+              {
+                "engine_s": 2.36212,
+                "wall_s": 2.555050017999747
+              }
+            ]
+          },
+          "engine_s": {
+            "before": 2.409413,
+            "after": 2.36212,
+            "speedup": 1.020021421434982
+          },
+          "wall_s": {
+            "before": 2.5475180049998016,
+            "after": 2.555050017999747,
+            "speedup": 0.9970521074159472
+          }
+        }
+      }
+    }
+  },
+  "g1_controls": {
+    "all": {
+      "n": 2608,
+      "pre": 1482657,
+      "ev": 13534078,
+      "pre_r": 95889,
+      "r": 893638,
+      "checks": 2157,
+      "fail": 1361,
+      "reload": 5,
+      "peel": 11449,
+      "reinj": 85,
+      "finish": 2608,
+      "after_reload": 88075,
+      "ray_tests": 190045,
+      "peel_tests": 114359
+    },
+    "first": {
+      "new_peel": {
+        "n": 2145,
+        "pre": 1243452,
+        "ev": 13042624,
+        "pre_r": 71617,
+        "r": 848303,
+        "checks": 1716,
+        "fail": 1214,
+        "reload": 2,
+        "peel": 11194,
+        "reinj": 81,
+        "finish": 2145,
+        "after_reload": 21388,
+        "ray_tests": 185992,
+        "peel_tests": 108404
+      },
+      "reinject": {
+        "n": 0,
+        "pre": 0,
+        "ev": 0,
+        "pre_r": 0,
+        "r": 0,
+        "checks": 0,
+        "fail": 0,
+        "reload": 0,
+        "peel": 0,
+        "reinj": 0,
+        "finish": 0,
+        "after_reload": 0,
+        "ray_tests": 0,
+        "peel_tests": 0
+      },
+      "reload": {
+        "n": 3,
+        "pre": 557,
+        "ev": 67244,
+        "pre_r": 16,
+        "r": 2454,
+        "checks": 3,
+        "fail": 0,
+        "reload": 3,
+        "peel": 0,
+        "reinj": 0,
+        "finish": 3,
+        "after_reload": 66687,
+        "ray_tests": 16,
+        "peel_tests": 3
+      },
+      "component_check": {
+        "n": 358,
+        "pre": 141712,
+        "ev": 327274,
+        "pre_r": 13613,
+        "r": 32238,
+        "checks": 438,
+        "fail": 147,
+        "reload": 0,
+        "peel": 255,
+        "reinj": 4,
+        "finish": 358,
+        "after_reload": 0,
+        "ray_tests": 3427,
+        "peel_tests": 4590
+      },
+      "finish": {
+        "n": 102,
+        "pre": 96936,
+        "ev": 96936,
+        "pre_r": 10643,
+        "r": 10643,
+        "checks": 0,
+        "fail": 0,
+        "reload": 0,
+        "peel": 0,
+        "reinj": 0,
+        "finish": 102,
+        "after_reload": 0,
+        "ray_tests": 610,
+        "peel_tests": 1362
+      }
+    },
+    "any_reload": {
+      "n": 5,
+      "pre": 5961,
+      "ev": 94940,
+      "pre_r": 490,
+      "r": 4337,
+      "checks": 13,
+      "fail": 8,
+      "reload": 5,
+      "peel": 5,
+      "reinj": 0,
+      "finish": 5,
+      "after_reload": 88075,
+      "ray_tests": 106,
+      "peel_tests": 81
+    },
+    "any_peel": {
+      "n": 2282,
+      "pre": 1301582,
+      "ev": 13249651,
+      "pre_r": 76259,
+      "r": 865021,
+      "checks": 1914,
+      "fail": 1330,
+      "reload": 2,
+      "peel": 11449,
+      "reinj": 85,
+      "finish": 2282,
+      "after_reload": 21388,
+      "ray_tests": 188449,
+      "peel_tests": 110745
+    },
+    "check_rejected": {
+      "n": 997,
+      "pre": 725310,
+      "ev": 9211680,
+      "pre_r": 42313,
+      "r": 578476,
+      "checks": 1581,
+      "fail": 1361,
+      "reload": 2,
+      "peel": 6691,
+      "reinj": 60,
+      "finish": 997,
+      "after_reload": 21388,
+      "ray_tests": 118096,
+      "peel_tests": 74148
+    },
+    "no_state_edit": {
+      "n": 323,
+      "pre": 180518,
+      "ev": 217183,
+      "pre_r": 19614,
+      "r": 26163,
+      "checks": 240,
+      "fail": 31,
+      "reload": 0,
+      "peel": 0,
+      "reinj": 0,
+      "finish": 323,
+      "after_reload": 0,
+      "ray_tests": 1580,
+      "peel_tests": 3611
+    },
+    "starts_128sq": {
+      "n": 3,
+      "pre": 403,
+      "ev": 2640,
+      "pre_r": 40,
+      "r": 301,
+      "checks": 3,
+      "fail": 2,
+      "reload": 0,
+      "peel": 3,
+      "reinj": 0,
+      "finish": 3,
+      "after_reload": 0,
+      "ray_tests": 51,
+      "peel_tests": 42
+    }
+  }
+}

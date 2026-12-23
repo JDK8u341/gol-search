@@ -1,0 +1,126 @@
+{
+  "before": "/content/golx_t4_benchmark/old/build/golx",
+  "after": "/content/golx_t4_benchmark/compact-motion-binary/golx",
+  "backend": "gpu",
+  "threads": 2,
+  "quick": false,
+  "warmup": 1,
+  "cases": {
+    "G5_gun_B3S23_soup": {
+      "trials": {
+        "before": [
+          {
+            "engine_s": 23.0342,
+            "wall_s": 23.23354346999986
+          },
+          {
+            "engine_s": 23.4901,
+            "wall_s": 23.689593260999573
+          },
+          {
+            "engine_s": 22.3608,
+            "wall_s": 22.569411782000316
+          },
+          {
+            "engine_s": 21.5359,
+            "wall_s": 21.73741870200047
+          },
+          {
+            "engine_s": 22.9906,
+            "wall_s": 23.214146274000086
+          }
+        ],
+        "after": [
+          {
+            "engine_s": 1.5211,
+            "wall_s": 1.6760272429992256
+          },
+          {
+            "engine_s": 1.4775,
+            "wall_s": 1.6104204339999342
+          },
+          {
+            "engine_s": 2.0797,
+            "wall_s": 2.2377380139996603
+          },
+          {
+            "engine_s": 1.4383,
+            "wall_s": 1.5718312260005405
+          },
+          {
+            "engine_s": 1.5866,
+            "wall_s": 1.7489988830002403
+          }
+        ]
+      },
+      "engine_s": {
+        "before": 22.9906,
+        "after": 1.5211,
+        "speedup": 15.114456643218725
+      },
+      "wall_s": {
+        "before": 23.214146274000086,
+        "after": 1.6760272429992256,
+        "speedup": 13.850697457911675
+      }
+    },
+    "G6_gun_B3S23_reaction": {
+      "trials": {
+        "before": [
+          {
+            "engine_s": 7.3317,
+            "wall_s": 7.546588267999141
+          },
+          {
+            "engine_s": 7.2384,
+            "wall_s": 7.460232859999451
+          },
+          {
+            "engine_s": 8.8361,
+            "wall_s": 9.059954801999993
+          },
+          {
+            "engine_s": 8.7136,
+            "wall_s": 8.918543351999688
+          },
+          {
+            "engine_s": 7.3875,
+            "wall_s": 7.617815597999652
+          }
+        ],
+        "after": [
+          {
+            "engine_s": 1.0319,
+            "wall_s": 1.2122651620002216
+          },
+          {
+            "engine_s": 0.9419,
+            "wall_s": 1.1028225239997482
+          },
+          {
+            "engine_s": 0.8085,
+            "wall_s": 0.9657051840003987
+          },
+          {
+            "engine_s": 0.6271,
+            "wall_s": 0.7619264380000459
+          },
+          {
+            "engine_s": 0.8241,
+            "wall_s": 0.9824987430001784
+          }
+        ]
+      },
+      "engine_s": {
+        "before": 7.3875,
+        "after": 0.8241,
+        "speedup": 8.964324717874044
+      },
+      "wall_s": {
+        "before": 7.617815597999652,
+        "after": 0.9824987430001784,
+        "speedup": 7.753511800674405
+      }
+    }
+  }
+}
