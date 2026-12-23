@@ -1,0 +1,194 @@
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -6545,7 +6545,10 @@
+     std::unique_ptr<void,ResidentDeleter> r24pool;
+     bool r24failed=false;
+     std::vector<ResidentJob> r24jobs;
++    // High-water index of the stable device slots allocated to this view stream.
+     size_t resident_pending = 0;
++    std::vector<size_t> resident_free;
++    size_t resident_partial_yields=0, resident_reused_slots=0;
+     std::vector<r24::BatchArg> r24batch;
+ 
+     static void export_r24(ResidentJob&j) {
+@@ -6590,7 +6593,7 @@
+             if(accepted)++v.quanta;v.iterations+=accepted;return accepted!=0;
+         }
+     };
+-    void drain_resident24(size_t count,int poolsize) {
++    void drain_resident24(size_t count,int poolsize,size_t release_quota=0) {
+         // The scalar native path is cheaper than launching a short CUDA grid
+         // once only a few independent stragglers remain. This is a count of
+         // live independent jobs, never a seed or benchmark identifier.
+@@ -6611,6 +6614,17 @@
+             ~LogSpare(){if(enabled&&it)std::fprintf(stderr,"GOLX_R24_SPARE quanta=%llu iterations=%llu finished=%llu\n",
+                 static_cast<unsigned long long>(q),static_cast<unsigned long long>(it),static_cast<unsigned long long>(done));}} log{count_stats,native_q,native_iters,native_done};
+         while(true){
++            // Every submitted slot has now been accepted or replayed natively.
++            // Yield full, unchanged survivors in their original slot IDs;
++            // only finished slots can accept a new independent soup.
++            if (release_quota) {
++                size_t vacancies=0;
++                for(size_t i=0;i<count;++i) vacancies+=!r24jobs[i].g.in_use;
++                if(vacancies>=release_quota) {
++                    resident_partial_yields+=vacancies<count;
++                    return;
++                }
++            }
+             r24batch.clear();
+             for(size_t i=0;i<count;++i){auto&j=r24jobs[i];auto&g=j.g;if(!g.in_use)continue;
+                 if(g.active_tiles.empty()||!g.live_pop||cfg.max_gen-g.total_gen()<4||g.tiles.size()>r24::C24||g.active_tiles.size()>192||g.peeled_gliders.size()>r24::T24){
+@@ -7014,6 +7028,12 @@
+         const int r_size=level>0 && !r24failed && use_avx512 && rule.kind==RuleKind::B3S23
+             ? (level==1?96:std::clamp(level,8,192)):0;
+         const bool carry = std::getenv("GOLX_GPU_RESIDENT24_CARRY") != nullptr;
++        const char* rfill=std::getenv("GOLX_GPU_RESIDENT24_REFILL");
++        const int pct=rfill?std::atoi(rfill):0;
++        // Refill at the quarter-empty watermark by default. Changing the
++        // watermark affects only admission, not a soup's state or its limits.
++        const size_t refill=(r_size && pct>0)
++            ? std::max<size_t>(1,(size_t(r_size)*(pct==1?25:std::clamp(pct,5,90))+99)/100) : 0;
+         size_t& r_count=resident_pending;
+ #endif
+         while (true) {
+@@ -7172,11 +7192,26 @@
+ #if defined(__GNUC__) || defined(__clang__)
+ #ifdef GOLX_HAS_RESIDENT24
+                             if(r_size && !r24failed) {
+-                                if(r_count==r24jobs.size()) r24jobs.emplace_back();
+-                                auto&j=r24jobs[r_count++];j.fresh=true;
++                                size_t slot=0;
++                                if(refill && !resident_free.empty()){
++                                    slot=resident_free.back(); resident_free.pop_back();
++                                    ++resident_reused_slots;
++                                }else{
++                                    slot=r_count++;
++                                    if(slot==r24jobs.size()) r24jobs.emplace_back();
++                                }
++                                auto&j=r24jobs[slot];j.fresh=true;
+                                 j.g.load_256x256(src_cur,src_prev,h.min_y,h.max_y,h.gen,soup_idx);
+                                 attach_gpu_peeled_gliders_24(j.g,view,h);
+-                                if(r_count==size_t(r_size)){drain_resident24(r_count,r_size);r_count=0;}
++                                if(r_count==size_t(r_size) && resident_free.empty()){
++                                    drain_resident24(r_count,r_size,refill);
++                                    if(refill && !r24failed){
++                                        // The pool call and CPU assistance are synchronous at
++                                        // return. Reverse enumeration reuses low slot IDs first.
++                                        for(size_t k=r_count;k>0;--k) if(!r24jobs[k-1].g.in_use)
++                                            resident_free.push_back(k-1);
++                                    }else{r_count=0; resident_free.clear();}
++                                }
+                             } else
+ #endif
+                             {
+@@ -7229,9 +7264,12 @@
+             }
+         }
+ #if defined(GOLX_HAS_RESIDENT24)
+-        if(r_count && (!carry || final_view)){
+-            drain_resident24(r_count,r_size); r_count=0;
++        if(r_count && ((!carry && !refill) || final_view)){
++            drain_resident24(r_count,r_size); r_count=0; resident_free.clear();
+         }
++        if(final_view && refill && std::getenv("GOLX_RESIDENT_STATS"))
++            std::fprintf(stderr,"GOLX_R24_REFILL partial_yields=%zu reused_slots=%zu\n",
++                         resident_partial_yields,resident_reused_slots);
+ #endif
+         if (use_tile24) {
+             drain_stage_b_pool24(true);
+@@ -7585,6 +7623,7 @@
+             }
+         };
+         try {
++            bool finalizing=false;
+             auto on_view = [&](const cuda::GpuSoupChunkView& view) {
+                 workers[0]->stage_a_stabilized += view.empty_stage_a;
+                 workers[0]->stage_b_promoted += view.empty_stage_b;
+@@ -7606,7 +7645,7 @@
+                 const uint64_t chunk_count =
+                     total_items + view.empty_stage_a + view.empty_maxgen_a + view.empty_stage_b;
+                 desktop::advance("soups", chunk_count, total_soups);
+-                const bool final_view = (total_soups - view.base_soup_idx <= bcfg.batch_size);
++                const bool final_view = finalizing;
+                 if (total_items == 0 && !final_view) return;
+ 
+                 if (n_threads == 1) {
+@@ -7663,6 +7702,16 @@
+             };
+ 
+             gpu_ok = cuda::eval_soups_pipeline_view_cuda(plan, bcfg, on_view, host_seed_fn);
++#ifdef GOLX_HAS_RESIDENT24
++            // Producer success is the actual end-of-input signal. Never infer
++            // finality from the compact output count or future batch layout.
++            if(gpu_ok && std::any_of(workers.begin(),workers.end(),[](const auto& w) {
++                return w->resident_pending!=0;
++            })){
++                finalizing=true;
++                on_view(cuda::GpuSoupChunkView{});
++            }
++#endif
+         } catch (...) {
+             stop_pool();
+             throw;
+--- a/tests/resident24_batch/replay.cpp
++++ b/tests/resident24_batch/replay.cpp
+@@ -19,7 +19,16 @@
+ bool screen_ash_periods_cuda(const GpuRulePlan&,int,const std::vector<const Pattern2D*>&,std::vector<uint8_t>&){return false;}
+ bool eval_soups_pipeline_view_cuda(const GpuRulePlan&,const GpuSoupBatchConfig&,const GpuSoupViewCallback& cb,const GpuSoupHostSeedFn&){
+     GpuSoupChunkView v{};v.n_b2_items=hs.size();v.b2_headers=hs.data();v.b2_payload=data.data();
+-    v.n_peeled_ships=ships.size();v.peeled_ships=ships.data();cb(v);return true;
++    v.n_peeled_ships=ships.size();v.peeled_ships=ships.data();
++    // Optional deliberately fragmented callback schedule for slot-lifetime
++    // testing. Header-local offsets still index the same immutable payload.
++    const char* f=std::getenv("GOLX_ORACLE_VIEW_RECORDS");
++    const size_t width=f ? std::max<size_t>(1,std::atoi(f)) : hs.size();
++    for(size_t off=0;off<hs.size();off+=width){
++        v.b2_headers=hs.data()+off; v.n_b2_items=std::min(width,hs.size()-off);
++        cb(v);
++    }
++    return true;
+ }
+ void load(const char *file) {
+     std::ifstream in(file,std::ios::binary);char magic[8];
+--- /dev/null
++++ b/tests/resident24_batch/check_refill.py
+@@ -0,0 +1,39 @@
++"""Verify rolling admission independently of GPU performance.
++Build g-batch with check_batch.py TREE BUILD OUT HANDOFF --mock first.
++Usage: python check_refill.py OUT/g-batch HANDOFF.gz OUT
++Input 0 is the untouched capture; up to three extra labelled copies get fresh
++IDs solely for slot-recycling stress. Their native baseline is recomputed.
++"""
++import gzip, hashlib, os, pathlib, re, struct, subprocess, sys
++exe,src,out=map(pathlib.Path,sys.argv[1:4])
++raw=src.read_bytes()
++if raw[:2]==b'\x1f\x8b': raw=gzip.decompress(raw)
++assert raw[:8]==b'GLB2CA01'
++p=8;records=[];ids=set()
++while p<len(raw):
++    ident,gen,lo,hi,ships,rows=struct.unpack_from('<6i',raw,p)
++    end=p+24+ships*28+rows*64
++    assert end<=len(raw) and ident not in ids
++    ids.add(ident);records.append((ident,raw[p+4:end]));p=end
++labels={i+j for i in ids for j in range(4)}
++assert len(labels)==4*len(records) and max(labels)<100000
++out.mkdir(exist_ok=True,parents=True)
++def run(f,level,view,threads,fail):
++    env=dict(os.environ,GOLX_ORACLE_ALL_SAMPLES='1',GOLX_GPU_RESIDENT24=str(level),
++             GOLX_ORACLE_VIEW_RECORDS=str(view),GOLX_GPU_RESIDENT24_ASSIST='1',
++             GOLX_GPU_RESIDENT24_REFILL='1',GOLX_RESIDENT_STATS='1',GOLX_MOCK_BATCH_FAIL=str(fail))
++    env.pop('GOLX_MOCK_TILE_LIMIT',None)
++    if fail=='cap':env['GOLX_MOCK_TILE_LIMIT']='50'
++    r=subprocess.run([str(exe.resolve()),str(f),str(threads)],env=env,capture_output=True,check=True)
++    return hashlib.sha256(r.stdout).hexdigest(),r.stderr.decode()
++for copies in [1,4]:
++    data=raw[:8]+b''.join(struct.pack('<i',i+j)+rec for j in range(copies) for i,rec in records)
++    f=out/f'refill-{copies}.bin';f.write_bytes(data)
++    ref,_=run(f,0,13,1,0)
++    for view,workers,level,fail in [(3,1,16,0),(7,2,16,0),(5,1,8,3),(11,2,16,'cap')]:
++        value,stats=run(f,level,view,workers,fail)
++        assert value==ref,(copies,view,workers,level,fail,ref,value)
++        reuse=sum(map(int,re.findall('reused_slots=(\\d+)',stats)))
++        # A deliberately tiny record set can all finish within an early group.
++        if copies==4 and fail==0: assert reuse>0,stats
++        print(f'records={copies*len(records)} view={view} workers={workers} slots={level} fault={fail} reused={reuse} exact={value}',flush=True)
