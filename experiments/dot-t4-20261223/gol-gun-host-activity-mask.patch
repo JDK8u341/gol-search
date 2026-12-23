@@ -1,0 +1,122 @@
+--- a/src/engines/gun_engine.cpp
++++ b/src/engines/gun_engine.cpp
+@@ -312,6 +312,66 @@
+     }
+ };
+ 
++// The inert-bystander test ultimately queries a radius-two neighborhood
++// of each *initial* cell. All other changed cells are irrelevant to it.
++// Observe exactly the union of these neighborhoods, using row masks rather
++// than materializing every generation's complete cell set and hash halo.
++struct Radius2Activity {
++    using Row=PreparedCoreCheck::Row;
++    std::vector<Row> watch;
++    std::vector<uint32_t> prev,changed;
++
++    static bool less(const Row& a,const Row& b) {
++        if(a.tx!=b.tx)return a.tx<b.tx;
++        if(a.ty!=b.ty)return a.ty<b.ty;
++        return a.y<b.y;
++    }
++    Radius2Activity(const Pattern2D& p,const CompiledRule& compiled,int period) {
++        const auto base=CellSet::from_pattern(p);
++        auto halo=build_halo2_minus_core(base);
++        halo.insert(halo.end(),base.sorted_cells.begin(),base.sorted_cells.end());
++        watch=PreparedCoreCheck::pack(halo);
++        prev.resize(watch.size(),0);
++        changed.resize(watch.size(),0);
++        SparseTileGrid g(&compiled);
++        g.load_pattern(p,0,0);
++        auto capture=[&](bool initial){
++            const auto& tiles=g.tiles();
++            const int phase=static_cast<int>(g.generation()&1u);
++            int32_t tx=0,ty=0,idx=-1;
++            bool first=true;
++            for(size_t i=0;i<watch.size();++i) {
++                const auto& r=watch[i];
++                if(first||tx!=r.tx||ty!=r.ty){tx=r.tx;ty=r.ty;idx=g.find_tile_index(tx,ty);first=false;}
++                uint32_t now=idx<0?0u:(tiles[static_cast<uint32_t>(idx)].phase_rows[phase][r.y]&r.mask);
++                if(!initial)changed[i]|=now^prev[i];
++                prev[i]=now;
++            }
++        };
++        capture(true);
++        for(int t=1;t<=period;++t){g.step(1);capture(false);}
++    }
++    bool touches(int64_t x,int64_t y) const {
++        const int64_t xmin=x-2,xmax=x+2;
++        const int32_t first_tx=static_cast<int32_t>(xmin>>5),last_tx=static_cast<int32_t>(xmax>>5);
++        for(int dy=-2;dy<=2;++dy){
++            const int64_t yy=y+dy;
++            const auto ty=static_cast<int32_t>(yy>>5);
++            const auto ry=static_cast<uint32_t>(yy)&31u;
++            for(int64_t tx=first_tx;tx<=last_tx;++tx) {
++                const Row key{static_cast<int32_t>(tx),ty,ry,0};
++                auto it=std::lower_bound(watch.begin(),watch.end(),key,less);
++                if(it==watch.end()||less(key,*it))continue;
++                const unsigned lo=tx==first_tx?(static_cast<uint32_t>(xmin)&31u):0u;
++                const unsigned hi=tx==last_tx?(static_cast<uint32_t>(xmax)&31u):31u;
++                const uint32_t mask=(0xffffffffu<<lo)&(0xffffffffu>>(31u-hi));
++                if(changed[static_cast<size_t>(it-watch.begin())]&mask)return true;
++            }
++        }
++        return false;
++    }
++};
++
+ struct PureShipInfo {
+     bool valid = false;
+     int period = 0;
+@@ -1132,42 +1192,7 @@
+         std::vector<MooreComponent> comps = extract_moore_components(core_pat);
+         if (comps.size() <= 1) return;
+ 
+-        // Find active bounding box over one cycle [0..pg]
+-        SparseTileGrid g(&compiled);
+-        g.load_pattern(core_pat, 0, 0);
+-        std::unordered_set<uint64_t> prev_keys;
+-        for (const auto& c : core_pat.cells) prev_keys.insert(pack_xy64(c.first, c.second));
+-
+-        std::unordered_set<uint64_t> active_halo;
+-        for (int t = 1; t <= pg; ++t) {
+-            g.step(1);
+-            int64_t gx = 0, gy = 0;
+-            Pattern2D pt = g.to_pattern(&gx, &gy);
+-            std::unordered_set<uint64_t> cur_keys;
+-            cur_keys.reserve(pt.cells.size() * 2 + 1);
+-            for (const auto& c : pt.cells) {
+-                const uint64_t pk = pack_xy64(gx + c.first, gy + c.second);
+-                cur_keys.insert(pk);
+-                if (prev_keys.find(pk) == prev_keys.end()) {
+-                    for (int dy = -2; dy <= 2; ++dy) {
+-                        for (int dx = -2; dx <= 2; ++dx) {
+-                            active_halo.insert(pack_xy64(gx + c.first + dx, gy + c.second + dy));
+-                        }
+-                    }
+-                }
+-            }
+-            for (uint64_t pk : prev_keys) {
+-                if (cur_keys.find(pk) == cur_keys.end()) {
+-                    auto [px, py] = unpack_xy64(pk);
+-                    for (int dy = -2; dy <= 2; ++dy) {
+-                        for (int dx = -2; dx <= 2; ++dx) {
+-                            active_halo.insert(pack_xy64(px + dx, py + dy));
+-                        }
+-                    }
+-                }
+-            }
+-            prev_keys.swap(cur_keys);
+-        }
++        const Radius2Activity activity(core_pat,compiled,pg);
+ 
+         // Keep only components that touch active_halo
+         Pattern2D trimmed;
+@@ -1177,7 +1202,7 @@
+         for (const auto& mc : comps) {
+             bool touches = false;
+             for (const auto& c : mc.pattern.cells) {
+-                if (active_halo.find(pack_xy64(mc.min_x + c.first, mc.min_y + c.second)) != active_halo.end()) {
++                if (activity.touches(mc.min_x + c.first, mc.min_y + c.second)) {
+                     touches = true;
+                     break;
+                 }
