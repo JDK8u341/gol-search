@@ -1,0 +1,127 @@
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index 7d9b960..05929a1 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -1,6 +1,7 @@
+ // Modified for Gol Desktop: opt-in progress counters.
+ #include "golx/progress.hpp"
+ #include "golx/engines/soup_engine.hpp"
++#include "soup_rebase_tile.hpp"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -2063,6 +2064,7 @@ struct FastSparseGrid24 {
+         }
+     }
+ 
++    template<int WorldOrigin = 0>
+     void load_512x512(const uint64_t* compact_cur,
+                       const uint64_t* compact_prev,
+                       int min_y,
+@@ -2085,24 +2087,20 @@ struct FastSparseGrid24 {
+         const int y_hi = std::min(511, max_y);
+         if (y_lo > y_hi) return;
+ 
+-        auto get_x24_row = [](const uint64_t* r8, int tx) -> uint32_t {
+-            if (tx == 21) return static_cast<uint32_t>((r8[7] >> 56) & 0xFFULL);
+-            const int bit0 = tx * 24;
+-            const int w = bit0 >> 6;
+-            const int bo = bit0 & 63;
+-            if (bo <= 40) return static_cast<uint32_t>((r8[w] >> bo) & 0xFFFFFFULL);
+-            return static_cast<uint32_t>(((r8[w] >> bo) | (r8[w + 1] << (64 - bo))) & 0xFFFFFFULL);
++        // For a tracked 256 -> 512 promotion, GPU x/y are shifted by
++        // 128. Restore the original world frame BEFORE cutting 24-tiles:
++        // a post-hoc coordinate translation cannot undo a changed tiling.
++        auto get_x24_row = [](const uint64_t* row, int tx) {
++            return detail::tile24_slice512(row, 24 * tx - WorldOrigin);
+         };
+-
+-        const int ty_lo = y_lo / 24;
+-        const int ty_hi = y_hi / 24;
++        const int ty_lo = detail::tile24_floor(y_lo + WorldOrigin);
++        const int ty_hi = detail::tile24_floor(y_hi + WorldOrigin);
++        constexpr int tx_lo = detail::tile24_floor(WorldOrigin);
++        constexpr int tx_hi = detail::tile24_floor(511 + WorldOrigin);
+         for (int32_t ty = ty_lo; ty <= ty_hi; ++ty) {
+-            const int y0 = ty * 24;
+-            const int h_rows = (ty < 21) ? 24 : 8;
+-            const int ly0 = std::max(0, y_lo - y0);
+-            const int ly1 = std::min(h_rows - 1, y_hi - y0);
+-            if (ly0 > ly1) continue;
+-            for (int32_t tx = 0; tx < 22; ++tx) {
++            const int y0 = ty * 24 - WorldOrigin;
++            const int ly0 = std::max(0, y_lo - y0), ly1 = std::min(23, y_hi - y0);
++            for (int32_t tx = tx_lo; tx <= tx_hi; ++tx) {
+                 uint32_t any = 0;
+                 for (int ly = ly0; ly <= ly1; ++ly) {
+                     const int off = (y0 + ly - min_y) * 8;
+@@ -7048,8 +7046,12 @@ struct WorkerContext {
+                         const uint64_t* src_prev = (nrows > 0) ? (src_cur + static_cast<size_t>(nrows) * 8u) : nullptr;
+                         if (use_tile24) {
+ #if defined(__GNUC__) || defined(__clang__)
+-                            stage_b_grid24.load_512x512(src_cur, src_prev, h.min_y, h.max_y, h.gen, soup_idx);
+-                            attach_gpu_peeled_gliders_24(stage_b_grid24, view, h, 128);
++                            if (h.peeled_cnt) {
++                                stage_b_grid24.load_512x512<-128>(src_cur, src_prev, h.min_y, h.max_y, h.gen, soup_idx);
++                                attach_gpu_peeled_gliders_24(stage_b_grid24, view, h);
++                            } else {
++                                stage_b_grid24.load_512x512(src_cur, src_prev, h.min_y, h.max_y, h.gen, soup_idx);
++                            }
+                             run_stage_b_grid24();
+ #endif
+                         } else {
+diff --git a/src/engines/soup_rebase_tile.hpp b/src/engines/soup_rebase_tile.hpp
+new file mode 100644
+index 0000000..211ff2a
+--- /dev/null
++++ b/src/engines/soup_rebase_tile.hpp
+@@ -0,0 +1,17 @@
++#pragma once
++#include <cstdint>
++namespace golx::detail {
++// World and tile origins can be negative after recentering the GPU board.
++inline constexpr int tile24_floor(int x) { return x >= 0 ? x / 24 : -((23 - x) / 24); }
++
++// Extract the 24 cells that start at bit x, with dead padding on both
++// ends of the 512-column source. x is the start of an intersecting tile.
++inline uint32_t tile24_slice512(const uint64_t* row, int x) {
++    if (x <= -24 || x >= 512) return 0u;
++    if (x < 0) return static_cast<uint32_t>((row[0] << -x) & 0xffffffu);
++    const int w = x >> 6, shift = x & 63;
++    uint64_t bits = row[w] >> shift;
++    if (shift > 40 && w < 7) bits |= row[w + 1] << (64 - shift);
++    return static_cast<uint32_t>(bits) & 0xffffffu;
++}
++}  // namespace golx::detail
+diff --git a/tests/test_soup_rebase_tile.cpp b/tests/test_soup_rebase_tile.cpp
+new file mode 100644
+index 0000000..f763519
+--- /dev/null
++++ b/tests/test_soup_rebase_tile.cpp
+@@ -0,0 +1,26 @@
++#include "../src/engines/soup_rebase_tile.hpp"
++#include <array>
++#include <cstdint>
++#include <random>
++
++int main() {
++    using namespace golx::detail;
++    std::mt19937_64 rng(41952);
++    for (int j=0; j<50; ++j) {
++        std::array<uint64_t,8> r;
++        for (auto& v:r) v=rng();
++        for (int x=-40; x<=540; ++x) {
++            uint32_t want=0;
++            for (int k=0; k<24; ++k) if (x+k>=0 && x+k<512) {
++                want |= static_cast<uint32_t>((r[(x+k)/64]>>((x+k)%64))&1) << k;
++            }
++            if (tile24_slice512(r.data(),x)!=want) return 1;
++        }
++    }
++    for (int w=-128; w<384; ++w) {
++        const int tile=tile24_floor(w);
++        if (tile*24>w || tile*24+24<=w) return 2;
++        const int input=w+128;
++        if ((input-128)-tile*24 != w-tile*24) return 3;
++    }
++}
