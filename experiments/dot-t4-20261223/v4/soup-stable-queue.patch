@@ -1,0 +1,313 @@
+diff --git a/src/cuda/resident24/onchip24.cuh b/src/cuda/resident24/onchip24.cuh
+index f3eac15..24d309b 100644
+--- a/src/cuda/resident24/onchip24.cuh
++++ b/src/cuda/resident24/onchip24.cuh
+@@ -2,6 +2,7 @@
+ // authoritative queues/directory are staged on SM, while per-tile cell planes
+ // are kept global. No other block aliases this slot. Copy back on every gate.
+ #pragma once
++#include "order24.hpp"
+ namespace r24 {
+ struct SMeta {
+     int x,y; short n[8]; u16 pop;
+@@ -179,7 +180,67 @@ __device__ __forceinline__ u32 p_refresh(Onchip&s,Tile*t,Work*w,const SMeta&a,u3
+     }
+     return v;
+ }
+-__device__ __forceinline__ void plane_wave(Onchip&s,Tile*t,Work*w){
++
++struct MarkSort {
++    int first[cap]; unsigned alter[cap]; u16 send[workcap]; u8 rank[cap];int pop,flags;
++};
++struct OrderView {
++    Onchip&s;MarkSort&m;
++    __device__ __forceinline__ int id(int j)const{return s.ev[j];}
++    __device__ __forceinline__ int rank(int i)const{return int(m.rank[i])-1;}
++    __device__ __forceinline__ int neighbor(int i,int d)const{return s.meta[i].n[d];}
++    __device__ __forceinline__ bool queued(int i)const{return s.meta[i].queued;}
++    __device__ __forceinline__ bool previous(int i)const{return s.meta[i].prev_nz;}
++    __device__ __forceinline__ int pop(int i)const{return s.meta[i].pop;}
++    __device__ __forceinline__ const Transition& result(int j)const{return s.delta[j];}
++};
++// All proposals only affect scratch until it is known that the whole wave can
++// be expressed on the existing fixed directory. Losing the growth test is a
++// regular path and makes zero changes to queue order, pop, dirty or live.
++__device__ __forceinline__ bool mark_sort(Onchip&s,MarkSort& m){
++    const int tid=threadIdx.x,l=tid&31;
++    for(int i=tid;i<s.nt;i+=blockDim.x){m.rank[i]=0;m.first[i]=2047;m.alter[i]=0;}
++    if(!tid){m.pop=0;m.flags=0;}
++    __syncthreads();
++    for(int j=tid;j<s.ne;j+=blockDim.x)m.rank[s.ev[j]]=u8(j+1);
++    __syncthreads();
++    bool grow=false;int dp=0;unsigned f=0;OrderView v{s,m};
++    for(int j=tid;j<s.ne;j+=blockDim.x){int i=s.ev[j];const auto&d=s.delta[j];f|=d.flags;
++        auto z=order24::effect(v,j);grow|=z.growth;m.send[j]=z.send;
++        if(!(d.flags&15))continue;const auto&a=s.meta[i];dp+=int(d.pop)-a.pop;
++        for(unsigned marks=z.send;marks;marks&=marks-1){int bit=__ffs(marks)-1,id=bit?a.n[bit-1]:i;atomicMin(m.first+id,9*j+bit);}
++        bool nonzero=bool(d.pop)!=bool(a.pop);
++        for(unsigned dirs=nonzero?255u:z.dirty;dirs;dirs&=dirs-1){int k=__ffs(dirs)-1,n=a.n[k];if(n<0)continue;
++            unsigned update=((z.dirty>>k)&1u) | (nonzero?(d.pop?256u:65536u):0u);
++            atomicOr(m.alter+n,update<<(7-k));}
++    }
++    for(int k=16;k;k>>=1){dp+=__shfl_down_sync(full,dp,k);f|=__shfl_down_sync(full,f,k);}
++    if(!l){if(dp)atomicAdd(&m.pop,dp);if(f)atomicOr((unsigned*)&m.flags,f);}
++    if(__syncthreads_or(grow))return false;
++    // Each destination owns all of its final metadata; the first proposal
++    // (minimum serial event rank) owns its unique ordered queue position.
++    for(int i=tid;i<s.nt;i+=blockDim.x){auto&a=s.meta[i];unsigned bits=m.alter[i];int r=int(m.rank[i])-1;
++        a.dirty|=u8(bits);a.nz=(a.nz|u8(bits>>8))&~u8(bits>>16);
++        if(r>=0&&(s.delta[r].flags&15u))a.pop=s.delta[r].pop;
++        if(m.first[i]!=2047){a.queued=a.active=1;}else if(r>=0&&!a.queued)a.active=0;
++    }
++    if(tid<32){int base=0;for(int begin=0;begin<s.ne;begin+=32){
++        int j=begin+l,id=j<s.ne?s.ev[j]:0;unsigned won=0;
++        for(unsigned marks=j<s.ne?m.send[j]:0;marks;marks&=marks-1){int bit=__ffs(marks)-1,target=bit?s.meta[id].n[bit-1]:id;
++            if(m.first[target]==9*j+bit)won|=1u<<bit;}
++        int c=__popc(won),sum=c;
++        for(int k=1;k<32;k*=2){int lower=__shfl_up_sync(full,sum,k);if(l>=k)sum+=lower;}
++        int out=base+sum-c;
++        for(unsigned marks=won;marks;marks&=marks-1){int bit=__ffs(marks)-1;int target=bit?s.meta[id].n[bit-1]:id;s.q[s.side^1][out++]=u16(target);}
++        base+=__shfl_sync(full,sum,31);
++    }if(!l){u8 ff=m.flags;s.live+=m.pop;s.nn=base;s.na=base;
++        if(s.ne){bool b1=ff&1,b2=ff&2,b3=ff&4,b4=ff&8;if(s.last_b4&&!b1)s.last_odd=true;else if(b1&&!b2)s.last_odd=false;
++            else if(b2&&!b3)s.last_odd=true;else if(b3&&!b4)s.last_odd=false;s.last_b4=b4;}
++        s.side^=1;}}
++    __syncthreads();return true;
++}
++template<bool Order> __device__ __forceinline__ void plane_wave(Onchip&s,Tile*t,Work*w,MarkSort* order){
++
+     const int tid=threadIdx.x,l=tid&31,warp=tid>>5,nw=blockDim.x>>5;
+     if(!tid){s.nn=s.ne=0;for(int j=0;j<s.na&&!s.overflow;++j){
+         int i=s.q[s.side][j];if(s.meta[i].dirty)swake(s,t,i);}
+@@ -217,6 +278,9 @@ __device__ __forceinline__ void plane_wave(Onchip&s,Tile*t,Work*w){
+         // Native AVX processes a trailing unpaired lane differently for
+         // the conservative previous-plane nonempty marker.
+         if(s.ne&1){const int k=s.ne-1;auto&z=s.delta[k];if(z.flags&15)s.meta[s.ev[k]].prev_nz=bool(z.flags&16);}
++    }
++    if constexpr(Order){__syncthreads();if(mark_sort(s,*order))return;}
++    if(!tid){
+         u8 f=0;for(int j=0;j<s.ne&&!s.overflow;j+=2){int i=s.ev[j],k=j+1<s.ne?int(s.ev[j+1]):-1;
+             auto&a=s.delta[j];u8 m=swm(s,i,a),n=k<0?0:swm(s,k,s.delta[j+1]);f|=a.flags;scommit(s,t,i,a,m);
+             if(k>=0&&!s.overflow){f|=s.delta[j+1].flags;scommit(s,t,k,s.delta[j+1],n);}}
+@@ -224,7 +288,7 @@ __device__ __forceinline__ void plane_wave(Onchip&s,Tile*t,Work*w){
+             else if(b2&&!b3)s.last_odd=true;else if(b3&&!b4)s.last_odd=false;s.last_b4=b4;}
+         s.na=s.nn;s.side^=1;}
+ }
+-template<bool Plane=false,class E,class P> __device__ __forceinline__ void onchip_span(State<cap>&g,E&e,int bound,P*out,Work*w=nullptr){
++template<bool Plane=false,bool Order=false,class E,class P> __device__ __forceinline__ void onchip_span(State<cap>&g,E&e,int bound,P*out,Work*w=nullptr){
+     __shared__ Onchip s;const int tid=threadIdx.x;
+     if(!tid){s.nt=g.nt;s.na=g.na;s.ne=s.nn=s.rounds=s.side=0;s.live=g.live;s.overflow=g.overflow;
+         s.last_odd=g.last_odd;s.last_b4=g.last_b4;s.c=e.c;s.count=e.ntracks;s.after=false;s.why=Gate::run;}
+@@ -238,7 +302,8 @@ template<bool Plane=false,class E,class P> __device__ __forceinline__ void onchi
+         s.why=s.count>track_cap?Gate::capacity:pre(view24<Plane>(s,g.t,w),s.c);}
+     __syncthreads();
+     while(s.why==Gate::run&&s.rounds<bound){
+-        if constexpr(Plane)plane_wave(s,g.t,w);else swave(s,g.t);
++        if constexpr(Order){__shared__ MarkSort mark;plane_wave<true>(s,g.t,w,&mark);}
++        else if constexpr(Plane)plane_wave<false>(s,g.t,w,nullptr);else swave(s,g.t);
+         if(!tid){if(s.overflow)s.why=Gate::capacity;else{++s.rounds;s.c.at+=4;s.c.hist[s.c.count++&31]=s.live;
+             auto cv=view24<Plane>(s,g.t,w);s.why=post(cv,s.c,s.tracks,s.count);
+             if(s.why==Gate::possible_peel&&s.c.device_peel){OnchipErase erase{s,g.t};
+diff --git a/src/cuda/resident24/order24.hpp b/src/cuda/resident24/order24.hpp
+new file mode 100644
+index 0000000..b2f1741
+--- /dev/null
++++ b/src/cuda/resident24/order24.hpp
+@@ -0,0 +1,50 @@
++#pragma once
++#include "state24.hpp"
++#ifdef __CUDACC__
++#define ORDER24 __device__ __host__ __forceinline__
++#else
++#define ORDER24 inline
++#endif
++namespace r24 {namespace order24 {
++// Rank of the producer in the original stable evaluation list. Never predict an
++// unbounded allocation: if a missing neighbor will actually be woken, redo this
++// metadata wave through the original growable serial directory.
++struct Effect {u16 send=0;u8 dirty=0;bool growth=false;};
++template<class G> ORDER24 bool at(const G&g,int tile,int exclusive){
++    if(tile<0)return false;
++    int rank=g.rank(tile);if(rank>=0&&rank<exclusive){auto&d=g.result(rank);
++        if(d.flags&15u)return d.pop!=0;}
++    return g.pop(tile)!=0;
++}
++template<class G> ORDER24 Effect effect(const G&g,int j){
++    Effect z;int i=g.id(j);const auto&d=g.result(j);
++    if(!(d.flags&15u))return z;
++    z.dirty=d.diff_rim;
++    if(!g.queued(i)&&(d.pop||g.previous(i)))z.send=1;
++    unsigned wm=0;
++    if(d.pop){wm=255;
++        // Capture native AVX's v4 wake masks at the beginning of the
++        // *pair*, not the instant of this tile or after all outputs.
++        for(unsigned mask=z.dirty;mask;mask&=mask-1){int k=0;
++#ifdef __CUDA_ARCH__
++            k=__ffs(mask)-1;
++#else
++            k=__builtin_ctz(mask);
++#endif
++            if(!at(g,g.neighbor(i,k),j&~1)){wm=d.cur_rim;break;}
++        }
++    }
++    for(unsigned mask=z.dirty;mask;mask&=mask-1){
++#ifdef __CUDA_ARCH__
++        int k=__ffs(mask)-1;
++#else
++        int k=__builtin_ctz(mask);
++#endif
++        int n=g.neighbor(i,k);
++        if(n<0){if(wm&(1u<<k))z.growth=true;continue;}
++        if(!g.queued(n)&&((wm&(1u<<k))||at(g,n,j)))z.send|=u16(2u<<k);
++    }
++    return z;
++}
++}} // namespace r24::order24
++#undef ORDER24
+diff --git a/src/cuda/resident24/pool24.cu b/src/cuda/resident24/pool24.cu
+index 156f49a..8b0ab70 100644
+--- a/src/cuda/resident24/pool24.cu
++++ b/src/cuda/resident24/pool24.cu
+@@ -23,8 +23,8 @@ __global__ void wire_load(BatchState* state,BatchState* before,Execution*exec,co
+     for(int j=tid;j<z.ntracks;j+=blockDim.x)memcpy(e.tracks+j,d+z.na+j*trackw,sizeof(Track));
+     if(!tid){g.nt=z.nt;g.na=z.na;g.ne=g.nn=0;g.overflow=false;g.live=z.live;g.last_b4=z.last_b4;g.last_odd=z.last_odd;e.c=z.ctl;e.ntracks=z.ntracks;}
+ }
+-template<bool Plane> __global__ void wire_run(BatchState*s,Work*w,Execution*e,const Wire*h,int limit,Pause*p){
+-    int i=blockIdx.x,slot=h[i].slot;onchip_span<Plane>(s[slot],e[slot],limit,p+i,w+slot);
++template<bool Plane,bool Order=false> __global__ void wire_run(BatchState*s,Work*w,Execution*e,const Wire*h,int limit,Pause*p){
++    int i=blockIdx.x,slot=h[i].slot;onchip_span<Plane,Order>(s[slot],e[slot],limit,p+i,w+slot);
+ }
+ __global__ void wire_pack(const BatchState* state,const BatchState* before,const Execution* e,Wire*h,const Pause*pa,u32*chunks){
+     int i=blockIdx.x,tid=threadIdx.x;Wire&z=h[i];const int slot=z.slot;const auto&g=state[slot];const auto&old=before[slot];const auto&p=pa[i];
+@@ -53,11 +53,11 @@ __global__ void wire_gather(const Wire*h,const u32*chunks,u32*linear){
+     for(int j=threadIdx.x;j<n;j+=blockDim.x)linear[start+j]=chunks[i*maxwords+j];
+ }
+ struct Pool {
+-    int slots;bool bad=false,stats=false,planes=false;cudaStream_t stream=nullptr;cudaEvent_t ka=nullptr,kb=nullptr,ready=nullptr;
++    int slots;bool bad=false,stats=false,planes=false,order=false;cudaStream_t stream=nullptr;cudaEvent_t ka=nullptr,kb=nullptr,ready=nullptr;
+     BatchState*s=nullptr,*before=nullptr,*mir=nullptr;Work*w=nullptr;Execution*e=nullptr;Wire*h=nullptr,*hh=nullptr;
+     Pause*p=nullptr;u32 *din=nullptr,*dout=nullptr,*chunks=nullptr,*hostin=nullptr,*hostout=nullptr;
+     unsigned long long calls=0,jobs=0,fails=0,rounds=0,h2d=0,d2h=0,assist_checks=0,assist_units=0,added_tracks=0;double kt=0,ct=0;
+-    Pool(int n):slots(n){const char*mode=std::getenv("GOLX_GPU_RESIDENT24_PLANES");planes=mode&&std::atoi(mode)>0;}
++    Pool(int n):slots(n){const char*mode=std::getenv("GOLX_GPU_RESIDENT24_PLANES");planes=mode&&std::atoi(mode)>0;const char*om=std::getenv("GOLX_GPU_RESIDENT24_ORDER");order=om&&std::atoi(om)>0;}
+     ~Pool(){if(stats&&calls)std::fprintf(stderr,"GOLX_R24_BATCH groups=%llu jobs=%llu accepted_waves=%llu capacity=%llu H2D=%llu D2H=%llu evolve_ms=%.3f driver_ms=%.3f\n",calls,jobs,rounds,fails,h2d,d2h,kt,ct);
+       if(stats&&added_tracks)std::fprintf(stderr,"GOLX_R24_EDITS full_two_phase_tracks=%llu\n",added_tracks);
+       if(stats&&assist_checks)std::fprintf(stderr,"GOLX_R24_ASSIST GPU_wait_checks=%llu useful_quanta=%llu\n",assist_checks,assist_units);
+@@ -95,7 +95,8 @@ struct Pool {
+       if(!ck(cudaMemcpyAsync(h,hh,n*sizeof(Wire),cudaMemcpyHostToDevice,stream))||!ck(cudaMemcpyAsync(din,hostin,total*4,cudaMemcpyHostToDevice,stream)))return false;
+       wire_load<<<n,Block24,0,stream>>>(s,before,e,h,din);if(!ck(cudaGetLastError()))return false;
+       if(stats&&!ck(cudaEventRecord(ka,stream)))return false;
+-      if(planes)wire_run<true><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p);
++      if(order)wire_run<true,true><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p);
++      else if(planes)wire_run<true><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p);
+       else wire_run<false><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p);if(!ck(cudaGetLastError()))return false;
+       if(stats&&!ck(cudaEventRecord(kb,stream)))return false;
+       wire_pack<<<n,Block24,0,stream>>>(s,before,e,h,p,chunks);if(!ck(cudaGetLastError()))return false;
+diff --git a/tests/resident24_batch/README.md b/tests/resident24_batch/README.md
+index f441521..0bff0bc 100644
+--- a/tests/resident24_batch/README.md
++++ b/tests/resident24_batch/README.md
+@@ -90,3 +90,14 @@ Portable shuffled-order differential:
+ Mandatory hardware guards include the regular fault-injecting pooled replay and
+ `python tests/resident24_batch/check_onchip.py TREE REF_TREE tests/resident24_batch/native_reference OUT HANDOFF.GZ nvcc --planes`.
+ REF_TREE may be TREE with a normal matching build in build/ or build-cpu/.
++
++## Deterministic parallel frontier commit (optional)
++`GOLX_GPU_RESIDENT24_ORDER=1` selects versioned planes and a parallel sparse
++metadata backend. Each wave stages exact chronological proposals in scratch,
++with the original before-pair population for computing the wake mask and the
++before-each-commit neighbor population for conditional wakes. Each destination
++takes the least original proposal rank, and a warp compacts winning marks in
++that stable order. If any absent tile must be created the unchanged native-order
++device commit runs instead, before any speculative metadata is authoritative.
++Use the same native device oracle as above with `--order`; the portable shuffled
++test also accepts compile-time `-DGOLX_V4_ORDER`.
+diff --git a/tests/resident24_batch/check_onchip.py b/tests/resident24_batch/check_onchip.py
+index 6dcfe86..a8e671d 100644
+--- a/tests/resident24_batch/check_onchip.py
++++ b/tests/resident24_batch/check_onchip.py
+@@ -10,11 +10,12 @@ out.mkdir(exist_ok=True,parents=True);src=out/'src';src.mkdir(exist_ok=True);nvc
+ for f in ('check_actual_gpu.py','replay.cpp'):shutil.copyfile(parent/f,src/f)
+ for f in ('device_wave_compare.cu','test_resident.cu'):
+     txt=(parent/f).read_text();assert '#include "resident_wave.cu"' in txt;(src/f).write_text(txt.replace('#include "resident_wave.cu"','#include "oracle_onchip.cuh"'))
+-for f in ('state24.hpp','resident_wave.cuh','control24.hpp','onchip24.cuh'):
++for f in ('state24.hpp','resident_wave.cuh','control24.hpp','order24.hpp','onchip24.cuh'):
+     shutil.copyfile(cand/'src/cuda/resident24'/f,src/f)
+ oracle=Path(__file__).with_name('oracle_onchip.cuh').read_text()
+-if '--planes' in sys.argv:
++if '--planes' in sys.argv or '--order' in sys.argv:
+     oracle=oracle.replace('Work*,int n','Work*w,int n').replace('onchip_span(states[i],ex,bound,&stop);','onchip_span<true>(states[i],ex,bound,&stop,w+i);')
++    if '--order' in sys.argv:oracle=oracle.replace('onchip_span<true>', 'onchip_span<true,true>')
+ (src/'oracle_onchip.cuh').write_text(oracle)
+ kit=Path(shutil.which(nvcc) or nvcc).resolve().parent.parent; ld=['-L'+str(x) for x in (kit/'lib64',kit/'lib',kit/'targets/x86_64-linux/lib') if x.exists()]
+ exe=out/'synthetic';subprocess.run([nvcc,*ld,'-O3','-std=c++17','-arch=sm_75',src/'test_resident.cu','-o',exe],check=True)
+diff --git a/tests/resident24_batch/order_model.hpp b/tests/resident24_batch/order_model.hpp
+new file mode 100644
+index 0000000..76333fa
+--- /dev/null
++++ b/tests/resident24_batch/order_model.hpp
+@@ -0,0 +1,40 @@
++#pragma once
++#include "order24.hpp"
++#include <algorithm>
++#include <array>
++#include <climits>
++#include <cstdio>
++namespace order_test{
++using namespace r24;
++inline unsigned long long waves=0,grow=0,events=0,evaluated=0,nt=0;
++struct Report{~Report(){std::fprintf(stderr,"ordered sparse waves=%llu growth=%llu eval=%llu stable-unique-marks=%llu tiles=%llu\n",waves,grow,evaluated,events,nt);}};
++inline Report log;
++template<int N> struct V{State<N>&s;Update*d;int*rr;
++    int id(int j)const{return s.eval[j];}int rank(int i)const{return rr[i];}
++    int neighbor(int i,int k)const{return s.t[i].nbr[k];}
++    bool queued(int i)const{return s.t[i].queued;}bool previous(int i)const{return s.t[i].prev_nz;}
++    int pop(int i)const{return s.t[i].pop;}const Update&result(int j)const{return d[j];}
++};
++template<int N> bool commit(State<N>&g,Update*o){
++    int rank[N],first[N],effect[N]{};std::fill_n(rank,g.nt,-1);std::fill_n(first,g.nt,INT_MAX);
++    std::array<order24::Effect,N> emit; V<N> v{g,o,rank};++waves;nt+=g.nt;evaluated+=g.ne;
++    for(int j=0;j<g.ne;++j)rank[g.eval[j]]=j;
++    for(int j=0;j<g.ne;++j){emit[j]=order24::effect(v,j); if(emit[j].growth){++grow;return false;}}
++    // Proposals and parity flips can be produced in any order. The minimum
++    // serial event rank per tile is its one stable destination in the next queue.
++    int added=0,delta=0;u8 f=0;for(int j=g.ne-1;j>=0;--j){int id=g.eval[j];auto&t=g.t[id];auto&d=o[j];f|=d.flags;
++       if(!(d.flags&15))continue;auto&z=emit[j];delta+=int(d.pop)-t.pop;
++       for(int a=0;a<=8;++a)if(z.send&(1u<<a)){int k=a?t.nbr[a-1]:id;first[k]=std::min(first[k],9*j+a);}
++       for(int dir=0;dir<8;++dir){int k=t.nbr[dir];if(k>=0){int bit=1u<<(7-dir);
++           if(z.dirty&(1u<<dir))effect[k]|=bit;
++           if(bool(t.pop)!=bool(d.pop))effect[k]|=bit<<(d.pop?8:16);}}
++    }
++    for(int i=0;i<g.nt;++i){auto&t=g.t[i];int r=rank[i],m=effect[i];t.dirty|=u8(m);t.nz=(t.nz|u8(m>>8))&~u8(m>>16);
++        if(r>=0&&(o[r].flags&15))t.pop=o[r].pop;
++        if(first[i]!=INT_MAX){t.active=t.queued=true;++added;}else if(r>=0&&!t.queued)t.active=false;}
++    g.live+=delta;g.nn=0;
++    for(int j=0;j<g.ne;++j){int id=g.eval[j];auto&t=g.t[id];for(int a=0;a<=8;++a)if(emit[j].send&(1u<<a)){int k=a?t.nbr[a-1]:id;
++        if(first[k]==9*j+a)g.next[g.nn++]=u16(k);}}
++    if(added!=g.nn)std::abort();g.flags(f);g.na=g.nn;std::copy_n(g.next,g.na,g.active);events+=added;return true;
++}
++}
+diff --git a/tests/resident24_batch/test_versions.cpp b/tests/resident24_batch/test_versions.cpp
+index 20b8775..ef04efd 100644
+--- a/tests/resident24_batch/test_versions.cpp
++++ b/tests/resident24_batch/test_versions.cpp
+@@ -2,6 +2,9 @@
+ // deliberately shuffled rather than performed in native active order. This
+ // is not a throughput test; the device-vs-AVX oracle remains mandatory.
+ #include "state24.hpp"
++#ifdef GOLX_V4_ORDER
++#include "order_model.hpp"
++#endif
+ #include <algorithm>
+ #include <array>
+ #include <cstdio>
+@@ -45,6 +48,9 @@ struct Model {
+             if(flag[j]&2){parity[id]=!parity[id];++swapped;}if(!(flag[j]&1)){a.active=false;continue;}
+             g.eval[g.ne]=id;if(g.ne!=j)out[g.ne]=out[j];++g.ne;}
+         if(g.ne&1){int k=g.ne-1;if(out[k].flags&15)g.t[g.eval[k]].prev_nz=out[k].flags&16;}
++#ifdef GOLX_V4_ORDER
++        if(order_test::commit(g,out.data()))return true;
++#endif
+         u8 acc=0;for(int j=0;j<g.ne;j+=2){int id=g.eval[j],k=j+1<g.ne?g.eval[j+1]:-1;u8 a=g.vwm(id,out[j]),b=k>=0?g.vwm(k,out[j+1]):0;
+             acc|=out[j].flags;g.commit(id,out[j],a);if(g.overflow)return false;
+             if(k>=0){acc|=out[j+1].flags;g.commit(k,out[j+1],b);if(g.overflow)return false;}}
