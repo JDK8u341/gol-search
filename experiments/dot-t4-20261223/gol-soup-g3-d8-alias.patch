@@ -1,0 +1,141 @@
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -27,6 +27,7 @@
+ #include "golx/common/cpu_features.hpp"
+ #include "golx/common/hashsoup.hpp"
+ #include "golx/core/apgcode.hpp"
++#include "ash_d8_equivalence.hpp"
+ #include "golx/core/bit_sim.hpp"
+ #include "golx/cuda/gpu_rule_plan.hpp"
+ #include "golx/cuda/soup_cuda.hpp"
+@@ -7346,13 +7347,35 @@
+                 cuda::screen_ash_periods_cuda(plan, max_p, unique_ptrs, is_patho);
+             }
+ 
++            // The canonical hash buckets already group possible symmetry
++            // equivalents. Do not merge GPU screening work or trust a hash
++            // match alone: require identical screen outcome and full D8
++            // bitmaps before sharing the expensive CPU encoding.
++            std::vector<uint32_t> code_alias(unique_ptrs.size(), UINT32_MAX);
++            if (rule.sym.is_isotropic) {
++                for (const auto& [hash,bucket] : dedup_map) {
++                    if (bucket.size()<2) continue;
++                    for (size_t i=1;i<bucket.size();++i) {
++                        const uint32_t u=bucket[i];
++                        if (is_patho[u]==1u) continue;
++                        for (size_t j=0;j<i;++j) {
++                            const uint32_t v=bucket[j];
++                            if (code_alias[v]!=UINT32_MAX || is_patho[u]!=is_patho[v]) continue;
++                            if (detail::same_small_pattern_d8(*unique_ptrs[u],*unique_ptrs[v])) {
++                                code_alias[u]=v;
++                                break;
++                            }
++                        }
++                    }
++                }
++            }
+             std::vector<std::string> unique_codes(unique_ptrs.size());
+             std::vector<uint32_t> todo_cpu;
+             todo_cpu.reserve(unique_ptrs.size());
+             for (uint32_t u = 0; u < static_cast<uint32_t>(unique_ptrs.size()); ++u) {
+                 if (is_patho[u] == 1u) {
+                     unique_codes[u] = "PATHOLOGICAL";
+-                } else {
++                } else if (code_alias[u]==UINT32_MAX) {
+                     todo_cpu.push_back(u);
+                 }
+             }
+@@ -7394,6 +7417,9 @@
+                 }
+             }
+ 
++            for (size_t u=0;u<code_alias.size();++u) {
++                if (code_alias[u]!=UINT32_MAX) unique_codes[u]=unique_codes[code_alias[u]];
++            }
+             for (auto& w : workers) {
+                 WorkerContext& ctx = *w;
+                 for (const auto& da : ctx.deferred_ash) {
+--- /dev/null
++++ b/src/engines/ash_d8_equivalence.hpp
+@@ -0,0 +1,36 @@
++#pragma once
++#include "golx/common/types.hpp"
++#include <array>
++#include <cstdint>
++
++namespace golx::detail {
++// Exact equality of two normalized, <=64x64 patterns under a D8
++// transformation. The caller must ensure the rule has full D8 symmetry.
++inline bool same_small_pattern_d8(const Pattern2D& a,const Pattern2D& b) {
++    if (a.cells.size()!=b.cells.size() || a.width<1 || b.width<1 || a.height<1 || b.height<1 ||
++        a.width>64 || a.height>64 || b.width>64 || b.height>64) return false;
++    if (!((a.width==b.width && a.height==b.height) ||
++          (a.width==b.height && a.height==b.width))) return false;
++    std::array<uint64_t,64> target{};
++    for (const auto& [x,y]:b.cells) {
++        if (x<0 || x>=b.width || y<0 || y>=b.height) return false;
++        target[y] |= 1ULL << x;
++    }
++    for (const auto& [x,y]:a.cells)
++        if (x<0 || x>=a.width || y<0 || y>=a.height) return false;
++    for (unsigned t=0;t<8;++t) {
++        const bool swap=(t&4)!=0;
++        const int w=swap?a.height:a.width,h=swap?a.width:a.height;
++        if (w!=b.width || h!=b.height) continue;
++        std::array<uint64_t,64> transformed{};
++        for (const auto& [x0,y0]:a.cells) {
++            int x=swap?y0:x0,y=swap?x0:y0;
++            if (t&1) x=w-1-x;
++            if (t&2) y=h-1-y;
++            transformed[y] |= 1ULL<<x;
++        }
++        if (transformed==target) return true;
++    }
++    return false;
++}
++}
+--- /dev/null
++++ b/tests/test_ash_d8_equivalence.cpp
+@@ -0,0 +1,42 @@
++#include "../src/engines/ash_d8_equivalence.hpp"
++#include "golx/core/apgcode.hpp"
++#include <iostream>
++#include <random>
++#include <algorithm>
++using namespace golx;
++Pattern2D transform(const Pattern2D &p,unsigned t){
++    Pattern2D q;
++    const bool sw=t&4;
++    q.width=sw?p.height:p.width;q.height=sw?p.width:p.height;
++    for(auto [x,y]:p.cells){if(sw)std::swap(x,y);if(t&1)x=q.width-1-x;if(t&2)y=q.height-1-y;q.cells.emplace_back(x,y);}
++    std::sort(q.cells.begin(),q.cells.end());
++    return q;
++}
++bool truth(Pattern2D a,Pattern2D b) {
++    std::sort(b.cells.begin(),b.cells.end());
++    for(unsigned t=0;t<8;++t){auto q=transform(a,t);if(q.width==b.width&&q.height==b.height&&q.cells==b.cells)return true;}return false;
++}
++int main(){
++    std::mt19937 rng(12345); auto sym=parse_rule("B2e3-jnqr8/S234cijrty").sym;
++    if(!sym.is_isotropic)return 2;
++    uint64_t total=0;
++    for(int i=0;i<1000;i++){
++        Pattern2D a;
++        a.width=1+rng()%64;a.height=1+rng()%64;
++        for(int y=0;y<a.height;y++)for(int x=0;x<a.width;x++)
++            if((rng()%19)==0||(x==0&&y==0)||(x==a.width-1&&y==a.height-1))a.cells.emplace_back(x,y);
++        const std::string code=encode_wechsler(a,sym);
++        for(unsigned t=0;t<8;t++){
++            auto b=transform(a,t);
++            if(!detail::same_small_pattern_d8(a,b)||encode_wechsler(b,sym)!=code)return 3;
++            if(b.width*b.height>2&&b.cells.size()>1) {
++                const auto old=b.cells.back();b.cells.pop_back();
++                std::pair<int,int> cell{static_cast<int>(rng()%b.width),static_cast<int>(rng()%b.height)};
++                if(std::find(b.cells.begin(),b.cells.end(),cell)==b.cells.end())b.cells.push_back(cell);else b.cells.push_back(old);
++                if(detail::same_small_pattern_d8(a,b)!=truth(a,b))return 4;
++            }
++            ++total;
++        }
++    }
++    std::cout<<total<<" randomized symmetry and perturbation tests passed\n";
++}
