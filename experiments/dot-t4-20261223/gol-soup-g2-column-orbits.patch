@@ -1,0 +1,261 @@
+diff --git a/src/cuda/column_orbits.hpp b/src/cuda/column_orbits.hpp
+new file mode 100644
+index 0000000..e7c3ad8
+--- /dev/null
++++ b/src/cuda/column_orbits.hpp
+@@ -0,0 +1,78 @@
++#pragma once
++#include <cstdint>
++
++#ifdef __CUDACC__
++#define GOLX_COL_HD __host__ __device__ __forceinline__
++#else
++#define GOLX_COL_HD inline
++#endif
++
++namespace golx::cuda::detail {
++#ifdef __CUDACC__
++__device__ __forceinline__ uint32_t eval_b3s23_from_hshc(
++    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
++#endif
++GOLX_COL_HD uint32_t col_right1(uint32_t a, uint32_t b) {
++#ifdef __CUDA_ARCH__
++    return __funnelshift_r(a, b, 1);
++#else
++    return (a >> 1) | (b << 31);
++#endif
++}
++GOLX_COL_HD uint32_t col_left1(uint32_t a, uint32_t b) {
++#ifdef __CUDA_ARCH__
++    return __funnelshift_l(a, b, 1);
++#else
++    return (b << 1) | (a >> 31);
++#endif
++}
++
++// The rule selector has verified all 512 entries: this is Life with both
++// the opposite-edge 2i and the chiral-pair 4q outcomes flipped for live
++// centres only. Everything here is an exact per-word Boolean operation.
++template<int W>
++GOLX_COL_HD void center_orbit_columns(const uint32_t* n, const uint32_t* c,
++                                      const uint32_t* s, uint32_t* out,
++                                      uint32_t active) {
++    uint32_t par[W], sum[W], hi[W];
++#pragma unroll
++    for (int i = 0; i < W; ++i) {
++        par[i] = n[i] ^ s[i];
++        sum[i] = par[i] ^ c[i];
++        hi[i] = (n[i] & s[i]) | (par[i] & c[i]);
++    }
++#pragma unroll
++    for (int i = 0; i < W; ++i) {
++        if (!(active & (1u << i))) continue;
++        const uint32_t sl = col_left1(i ? sum[i-1] : 0u, sum[i]);
++        const uint32_t sr = col_right1(sum[i], i+1 < W ? sum[i+1] : 0u);
++        const uint32_t hl = col_left1(i ? hi[i-1] : 0u, hi[i]);
++        const uint32_t hr = col_right1(hi[i], i+1 < W ? hi[i+1] : 0u);
++#ifdef __CUDA_ARCH__
++        const uint32_t life = eval_b3s23_from_hshc(c[i], sl, sum[i], sr, hl, hi[i], hr);
++#else
++        const uint32_t b0 = sl ^ sum[i] ^ sr;
++        const uint32_t ma = (sl & sr) | ((sl ^ sr) & sum[i]);
++        const uint32_t mb = hl ^ hi[i] ^ hr;
++        const uint32_t mc = (hl & hr) | ((hl ^ hr) & hi[i]);
++        const uint32_t eq1 = ~mc & (mb ^ ma);
++        const uint32_t eq2 = (~mc & mb & ma) | (mc & ~(mb | ma));
++        const uint32_t life = (b0 & eq1) | (~b0 & eq2 & c[i]);
++#endif
++        const uint32_t e = col_right1(c[i], i+1 < W ? c[i+1] : 0u);
++        const uint32_t w = col_left1(i ? c[i-1] : 0u, c[i]);
++        const uint32_t ne = col_right1(n[i], i+1 < W ? n[i+1] : 0u);
++        const uint32_t nw = col_left1(i ? n[i-1] : 0u, n[i]);
++        const uint32_t ep = col_right1(par[i], i+1 < W ? par[i+1] : 0u);
++        const uint32_t wp = col_left1(i ? par[i-1] : 0u, par[i]);
++        const uint32_t h = e ^ w, cross = n[i] ^ e;
++        // Zero corner bits iff both outer columns have zero top and parity.
++        const uint32_t two_i = cross & ~(par[i] | h | nw | ne | ep | wp);
++        // Both diagonal columns have odd parity, with opposite top bits;
++        // which diagonal is live must agree with the adjacent-edge orientation.
++        const uint32_t four_q = par[i] & h & ep & wp & (ne ^ nw) & ~(nw ^ cross);
++        out[i] = life ^ (c[i] & (two_i | four_q));
++    }
++}
++}  // namespace golx::cuda::detail
++#undef GOLX_COL_HD
+diff --git a/src/cuda/gpu_kernels_common.cuh b/src/cuda/gpu_kernels_common.cuh
+index d3487bc..a138f06 100644
+--- a/src/cuda/gpu_kernels_common.cuh
++++ b/src/cuda/gpu_kernels_common.cuh
+@@ -8,6 +8,7 @@
+ #include "golx/cuda/gpu_rule_plan.hpp"
+ #include "../rules/isotropic.hpp"
+ #include "shape_match.hpp"
++#include "column_orbits.hpp"
+ 
+ namespace golx::cuda::detail {
+ 
+@@ -364,6 +365,7 @@ __device__ __forceinline__ uint32_t eval_lut512_word(const uint32_t lut_words[16
+ // masks and a tier chosen by replaying the rule's entire truth table.
+ struct DeviceRulePlan : GpuRulePlan {
+     golx::detail::OrbitTable orbits{};
++    bool live_edge_orbits = false;
+ };
+ static_assert(std::is_trivially_copyable_v<DeviceRulePlan>);
+ 
+@@ -374,7 +376,12 @@ inline DeviceRulePlan make_device_plan(const GpuRulePlan& plan) {
+         const bool isotropic = golx::detail::build_orbits(out.orbits, [&](unsigned m) {
+             return (plan.lut_words[m >> 5] >> (m & 31u)) & 1u;
+         });
+-        if (isotropic) out.tier = GpuRuleTier::IntPatch;
++        if (isotropic) {
++            out.tier = GpuRuleTier::IntPatch;
++            out.live_edge_orbits = out.orbits.life_patch &&
++                out.orbits.two_i.birth == 0 && out.orbits.two_i.flip == -1 &&
++                out.orbits.four_q.birth == 0 && out.orbits.four_q.flip == -1;
++        }
+         else if (plan.tier == GpuRuleTier::IntPatch) out.tier = GpuRuleTier::Lut512Fallback;
+     }
+     return out;
+@@ -449,6 +456,14 @@ __device__ __forceinline__ uint2 eval_rule_row64_tier(
+         ((rn.x | rn.y | rc.x | rc.y | rs.x | rs.y) == 0u)) {
+         return make_uint2(0u, 0u);
+     }
++    if constexpr (Tier == GpuRuleTier::IntPatch) {
++        if (plan.live_edge_orbits) {
++            const uint32_t n[2] = {rn.x, rn.y}, c[2] = {rc.x, rc.y}, s[2] = {rs.x, rs.y};
++            uint32_t row[2];
++            center_orbit_columns<2>(n, c, s, row, 3u);
++            return make_uint2(row[0], row[1]);
++        }
++    }
+     uint2 out;
+     out.x = eval_rule_word_tier<Tier>(
+         plan, s_regs, stride, tid,
+@@ -475,6 +490,16 @@ __device__ __forceinline__ uint4 eval_rule_row128_tier(
+     if ((rn.x | rn.y | rn.z | rn.w | rc.x | rc.y | rc.z | rc.w | rs.x | rs.y | rs.z | rs.w) == 0u) {
+         return make_uint4(0u, 0u, 0u, 0u);
+     }
++    if constexpr (Tier == GpuRuleTier::IntPatch) {
++        if (plan.live_edge_orbits) {
++            const uint32_t n[4] = {rn.x, rn.y, rn.z, rn.w};
++            const uint32_t c[4] = {rc.x, rc.y, rc.z, rc.w};
++            const uint32_t s[4] = {rs.x, rs.y, rs.z, rs.w};
++            uint32_t row[4];
++            center_orbit_columns<4>(n, c, s, row, 15u);
++            return make_uint4(row[0], row[1], row[2], row[3]);
++        }
++    }
+     uint4 out;
+     out.x = eval_rule_word_tier<Tier>(
+         plan, s_regs, stride, tid,
+@@ -513,6 +538,12 @@ __device__ __forceinline__ void eval_rule_row256_tier(
+     const uint32_t rc[8],
+     const uint32_t rs[8],
+     uint32_t out[8]) {
++    if constexpr (Tier == GpuRuleTier::IntPatch) {
++        if (plan.live_edge_orbits) {
++            center_orbit_columns<8>(rn, rc, rs, out, 255u);
++            return;
++        }
++    }
+     // Fixed offsets keep the paired gun rows in registers in the hot paths.
+     // Bound code size for the generic totalistic and LUT evaluators.
+     constexpr int unroll_words =
+diff --git a/src/cuda/soup_cuda.cu b/src/cuda/soup_cuda.cu
+index c6769cd..b207209 100644
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -543,6 +543,14 @@ __global__ void stage_a_pipeline_kernel(const uint64_t* __restrict__ d_init_64,
+                 detail::vertical_life(north, center, south, out);
+                 return out[0];
+             } else {
++                if constexpr (Tier == GpuRuleTier::IntPatch) {
++                    if (c_soup_plan.live_edge_orbits) {
++                        const uint32_t nr[1]={n}, cr[1]={row}, sr[1]={s};
++                        uint32_t out[1];
++                        detail::center_orbit_columns<1>(nr, cr, sr, out, 1u);
++                        return out[0];
++                    }
++                }
+                 return detail::eval_rule_word_tier<Tier>(c_soup_plan, s_dyn_regs, 128u, tid,
+                     s >> 1, s, s << 1, row >> 1, row << 1, n >> 1, n, n << 1, row);
+             }
+@@ -911,6 +919,12 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
+         if constexpr (Tier == GpuRuleTier::B3S23Fast) {
+             detail::vertical_life_masked(n, c, s, out, columns);
+         } else {
++            if constexpr (Tier == GpuRuleTier::IntPatch) {
++                if (c_soup_plan.live_edge_orbits) {
++                    detail::center_orbit_columns<4>(n, c, s, out, columns);
++                    return make_uint4(out[0], out[1], out[2], out[3]);
++                }
++            }
+             #pragma unroll
+             for (int w = 0; w < 4; ++w) {
+                 if ((columns & (1u << w)) == 0u) continue;
+diff --git a/tests/test_column_orbits.cpp b/tests/test_column_orbits.cpp
+new file mode 100644
+index 0000000..7f7066e
+--- /dev/null
++++ b/tests/test_column_orbits.cpp
+@@ -0,0 +1,60 @@
++#include <array>
++#include <cstdint>
++#include <iostream>
++#include <random>
++#include "golx/rules/rule_ir.hpp"
++#include "../src/cuda/column_orbits.hpp"
++#include "../src/rules/isotropic.hpp"
++
++template<int W>
++bool check_row(const golx::RuleSpec& rule, const std::array<uint32_t,W>& n,
++               const std::array<uint32_t,W>& c, const std::array<uint32_t,W>& s,
++               uint32_t mask) {
++    std::array<uint32_t,W> out = c; // masked-out packed words must remain unchanged
++    golx::cuda::detail::center_orbit_columns<W>(n.data(), c.data(), s.data(), out.data(), mask);
++    auto bit = [](const auto& row, int x) {
++        return x < 0 || x >= W*32 ? 0u : (row[x/32] >> (x%32)) & 1u;
++    };
++    for (int x=0; x<W*32; ++x) {
++        const unsigned m = bit(s,x+1) | (bit(s,x)<<1) | (bit(s,x-1)<<2) |
++            (bit(c,x+1)<<3) | (bit(c,x-1)<<4) | (bit(n,x+1)<<5) |
++            (bit(n,x)<<6) | (bit(n,x-1)<<7) | (bit(c,x)<<8);
++        const auto expected = (mask & (1u << (x/32))) ? rule.lut[m] : bit(c,x);
++        if (bit(out,x) != expected) return false;
++    }
++    return true;
++}
++
++template<int W>
++bool run(const golx::RuleSpec& rule) {
++    std::mt19937 rng(123+W);
++    for (int i=0; i<1000; ++i) {
++        std::array<uint32_t,W> n{}, c{}, s{};
++        for (int i=0;i<W;++i) { n[i]=rng(); c[i]=rng(); s[i]=rng(); }
++        if (!check_row<W>(rule,n,c,s,rng())) return false;
++    }
++    // Every neighbourhood, centred immediately on both sides of every word seam.
++    for (int k=0; k<W; ++k) for (int x : {32*k,32*k+1,32*k+30,32*k+31}) {
++        for (unsigned m=0;m<512;++m) {
++            std::array<uint32_t,W> n{}, c{}, s{};
++            auto put=[&](auto& r,int dx,int b) {
++                const int j=x+dx;
++                if(j>=0&&j<W*32&& (m & (1u<<b))) r[j/32] |= 1u<<(j%32);
++            };
++            put(s,1,0);put(s,0,1);put(s,-1,2);put(c,1,3);put(c,-1,4);
++            put(n,1,5);put(n,0,6);put(n,-1,7);put(c,0,8);
++            if (!check_row<W>(rule,n,c,s,~0u)) return false;
++        }
++    }
++    return true;
++}
++
++int main() {
++    auto r=golx::parse_rule("B3/S2-i34q");
++    golx::detail::OrbitTable t{};
++    if (!golx::detail::build_orbits(t,[&](unsigned i){return r.lut[i];}) ||
++        !t.life_patch || t.two_i.birth || t.four_q.birth || t.two_i.flip!=-1 || t.four_q.flip!=-1)
++        return 1;
++    if (!run<1>(r) || !run<2>(r) || !run<4>(r) || !run<8>(r)) return 2;
++    std::cout << "all tLife neighbourhoods at packed seams, random rows and masks passed\n";
++}
