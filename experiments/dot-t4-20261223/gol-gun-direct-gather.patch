@@ -1,0 +1,151 @@
+diff --git a/src/engines/gun_direct_gather.hpp b/src/engines/gun_direct_gather.hpp
+new file mode 100644
+index 0000000..da5518c
+--- /dev/null
++++ b/src/engines/gun_direct_gather.hpp
+@@ -0,0 +1,28 @@
++#pragma once
++#include "golx/core/bit_sim.hpp"
++#include <algorithm>
++#include <limits>
++namespace golx::detail {
++// Retention decisions have already been made exactly. Every MooreComponent
++// owns its true bounds; stream normalized positions into the final vector in
++// original component/cell order, without an intermediate vector of world pairs.
++template<class Tags> bool gather_kept_components(const Tags& tags,bool had_outward,
++    bool require_outward, Pattern2D& pattern,int64_t& ox,int64_t& oy) {
++    if(require_outward&&!had_outward)return false;
++    int64_t x0=std::numeric_limits<int64_t>::max(),y0=x0;
++    int64_t x1=std::numeric_limits<int64_t>::min(),y1=x1;size_t total=0;
++    for(const auto& t:tags)if(!t.outward && !t.mc.pattern.cells.empty()){
++        x0=std::min(x0,t.mc.min_x);y0=std::min(y0,t.mc.min_y);
++        x1=std::max(x1,t.mc.max_x);y1=std::max(y1,t.mc.max_y);
++        total+=t.mc.pattern.cells.size();
++    }
++    if(!total)return false;
++    ox=x0;oy=y0;pattern=Pattern2D{};pattern.width=int(x1-x0+1);pattern.height=int(y1-y0+1);
++    pattern.cells.reserve(total);
++    for(const auto& t:tags)if(!t.outward){
++        const int64_t dx=t.mc.min_x-x0,dy=t.mc.min_y-y0;
++        for(const auto& [x,y]:t.mc.pattern.cells)pattern.cells.emplace_back(int(dx+x),int(dy+y));
++    }
++    return true;
++}
++}
+diff --git a/src/engines/gun_engine.cpp b/src/engines/gun_engine.cpp
+index e6f3484..5f11276 100644
+--- a/src/engines/gun_engine.cpp
++++ b/src/engines/gun_engine.cpp
+@@ -1,5 +1,6 @@
+ #include "golx/progress.hpp"
+ #include "gun_compact_motion.hpp"
++#include "gun_direct_gather.hpp"
+ #include "golx/engines/gun_engine.hpp"
+ 
+ #include <algorithm>
+@@ -1125,9 +1126,11 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
+ 
+     const bool use_compact_motion = rule.kind==RuleKind::B3S23 &&
+         [] {const char* e=std::getenv("GOLX_GUN_COMPACT_MOTION");return e&&std::string_view(e)=="1";}();
++    const bool direct_gather=[] {const char* e=std::getenv("GOLX_GUN_DIRECT_GATHER");
++        return e && std::string_view(e)=="1";}();
+     auto strip_outward_ships = [&](const SparseTileGrid& grid, Pattern2D& out_core,
+                                    int64_t& out_ox, int64_t& out_oy,
+-                                   bool& had_ships) -> bool {
++                                   bool& had_ships, bool require_outward=false) -> bool {
+         had_ships = false;
+         std::vector<MooreComponent> comps = extract_moore_components(grid);
+         if (comps.size() < 2) return false;
+@@ -1135,6 +1138,7 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
+         struct CompTag {
+             MooreComponent mc;
+             bool is_ship = false;
++            bool outward = false;
+             ShipMotion si{};
+         };
+         std::vector<CompTag> tags;
+@@ -1182,7 +1186,7 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
+ 
+         // Keep non-ships + any ship that is NOT clearly moving outward away from core bbox
+         std::vector<std::pair<int64_t, int64_t>> kept;
+-        for (const auto& ct : tags) {
++        for (auto& ct : tags) {
+             if (ct.is_ship) {
+                 // Check if ship clears core bbox at t=0 OR in forward direction (meaning it's escaping!)
+                 bool outward = box_clears_forward(ct.mc.min_x, ct.mc.max_x, ct.mc.min_y, ct.mc.max_y,
+@@ -1201,14 +1205,17 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
+                     if (dot > 0 && disjoint_from_core_box) outward = true;
+                 }
+                 if (outward) {
++                    ct.outward = true;
+                     had_ships = true;
+                     continue;
+                 }
+             }
++            if(direct_gather)continue;
+             for (const auto& c : ct.mc.pattern.cells) {
+                 kept.emplace_back(ct.mc.min_x + c.first, ct.mc.min_y + c.second);
+             }
+         }
++        if(direct_gather)return detail::gather_kept_components(tags,had_ships,require_outward,out_core,out_ox,out_oy);
+         if (kept.empty()) return false;
+ 
+         int64_t kx0 = kept[0].first, kx1 = kx0, ky0 = kept[0].second, ky1 = ky0;
+@@ -1462,7 +1469,7 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
+         Pattern2D base_core;
+         int64_t ox = 0, oy = 0;
+         bool had_ships = false;
+-        if (!strip_outward_ships(sim, base_core, ox, oy, had_ships) || !had_ships) {
++        if (!strip_outward_ships(sim, base_core, ox, oy, had_ships, true) || !had_ships) {
+             if (is_pop_settled()) co_return false;
+             continue;
+         }
+@@ -1484,7 +1491,7 @@ GunProbeContinuation make_gun_probe(std::array<uint64_t, 64> init_rows,
+             Pattern2D base2;
+             int64_t ox2 = 0, oy2 = 0;
+             bool had_ships2 = false;
+-            const bool check2 = strip_outward_ships(sim, base2, ox2, oy2, had_ships2) && had_ships2;
++            const bool check2 = strip_outward_ships(sim, base2, ox2, oy2, had_ships2, true) && had_ships2;
+             LaterCore later{base2, ox2 - ox, oy2 - oy};
+             if (defer_probe && !(co_yield base_core) && probe_core(base_core, first_gen, check2 ? &later : nullptr)) co_return true;
+             if (check2 && !later.excluded && !(co_yield base2) && probe_core(base2, cur_g)) co_return true;
+diff --git a/tests/test_gun_direct_gather.cpp b/tests/test_gun_direct_gather.cpp
+new file mode 100644
+index 0000000..828499e
+--- /dev/null
++++ b/tests/test_gun_direct_gather.cpp
+@@ -0,0 +1,34 @@
++#include "../src/engines/gun_direct_gather.hpp"
++#include <stdexcept>
++#include <random>
++#include <iostream>
++using namespace golx;
++struct Tag{MooreComponent mc;bool outward=false;};
++int main(){
++    std::mt19937_64 rng(88206413);size_t cases=0,unsuccess=0,ncells=0;
++    for(int i=0;i<12000;++i){
++        const int64_t sx=(i%17==0 ? (int64_t(1)<<36):i%113-60),sy=(-sx+37);
++        bool had=false;std::vector<Tag> tags;
++        for(int j=0,n=int(rng()%20);j<n;++j){
++            auto& t=tags.emplace_back();t.outward=rng()%3==0;had|=t.outward;
++            auto& m=t.mc;m.min_x=sx+int(rng()%230)-110;m.min_y=sy+int(rng()%211)-101;
++            auto& v=m.pattern.cells;const int w=1+rng()%55,h=1+rng()%52;
++            v.emplace_back(0,0);v.emplace_back(w-1,h-1);
++            for(int k=0,n=int(rng()%70);k<n;++k)v.emplace_back(rng()%w,rng()%h);
++            m.max_x=m.min_x+w-1;m.max_y=m.min_y+h-1;
++        }
++        for(bool require:{false,true}){
++            std::vector<std::pair<int64_t,int64_t>> ref;
++            for(const auto& t:tags)if(!t.outward)for(auto [x,y]:t.mc.pattern.cells)ref.emplace_back(t.mc.min_x+x,t.mc.min_y+y);
++            Pattern2D got;int64_t x=0,y=0;auto yes=detail::gather_kept_components(tags,had,require,got,x,y);
++            if(yes!=(!ref.empty() && (!require || had)))throw std::runtime_error("wrong pass/fail");
++            ++cases;if(!yes){++unsuccess;continue;}
++            auto [ax,ay]=ref[0];int64_t bx=ax,by=ay;
++            for(auto [xx,yy]:ref){ax=std::min(ax,xx);ay=std::min(ay,yy);bx=std::max(bx,xx);by=std::max(by,yy);}
++            if(x!=ax||y!=ay||got.width!=bx-ax+1||got.height!=by-ay+1||ref.size()!=got.cells.size())throw std::runtime_error("bbox/size");
++            for(size_t j=0;j<ref.size();++j)if(ref[j]!=std::pair{x+got.cells[j].first,y+got.cells[j].second})throw std::runtime_error("order");
++            ncells+=ref.size();
++        }
++    }
++    std::cout<<cases<<" gather comparisons; "<<ncells<<" original-ordered retained positions, "<<unsuccess<<" empty/no-outward discards\n";
++}
