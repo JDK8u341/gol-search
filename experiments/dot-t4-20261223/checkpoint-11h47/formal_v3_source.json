@@ -1,0 +1,44 @@
+{
+  "baseline": "43ba3424e6068da274bbb5109c30456d09a62c42",
+  "binary_sha256": "25cd0d010d9200790d734ef339384fb38a57bc0c3d4e3032822fa29c4d8de96c",
+  "cmake": [
+    "CMAKE_BUILD_TYPE:STRING=Release",
+    "CMAKE_CUDA_ARCHITECTURES:UNINITIALIZED=75",
+    "GOLX_ENABLE_CUDA:BOOL=ON",
+    "GOLX_EXPERIMENTAL_RESIDENT24:BOOL=ON"
+  ],
+  "compiler": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+  "config": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2025 NVIDIA Corporation\nBuilt on Wed_Aug_20_01:58:59_PM_PDT_2025\nCuda compilation tools, release 13.0, V13.0.88\nBuild cuda_13.0.r13.0/compiler.36424714_0",
+  "device": "Tesla T4, 580.82.07, 15360 MiB",
+  "gpu_flags": {
+    "GOLX_EXPERIMENTAL_OR48": "1",
+    "GOLX_GPU_FIXED_PROBE": "1",
+    "GOLX_GPU_FIXED_WIDE": "1",
+    "GOLX_GPU_PARK_WAITS": "1",
+    "GOLX_GPU_RESIDENT24": "192",
+    "GOLX_GPU_RESIDENT24_ASSIST": "1",
+    "GOLX_GUN_COMPACT_MOTION": "1",
+    "GOLX_GUN_REACTION_CP_MEMO": "1"
+  },
+  "ordered_increments": [
+    "gol-soup-resident24-batched.patch",
+    "gol-soup-resident24-onchip.patch",
+    "gol-soup-resident24-assist.patch",
+    "gol-soup-park-waits-only.patch",
+    "gol-gun-whole-checkpoint-negatives.patch",
+    "gol-soup-center-orbit48-assisted.patch"
+  ],
+  "patch_sha256": {
+    "gol-gun-whole-checkpoint-negatives.patch": "2dc53ef5f5008be330267dac06e455f467c30a0cfc1521acc163414bbc1f32a4",
+    "gol-soup-center-orbit48-assisted.patch": "106103ee14e5f7d7200d6574dab62b167dba8214cd21b8ed6cb093b7fdd42818",
+    "gol-soup-park-waits-only.patch": "682953332a55aaac90cf2f3d5cf524884b7978cf99a4cdde16e68d26acc3210a",
+    "gol-soup-resident24-assist.patch": "accd2a00d5471f02dbb85b0301edcaeed53b5c37ecca3230f42c99a58aec2517",
+    "gol-soup-resident24-batched.patch": "5e85d1d6abdd4689a96441f6f9902273feb40801dab9d5cf898e1a66f5717cef",
+    "gol-soup-resident24-onchip.patch": "23648603252994208db00ec182689c8ed08b4953ef1ac1965b3a450ee23857cf"
+  },
+  "source_patch_sha256": "8ab9976e48fae55e4a5bd83131a7c70978985c6e01156919fa93c44bf503aba1",
+  "source_starting_parent": "ad3b1c91094243ecef537e19d7a4ca21385324ed",
+  "start": "e031d0f23114fcdbef3be4c3688f6b23d2ba2c39",
+  "tests": "CUDA G4-6 reason/ordered inputs independently replayed; all-six --require-speedups checked separately",
+  "verified_changed_including_tests": 57
+}

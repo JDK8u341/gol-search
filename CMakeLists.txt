@@ -73,8 +73,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/rules/rule_kernels_avx2.cpp")
     endif()
 endif()
 
+option(GOLX_EXPERIMENTAL_RESIDENT24 "Build the experimental Linux sparse CUDA continuation (runtime opt-in)" OFF)
+set(GOLX_BUILD_RESIDENT24 OFF)
 set(GOLX_CUDA_SOURCES)
 if(GOLX_ENABLE_CUDA)
+    if(GOLX_EXPERIMENTAL_RESIDENT24 AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+        set(GOLX_BUILD_RESIDENT24 ON)
+        list(APPEND GOLX_CUDA_SOURCES src/cuda/resident24/pool24.cu)
+    endif()
     foreach(cu_file
             src/cuda/soup_cuda.cu
             src/cuda/soup_cuda_baseline.cu
@@ -120,6 +126,9 @@ target_link_libraries(golx_lib PUBLIC Threads::Threads)
 
 if(GOLX_ENABLE_CUDA AND GOLX_CUDA_SOURCES)
     target_compile_definitions(golx_lib PUBLIC GOLX_HAS_CUDA=1)
+    if(GOLX_BUILD_RESIDENT24)
+        set_property(SOURCE src/engines/soup_engine.cpp APPEND PROPERTY COMPILE_DEFINITIONS GOLX_HAS_RESIDENT24=1)
+    endif()
     if(_golx_win_gnu_driver)
         find_library(GOLX_CUDART_STATIC_LIB
             NAMES cudart_static

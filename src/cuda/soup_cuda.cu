@@ -12,6 +12,7 @@
 
 #include "golx/common/hashsoup.hpp"
 #include "gpu_kernels_common.cuh"
+#include "stream_parking.cuh"
 #include "soup_vertical_life.cuh"
 #include "soup_tile_wake.hpp"
 #include "ash_translation.hpp"
@@ -3116,6 +3117,7 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
 // -----------------------------------------------------------------------------
 
 struct StreamSlot {
+    detail::CudaStreamParking parking;
     cudaStream_t stream = nullptr;
     uint64_t* d_init_64 = nullptr;
     BatchCounters* d_counts = nullptr;
@@ -3215,6 +3217,7 @@ struct PipelineWorkspace {
     void destroy() {
         for (int s = 0; s < 2; ++s) {
             StreamSlot& sl = slots[s];
+            sl.parking.reset();
             if (sl.stream) cudaStreamDestroy(sl.stream);
             if (sl.d_init_64) cudaFree(sl.d_init_64);
             if (sl.d_counts) cudaFree(sl.d_counts);
@@ -3978,13 +3981,13 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
         const uint64_t cur_base = b * max_batch;
         const uint32_t cur_cnt = static_cast<uint32_t>(std::min<uint64_t>(max_batch, cfg.total_soups - cur_base));
 
-        if (cudaStreamSynchronize(ws.slots[prev_s].stream) != cudaSuccess) return false;
+        if (ws.slots[prev_s].parking.wait(ws.slots[prev_s].stream) != cudaSuccess) return false;
         if (!issue_payload_d2h(prev_s)) return false;
 
         // Launch next batch on cur_s while prev_s D2H completes & CPU processes prev_s
         if (!launch_batch(cur_s, cur_base, cur_cnt)) return false;
 
-        if (cudaStreamSynchronize(ws.slots[prev_s].stream) != cudaSuccess) return false;
+        if (ws.slots[prev_s].parking.wait(ws.slots[prev_s].stream) != cudaSuccess) return false;
         if (on_chunk_view) {
             on_chunk_view(make_chunk_view(ws.slots[prev_s], prev_base, ws.cap_peeled));
         }
@@ -3994,9 +3997,9 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
     {
         const int last_s = static_cast<int>((num_batches - 1ULL) & 1ULL);
         const uint64_t last_base = (num_batches - 1ULL) * max_batch;
-        if (cudaStreamSynchronize(ws.slots[last_s].stream) != cudaSuccess) return false;
+        if (ws.slots[last_s].parking.wait(ws.slots[last_s].stream) != cudaSuccess) return false;
         if (!issue_payload_d2h(last_s)) return false;
-        if (cudaStreamSynchronize(ws.slots[last_s].stream) != cudaSuccess) return false;
+        if (ws.slots[last_s].parking.wait(ws.slots[last_s].stream) != cudaSuccess) return false;
         if (on_chunk_view) {
             on_chunk_view(make_chunk_view(ws.slots[last_s], last_base, ws.cap_peeled));
         }
@@ -4914,6 +4917,7 @@ __global__ __launch_bounds__(256, 3) void ash_screen_512_kernel(
 }
 
 struct AshScreenWorkspace {
+    detail::CudaStreamParking parking;
     std::mutex mtx;
     bool initialized = false;
     cudaStream_t stream = nullptr;
@@ -4942,6 +4946,7 @@ struct AshScreenWorkspace {
     ~AshScreenWorkspace() { destroy(); }
 
     void destroy() {
+        parking.reset();
         if (stream) cudaStreamDestroy(stream);
         if (d_cnt) cudaFree(d_cnt);
         if (d_s1_rows) cudaFree(d_s1_rows);
@@ -5218,7 +5223,7 @@ bool screen_ash_periods_cuda(const GpuRulePlan& plan,
 
         if (cudaMemcpyAsync(ws.h_out_patho, ws.d_out_patho, chunk_n * sizeof(uint8_t),
                             cudaMemcpyDeviceToHost, ws.stream) != cudaSuccess ||
-            cudaStreamSynchronize(ws.stream) != cudaSuccess) {
+            ws.parking.wait(ws.stream) != cudaSuccess) {
             return false;
         }
         std::memcpy(out_pathological.data() + base, ws.h_out_patho, chunk_n);

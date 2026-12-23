@@ -1,0 +1,7 @@
+# V3 measured T4 checkpoint — partial target pass
+
+Exact 57 changed or added source/test files were independently SHA-256 matched against the actual Colab T4 binary build. The original `codex/gpu-throughput` branch is unchanged. The six increments from V2, CUDA/host build versions, source/binary SHA, runtime flags, 5 pairs and output validation are in the attached JSON files.
+
+Official cold-process full test against 43ba342: one warmup + five alternating pairs, two threads, CUDA SM75. Engine speedups: G1 1.419277×, G2 3.789579×, G3 11.748295×, G4 5.202978×, G5 14.114072×, G6 12.316452×. Geometric mean 6.206363×. G3/G6 pass jointly; four cases and geom target fail, gate rc1. Wall speedups: 1.4140/2.8388/8.9535/3.4589/13.0019/10.2385×. All full normalized official outputs equal (soup aggregate plus reported 100 samples, not a per-soup result map); seven full additional gun reason/seed byte checks equal. No earlier separate runs are mixed into these ratios.
+
+Build with `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGOLX_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DGOLX_EXPERIMENTAL_RESIDENT24=ON && cmake --build build -j2`. For reproduction, use the exact environment variables in formal_v3_source.json, same full argument set and unmodified compare_revisions.py. The resident path and other experimental flags are opt-in; the default-off CPU build independently passed 16/16 CTests on Dot cloud. Device and handoff replays were actual Colab T4, not the user's PC. This checkpoint is not advertised as all-target completion.

@@ -2,6 +2,13 @@
 #include "golx/progress.hpp"
 #include "golx/engines/soup_engine.hpp"
 #include "packed_soup_components.hpp"
+#include "center_orbit_tile48.hpp"
+#include <cstdlib>
+#if defined(GOLX_HAS_RESIDENT24)
+#include "../cuda/resident24/wire24.hpp"
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1238,6 +1245,11 @@ void eval_tile48_8gen_generic(const CompiledRule& compiled,
                               Tile48BatchOut& out) {
 #if defined(__GNUC__) || defined(__clang__)
     if constexpr (NLanes == 8) {
+        if (!is_b3s23 && cpu.avx512f && cpu.avx512bw && cpu.avx512dq && cpu.avx512vl &&
+            detail::center_orbit_toggle(compiled.orbit_table())) {
+            static const bool optin=[](){const char* e=std::getenv("GOLX_EXPERIMENTAL_OR48");return e && *e=='1';}();
+            if(optin){detail::center_orbit_tile48(in_c,in_r1,has_r1,count,out);return;}
+        }
         if (cpu.avx512f && cpu.avx512bw && cpu.avx512dq && cpu.avx512vl && cpu.avx512vpopcntdq) {
             if (is_b3s23) {
                 b3s23_eval_tile48_8gen_avx512(in_c, in_r1, has_r1, count, out);
@@ -6286,9 +6298,20 @@ struct WorkerContext {
         }
     }
 
+#ifdef GOLX_HAS_RESIDENT24
+    // Resume a device span exactly before or after its last native 4-generation
+    // wave. All authoritative mutation, classification and stopping logic stays here.
+    template<bool Single>
+    void run_stage_b_grid24_body(FastSparseGrid24& g,bool from_resident_post) {
+        bool done_single=false;
+        while (g.in_use && (!Single || !done_single)) {
+            done_single=true;
+            if (!from_resident_post) {
+#else
     void run_stage_b_grid24() {
         FastSparseGrid24& g = stage_b_grid24;
         while (g.in_use) {
+#endif
             const int rem_gens = cfg.max_gen - g.total_gen();
             if (rem_gens <= 0 || g.active_tiles.empty() || g.live_pop == 0) {
                 if (!g.peeled_gliders.empty() && !cfg.allow_glider_peeling && !has_gpu_peeled(g)) {
@@ -6340,6 +6363,10 @@ struct WorkerContext {
             g.has_prev_odd = true;
             g.pop_hist[g.pop_count++ & 31] = g.live_pop;
 
+#ifdef GOLX_HAS_RESIDENT24
+            }
+            from_resident_post=false;
+#endif
             const int tg = g.total_gen();
             if (!g.peeled_gliders.empty() && !cfg.allow_glider_peeling) {
                 if (tg >= cfg.max_gen) {
@@ -6504,6 +6531,113 @@ struct WorkerContext {
             }
         }
     }
+
+#ifdef GOLX_HAS_RESIDENT24
+    void run_stage_b_grid24(){run_stage_b_grid24_body<false>(stage_b_grid24,false);}
+    struct ResidentJob {
+        FastSparseGrid24 g;
+        std::unique_ptr<r24::BatchState> r;
+        r24::Control ctrl{};
+        std::vector<r24::Track> tracks;
+        bool fresh=true;
+    };
+    struct ResidentDeleter {void operator()(void*ptr)const{r24_pool_delete(ptr);}};
+    std::unique_ptr<void,ResidentDeleter> r24pool;
+    bool r24failed=false;
+    std::vector<ResidentJob> r24jobs;
+    std::vector<r24::BatchArg> r24batch;
+
+    static void export_r24(ResidentJob&j) {
+        auto&g=j.g;if(!j.r) j.r=std::make_unique<r24::BatchState>();auto&r=*j.r;
+        r.overflow=false;r.nt=g.tiles.size();r.na=g.active_tiles.size();r.ne=r.nn=0;r.live=g.live_pop;r.last_b4=g.last_b4;r.last_odd=g.last_stab_odd;
+        for(int i=0;i<r.nt;++i){const auto&a=g.tiles[i];auto&v=r.t[i];v.x=a.tx;v.y=a.ty;v.pop=a.pop;v.nz=a.nbr_nz_mask;v.rim=a.rim_wm;v.dirty=a.dirty_mask;v.active=a.active;v.queued=a.queued;v.prev_nz=a.r1_nz;
+            std::copy_n(a.nbr,8,v.nbr);std::copy_n(a.row,32,v.row);std::copy_n(a.r1+4,24,v.prev);}
+        std::copy(g.active_tiles.begin(),g.active_tiles.end(),r.active);
+        j.tracks.clear();for(const auto&t:g.peeled_gliders)j.tracks.push_back({t.x0,t.y0,t.dx,t.dy,t.gen_peeled});
+        auto&c=j.ctrl;c.at=g.total_gen();c.limit=0;c.count=g.pop_count;c.ray=g.next_ray_gen;c.peel=g.next_peel_gen;c.check=g.next_check_gen;c.force=g.unconditional_next;
+        c.peel_enabled=g.peel_enabled;std::copy(g.pop_hist.begin(),g.pop_hist.end(),c.hist);
+    }
+    static void import_r24(ResidentJob&j,int rounds) {
+        auto&g=j.g;auto&r=*j.r;auto&c=j.ctrl;const bool grew=size_t(r.nt)!=g.tiles.size();
+        g.tiles.resize(r.nt);
+        for(int i=0;i<r.nt;++i){auto&a=g.tiles[i];const auto&v=r.t[i];a.tx=v.x;a.ty=v.y;a.pop=v.pop;a.nbr_nz_mask=v.nz;a.rim_wm=v.rim;a.dirty_mask=v.dirty;
+            a.active=v.active;a.queued=v.queued;a.r1_nz=v.prev_nz;
+            std::copy_n(v.nbr,8,a.nbr);std::copy_n(v.row,32,a.row);std::fill_n(a.r1,4,0u);std::fill_n(a.r1+28,4,0u);std::copy_n(v.prev,24,a.r1+4);}
+        if(grew){size_t m=g.buckets.size();while(size_t(r.nt)*10>=m*6)m*=2;g.rehash(m);}
+        g.active_tiles.assign(r.active,r.active+r.na);g.next_active_tiles.clear();g.live_pop=r.live;g.last_b4=r.last_b4;g.last_stab_odd=r.last_odd;
+        g.gen=c.at-g.start_gen;if(rounds)g.has_prev_odd=true;g.pop_count=c.count;std::copy_n(c.hist,32,g.pop_hist.begin());
+        g.next_ray_gen=c.ray;g.next_peel_gen=c.peel;g.next_check_gen=c.check;g.unconditional_next=c.force;
+    }
+
+    struct R24Spare {
+        WorkerContext& w;
+        r24::BatchArg* jobs;int n,cursor=0;
+        uint64_t quanta=0,iterations=0,completed=0;
+        // Bound a quantum to 16 original native four-generation/control
+        // iterations. CPU-only mutations target ONLY the reserved tail:
+        // none is included in the in-flight prefix on the device. A lost
+        // reply cannot roll back this independent, already-accepted work.
+        static bool pump(void*opaque){
+            auto&v=*static_cast<R24Spare*>(opaque);int accepted=0,empty=0;
+            while(accepted<16 && empty<v.n){
+                int i=v.cursor++;if(v.cursor==v.n)v.cursor=0;
+                auto&g=v.w.r24jobs[v.jobs[i].slot].g;
+                if(!g.in_use){++empty;continue;}
+                empty=0;v.w.run_stage_b_grid24_body<true>(g,false);
+                ++accepted;v.completed+=!g.in_use;
+            }
+            if(accepted)++v.quanta;v.iterations+=accepted;return accepted!=0;
+        }
+    };
+    void drain_resident24(size_t count,int poolsize) {
+        // The scalar native path is cheaper than launching a short CUDA grid
+        // once only a few independent stragglers remain. This is a count of
+        // live independent jobs, never a seed or benchmark identifier.
+        constexpr int min_jobs=8;
+        auto fallback=[&](){for(size_t i=0;i<count;++i)if(r24jobs[i].g.in_use)run_stage_b_grid24_body<false>(r24jobs[i].g,false);};
+        if(count<min_jobs || r24failed){fallback();return;}
+        if(!r24pool)r24pool.reset(r24_pool_new(poolsize));
+        if(!r24pool){r24failed=true;fallback();return;}
+        const char*assist=std::getenv("GOLX_GPU_RESIDENT24_ASSIST");
+        const int requested=assist?std::atoi(assist):0;
+        // Percentage of currently live independent soups available to the
+        // same CPU worker. They are not copied into the submitted GPU group;
+        // subsequent groups see any native changes via their ordinary deltas.
+        const int share=requested>0?(requested==1?35:std::clamp(requested,5,70)):0;
+        const bool count_stats=share&&std::getenv("GOLX_RESIDENT_STATS");
+        uint64_t native_q=0,native_iters=0,native_done=0;
+        struct LogSpare {bool enabled;uint64_t &q,&it,&done;
+            ~LogSpare(){if(enabled&&it)std::fprintf(stderr,"GOLX_R24_SPARE quanta=%llu iterations=%llu finished=%llu\n",
+                static_cast<unsigned long long>(q),static_cast<unsigned long long>(it),static_cast<unsigned long long>(done));}} log{count_stats,native_q,native_iters,native_done};
+        while(true){
+            r24batch.clear();
+            for(size_t i=0;i<count;++i){auto&j=r24jobs[i];auto&g=j.g;if(!g.in_use)continue;
+                if(g.active_tiles.empty()||!g.live_pop||cfg.max_gen-g.total_gen()<4||g.tiles.size()>r24::C24||g.active_tiles.size()>192||g.peeled_gliders.size()>r24::T24){
+                    run_stage_b_grid24_body<false>(g,false);continue;}
+                export_r24(j);j.ctrl.limit=cfg.max_gen;j.ctrl.allow=cfg.allow_glider_peeling;
+                r24batch.push_back({int(i),j.fresh,j.r.get(),&j.ctrl,j.tracks.data(),int(j.tracks.size())});
+            }
+            if(r24batch.size()<min_jobs){fallback();return;}
+            int width=int(r24batch.size());
+            const int reserved=share&&width>=2*min_jobs?std::min(width-min_jobs,(width*share+99)/100):0;
+            const int ngpu=width-reserved;
+            R24Spare spare{*this,r24batch.data()+ngpu,reserved};
+            bool ok=reserved?r24_pool_assist(r24pool.get(),r24batch.data(),ngpu,256,&R24Spare::pump,&spare)
+                            :r24_pool_call(r24pool.get(),r24batch.data(),ngpu,256);
+            native_q+=spare.quanta;native_iters+=spare.iterations;native_done+=spare.completed;
+            if(!ok){
+                // The submitted native checkpoints are untouched. Reserved CPU
+                // jobs retain their own exact progress, including completions.
+                r24failed=true;fallback();return;
+            }
+            for(int jgpu=0;jgpu<ngpu;++jgpu){auto&a=r24batch[jgpu];auto&j=r24jobs[a.slot];j.fresh=false;
+                if(a.why==r24::Gate::capacity){run_stage_b_grid24_body<false>(j.g,false);continue;}
+                import_r24(j,a.rounds);
+                if(a.why!=r24::Gate::run)run_stage_b_grid24_body<true>(j.g,a.post);
+            }
+        }
+    }
+#endif
 #endif
 
     void drain_stage_b_pool24(bool drain_all) {
@@ -6871,6 +7005,15 @@ struct WorkerContext {
         const size_t total = n_a + n_b + n_b2 + n_b3;
         const size_t kBatch = (!order && total >= 2048) ? 8 : 1;
 
+#if defined(GOLX_HAS_RESIDENT24)
+        // This optional transition computes exactly the B3/S23 truth table and
+        // AVX512 pair ordering. Ineligible rules/CPUs keep their original route.
+        const char*setting=std::getenv("GOLX_GPU_RESIDENT24");
+        const int level=setting?std::atoi(setting):0;
+        const int r_size=level>0 && !r24failed && use_avx512 && rule.kind==RuleKind::B3S23
+            ? (level==1?96:std::clamp(level,8,192)):0;
+        size_t r_count=0;
+#endif
         while (true) {
             const size_t start = next_item.fetch_add(kBatch, std::memory_order_relaxed);
             if (start >= total) break;
@@ -7025,9 +7168,20 @@ struct WorkerContext {
                         const uint64_t* src_prev = (nrows > 0) ? (src_cur + static_cast<size_t>(nrows) * 4u) : nullptr;
                         if (use_tile24) {
 #if defined(__GNUC__) || defined(__clang__)
+#ifdef GOLX_HAS_RESIDENT24
+                            if(r_size && !r24failed) {
+                                if(r_count==r24jobs.size()) r24jobs.emplace_back();
+                                auto&j=r24jobs[r_count++];j.fresh=true;
+                                j.g.load_256x256(src_cur,src_prev,h.min_y,h.max_y,h.gen,soup_idx);
+                                attach_gpu_peeled_gliders_24(j.g,view,h);
+                                if(r_count==size_t(r_size)){drain_resident24(r_count,r_size);r_count=0;}
+                            } else
+#endif
+                            {
                             stage_b_grid24.load_256x256(src_cur, src_prev, h.min_y, h.max_y, h.gen, soup_idx);
                             attach_gpu_peeled_gliders_24(stage_b_grid24, view, h);
                             run_stage_b_grid24();
+                            }
 #endif
                         } else {
                             int slot = find_free_stage_b_slot();
@@ -7072,6 +7226,9 @@ struct WorkerContext {
                 }
             }
         }
+#if defined(GOLX_HAS_RESIDENT24)
+        if(r_count)drain_resident24(r_count,r_size);
+#endif
         if (use_tile24) {
             drain_stage_b_pool24(true);
         } else {

@@ -33,6 +33,7 @@
 #include "golx/core/bit_sim.hpp"
 #include "golx/cuda/gpu_rule_plan.hpp"
 #include "golx/cuda/gun_cuda.hpp"
+#include "gun_checkpoint_negatives.hpp"
 #include "golx/cuda/soup_cuda.hpp"
 
 namespace golx {
@@ -1949,6 +1950,13 @@ GunResult run_gun_search(const GunConfig& cfg,
     std::vector<GunRecord> all_verified;
     std::unordered_set<std::string> seen_apgcodes;
     bool stopped_early = false;
+    // All verify calls that mutate this cache are joined before the next verify;
+    // only screening of a different chunk can run concurrently. Never shares
+    // state across searches/rules or deadline-/solution-limited jobs.
+    detail::GunCheckpointNegatives<> checkpoint_negatives;
+    const bool use_checkpoint_negatives = cfg.mode==GunMode::Reaction &&
+        cfg.max_time_sec<=0 && cfg.max_solutions==0 && cfg.max_gen>=64 && cfg.max_period>=64 &&
+        []{const char* v=std::getenv("GOLX_GUN_REACTION_CP_MEMO");return v&&std::string_view(v)=="1";}();
     bool any_gpu_ran = false;
     bool any_cpu_ran = false;
 
@@ -2000,7 +2008,7 @@ GunResult run_gun_search(const GunConfig& cfg,
         const bool use_wide=use_fixed_batch && [] {const char* e=std::getenv("GOLX_GPU_FIXED_WIDE");return e&&std::string_view(e)=="1";}();
         const int fixed_bound=use_wide?248:120;
         const int original_device=use_fixed_batch ? cuda::gun_probe_device() : -1;
-        auto verify = [&](const Indices& hits, bool gpu,
+        auto verify_original = [&](const Indices& hits, bool gpu,
                           const std::vector<cuda::CudaGunCheckpoint>& state) {
             if (hits.empty()) return;
             if (gpu && use_fixed_batch && hits.size()>=8 && original_device>=0 &&
@@ -2093,6 +2101,26 @@ GunResult run_gun_search(const GunConfig& cfg,
             if (stop.load(std::memory_order_relaxed)) stopped_early = true;
         };
 
+        auto verify = [&](const Indices& hits,bool gpu,const std::vector<cuda::CudaGunCheckpoint>& cp) {
+            if(!use_checkpoint_negatives || !gpu || cp.size()!=hits.size()){
+                verify_original(hits,gpu,cp);return;
+            }
+            auto pop=[&](uint64_t index){
+                Rows storage;const auto& in=load_rows(index,storage);uint32_t n=0;
+                for(uint64_t v:in)n+=static_cast<uint32_t>(std::popcount(v));
+                return n;
+            };
+            auto run=[&](const Indices& ids,const std::vector<cuda::CudaGunCheckpoint>& states){
+                const size_t old=chunk_recs.size();
+                verify_original(ids,true,states);
+                std::vector<uint64_t> yes;
+                for(size_t j=old;j<chunk_recs.size();j++)yes.push_back(chunk_recs[j].source_index);
+                return std::pair{!stopped_early,std::move(yes)};
+            };
+            // The existing reaction path builds its first exact checkpoint at
+            // generation 64. Invalid/unsupported states still verify individually.
+            detail::verify_checkpoint_groups(hits,cp,64,checkpoint_negatives,pop,run);
+        };
         bool gpu = try_gpu;
         size_t screened = 0;
         if (gpu) {
