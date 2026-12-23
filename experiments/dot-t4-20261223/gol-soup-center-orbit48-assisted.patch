@@ -1,0 +1,333 @@
+diff --git a/src/engines/center_orbit_tile48.hpp b/src/engines/center_orbit_tile48.hpp
+new file mode 100644
+index 0000000..0cf6c79
+--- /dev/null
++++ b/src/engines/center_orbit_tile48.hpp
+@@ -0,0 +1,97 @@
++// Eight exact generations of a 48x48 core in a 64x64 input cone, eight independent lanes.
++// Applies only to a truth-table-certified Life rule with a centre-only 2i/4q toggle.
++#pragma once
++#include <cstdint>
++#include <immintrin.h>
++#include "../rules/isotropic.hpp"
++namespace golx::detail {
++inline bool center_orbit_toggle(const OrbitTable* o) {
++    return o && o->life_patch && o->two_i.birth==0 && o->four_q.birth==0 &&
++           o->two_i.flip==-1 && o->four_q.flip==-1;
++}
++#if defined(__GNUC__) || defined(__clang__)
++#define GOLX_OR48 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))
++struct Or48Row {__m512i c,w,e,sum,carry;};
++GOLX_OR48 inline Or48Row or48_row(__m512i c) {
++    const auto w=_mm512_slli_epi64(c,1),e=_mm512_srli_epi64(c,1);
++    return {c,w,e,_mm512_ternarylogic_epi64(w,c,e,0x96),_mm512_ternarylogic_epi64(w,c,e,0xe8)};
++}
++GOLX_OR48 inline __m512i or48_step(Or48Row n,Or48Row c,Or48Row s) {
++    const auto b0=_mm512_ternarylogic_epi64(n.sum,c.sum,s.sum,0x96);
++    const auto ca=_mm512_ternarylogic_epi64(n.sum,c.sum,s.sum,0xe8);
++    const auto sb=_mm512_ternarylogic_epi64(n.carry,c.carry,s.carry,0x96);
++    const auto cb=_mm512_ternarylogic_epi64(n.carry,c.carry,s.carry,0xe8);
++    const auto eq1=_mm512_ternarylogic_epi64(cb,sb,ca,0x06);
++    const auto eq2=_mm512_ternarylogic_epi64(cb,sb,ca,0x18);
++    const auto life=_mm512_ternarylogic_epi64(b0,eq1,_mm512_and_si512(eq2,c.c),0xca);
++    const auto v=_mm512_xor_si512(n.c,s.c),h=_mm512_xor_si512(c.w,c.e);
++    const auto cross=_mm512_xor_si512(n.c,c.e);
++    const auto corners=_mm512_or_si512(_mm512_or_si512(n.w,n.e),_mm512_or_si512(s.w,s.e));
++    const auto i2=_mm512_andnot_si512(_mm512_ternarylogic_epi64(v,h,corners,0xfe),cross);
++    const auto ep=_mm512_xor_si512(n.e,s.e),wp=_mm512_xor_si512(n.w,s.w);
++    const auto diag=_mm512_xor_si512(n.e,n.w),orient=_mm512_xor_si512(n.w,cross);
++    const auto q4=_mm512_andnot_si512(orient,_mm512_and_si512(_mm512_ternarylogic_epi64(v,h,diag,0x80),_mm512_and_si512(wp,ep)));
++    return _mm512_xor_si512(life,_mm512_and_si512(c.c,_mm512_or_si512(i2,q4)));
++}
++// No VPOPCNTDQ requirement on Skylake/Cascade Lake server CPUs.
++GOLX_OR48 inline __m512i or48_pop(__m512i x) {
++    const auto lut=_mm512_broadcast_i32x4(_mm_setr_epi8(0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4));
++    const auto lo=_mm512_set1_epi8(15);
++    const auto bytes=_mm512_add_epi8(_mm512_shuffle_epi8(lut,_mm512_and_si512(x,lo)),
++                    _mm512_shuffle_epi8(lut,_mm512_and_si512(_mm512_srli_epi16(x,4),lo)));
++    return _mm512_sad_epu8(bytes,_mm512_setzero_si512());
++}
++template<class Out>
++GOLX_OR48 inline void center_orbit_tile48(const uint64_t* input,const uint64_t* previous,
++                                        const uint8_t* has_previous,int count,Out& out) {
++    // At step k only rows k..63-k influence the final core; no padding is needed.
++    // OR of all differences to a fixed parity reference equals OR of successive
++    // differences along that parity's chain, per cell. The ping-pong old value
++    // therefore also supplies the exact diff, with no independent history scan.
++    alignas(64) __m512i even[64],odd[64]{},diff[48]{};
++    int top=64,bottom=-1;
++    const auto mask=_mm512_set1_epi64(0xffffffffffffull);
++    for(int y=0;y<64;++y) {
++        even[y]=_mm512_loadu_si512(input+y*8);
++        if(_mm512_test_epi64_mask(even[y],even[y])){if(y<top)top=y;bottom=y;}
++    }
++    // Life and both corrections have a quiescent zero background. In generation k
++    // no nonzero row can lie outside [top-k,bottom+k]. Missing g=1 output must
++    // still be compared to the independently supplied odd predecessor.
++    for(int y=0;y<48;++y) {
++        const auto r=_mm512_slli_epi64(_mm512_loadu_si512(previous+y*8),8);
++        if(y+8>=top-1 && y+8<=bottom+1)odd[y+8]=r;
++        else diff[y]=r;
++    }
++    for(int k=1;k<=8;++k) {
++        auto* src=(k&1)?even:odd;auto* dst=(k&1)?odd:even;
++        const int lo=(top-k)>k?(top-k):k;
++        const int hi=(bottom+k)<(63-k)?(bottom+k):(63-k);
++        if(lo>hi)continue;
++        Or48Row n=or48_row(src[lo-1]),c=or48_row(src[lo]);
++        for(int y=lo;y<=hi;++y) {
++            const auto s=or48_row(src[y+1]);const auto x=or48_step(n,c,s);
++            if(y>=8 && y<56) diff[y-8]=_mm512_ternarylogic_epi64(diff[y-8],x,dst[y],0xf6);
++            dst[y]=x;n=c;c=s;
++        }
++    }
++    __m512i D[3]{},V[3]{},pc{};
++    for(int y=0;y<48;++y) {
++        const auto a=_mm512_and_si512(_mm512_srli_epi64(odd[y+8],8),mask);
++        const auto b=_mm512_and_si512(_mm512_srli_epi64(even[y+8],8),mask);
++        _mm512_storeu_si512(out.v7+y*8,a);_mm512_storeu_si512(out.v8+y*8,b);
++        const auto d=_mm512_and_si512(_mm512_srli_epi64(diff[y],8),mask);
++        const int z=y<8?0:y<40?1:2;
++        D[z]=_mm512_or_si512(D[z],d);V[z]=_mm512_ternarylogic_epi64(V[z],a,b,0xfe);
++        pc=_mm512_add_epi64(pc,or48_pop(b));
++    }
++    _mm512_storeu_si512(out.diff_all,_mm512_ternarylogic_epi64(D[0],D[1],D[2],0xfe));
++    _mm512_storeu_si512(out.diff_n,D[0]);_mm512_storeu_si512(out.diff_s,D[2]);
++    _mm512_storeu_si512(out.v8_all,_mm512_ternarylogic_epi64(V[0],V[1],V[2],0xfe));
++    _mm512_storeu_si512(out.v8_n,V[0]);_mm512_storeu_si512(out.v8_s,V[2]);
++    alignas(64) uint64_t p[8];_mm512_store_si512(p,pc);
++    for(int j=0;j<count;++j){out.new_pop[j]=uint32_t(p[j]);if(!has_previous[j])out.diff_all[j]|=1;}
++}
++#undef GOLX_OR48
++#endif
++} // namespace golx::detail
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index 42bb266..9addd61 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -2,6 +2,8 @@
+ #include "golx/progress.hpp"
+ #include "golx/engines/soup_engine.hpp"
+ #include "packed_soup_components.hpp"
++#include "center_orbit_tile48.hpp"
++#include <cstdlib>
+ #if defined(GOLX_HAS_RESIDENT24)
+ #include "../cuda/resident24/wire24.hpp"
+ #include <cstdio>
+@@ -1238,6 +1240,11 @@ void eval_tile48_8gen_generic(const CompiledRule& compiled,
+                               Tile48BatchOut& out) {
+ #if defined(__GNUC__) || defined(__clang__)
+     if constexpr (NLanes == 8) {
++        if (!is_b3s23 && cpu.avx512f && cpu.avx512bw && cpu.avx512dq && cpu.avx512vl &&
++            detail::center_orbit_toggle(compiled.orbit_table())) {
++            static const bool optin=[](){const char* e=std::getenv("GOLX_EXPERIMENTAL_OR48");return e && *e=='1';}();
++            if(optin){detail::center_orbit_tile48(in_c,in_r1,has_r1,count,out);return;}
++        }
+         if (cpu.avx512f && cpu.avx512bw && cpu.avx512dq && cpu.avx512vl && cpu.avx512vpopcntdq) {
+             if (is_b3s23) {
+                 b3s23_eval_tile48_8gen_avx512(in_c, in_r1, has_r1, count, out);
+diff --git a/tests/orbit48/README.md b/tests/orbit48/README.md
+new file mode 100644
+index 0000000..95ceaee
+--- /dev/null
++++ b/tests/orbit48/README.md
+@@ -0,0 +1,9 @@
++# Experimental exact centre-orbit eight-generation sparse CPU cone
++
++Enable with `GOLX_EXPERIMENTAL_OR48=1`; the default is unchanged. Only AVX512F/BW/DQ/VL hosts and rule plans certified over all 512 cases to match Life with centre-only 2i and 4q flips can use this path. No VPOPCNTDQ is needed. The preceding stage, tile membership and ordering, both parity planes, all changed-direction masks, population history, and control check schedule are unchanged.
++
++The first generation requires one row of halo, shrinking from eight at input to zero after generation eight. A k-step propagation bound from the joint nonempty input row band can narrow the cone further. Both parities are compared against their supplied native references: OR of changes to that reference equals OR of changes between successive states of the same parity. The 2i/4q correction is independently checked against the full rule LUT, including birth and survival. The native C++ sample can validate each output row/mask and both old phase modes.
++
++* `python tests/orbit48/check.py BUILD /tmp/or48-cones`: direct 512 neighbourhood checks and 280 synthetic tile batches across counts 1..8, and both original CPU diff paths. Timing is for these cones only.
++* `python tests/orbit48/handoff.py TREE BUILD OUT SAMPLE.gz`: independent T4-produced G2 64/128/256/512 stage views, per-soup and aggregate census, alternating original/enabled, one/two workers with/without the VPOPCNT path. SAMPLE is an external opt-in validation artifact, not built-in data. Does not time CUDA.
++* Full production tests must compare otherwise identical baseline/enabled executions in fresh Colab processes, with original benchmark arguments and normal startup time. Keep disabled unless the full result supports adoption.
+diff --git a/tests/orbit48/check.cpp b/tests/orbit48/check.cpp
+new file mode 100644
+index 0000000..373b38b
+--- /dev/null
++++ b/tests/orbit48/check.cpp
+@@ -0,0 +1,75 @@
++// Deliberately use the authoritative pre-existing wave entry point as oracle.
++// Links to the normal golx static library for shared baseline rule code.
++#include "../../src/engines/soup_engine.cpp"
++#include <random>
++#include <cstdio>
++#include <cstdlib>
++#include <chrono>
++using namespace golx;
++
++struct Inputs {alignas(64) uint64_t core[64*8],old[48*8];std::array<uint8_t,8> has;int lanes;};
++static bool same(const Tile48BatchOut&a,const Tile48BatchOut&b,int n) {
++    for(int j=0;j<n;++j){
++        if(a.diff_all[j]!=b.diff_all[j]||a.diff_n[j]!=b.diff_n[j]||a.diff_s[j]!=b.diff_s[j]||
++           a.v8_all[j]!=b.v8_all[j]||a.v8_n[j]!=b.v8_n[j]||a.v8_s[j]!=b.v8_s[j]||a.new_pop[j]!=b.new_pop[j])return false;
++        for(int y=0;y<48;++y)if(a.v7[8*y+j]!=b.v7[8*y+j]||a.v8[8*y+j]!=b.v8[8*y+j])return false;
++    }
++    return true;
++}
++__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))
++static bool all_truth_rows(const RuleSpec& spec) {
++    for(unsigned base=0;base<512;base+=8) {
++        alignas(64) uint64_t rr[3][8]{},got[8];
++        // LUT fields SE,S,SW,E,W,NE,N,NW,centre, at output x=1.
++        const int yy[9]={2,2,2,1,1,0,0,0,1},xx[9]={2,1,0,2,0,2,1,0,1};
++        for(unsigned l=0;l<8;++l)for(int b=0;b<9;++b)rr[yy[b]][l]|=uint64_t(((base+l)>>b)&1u)<<xx[b];
++        const auto r=detail::or48_step(detail::or48_row(_mm512_load_si512(rr[0])),detail::or48_row(_mm512_load_si512(rr[1])),detail::or48_row(_mm512_load_si512(rr[2])));
++        _mm512_store_si512(got,r);for(unsigned l=0;l<8;++l)if(((got[l]>>1)&1)!=spec.lut[base+l])return false;
++    }
++    return true;
++}
++int main(){
++  auto cpu=detect_cpu_features();if(!(cpu.avx512f&&cpu.avx512vl&&cpu.avx512bw&&cpu.avx512dq))return 77;
++  CompiledRule cr(parse_rule("B3/S2-i34q"),cpu);if(!detail::center_orbit_toggle(cr.orbit_table())||!all_truth_rows(cr.spec()))return 10;
++  std::mt19937_64 rng(873012);constexpr int N=280;std::vector<Inputs> in(N);
++  for(int i=0;i<N;++i){
++    Inputs& x=in[i];x.lanes=1+i%8;int regime=i%7;
++    for(auto& z:x.has)z=uint8_t(rng()&1);
++    for(int y=0;y<64;++y)for(int l=0;l<8;++l){
++       uint64_t v=rng();
++       if(regime==0)v=0;
++       if(regime==1)v&=rng()&rng();
++       if(regime==2)v&=rng()&rng()&rng()&rng()&rng();
++       if(regime==3 && y!=0 && y!=63)v&=0xc000000000000003ull;
++       if(regime==4 && (y<18||y>37))v=0;
++       if(regime==5)v=(((y+l)%8)==0)?(1ull<<(rng()&63)):0;
++       x.core[y*8+l]=l<x.lanes?v:0;
++    }
++    for(int y=0;y<48;++y)for(int l=0;l<8;++l)
++       x.old[8*y+l]=(regime<3?(rng()&kMask48):((x.core[(8+y)*8+l]>>8)&kMask48));
++  }
++  if(std::getenv("GOLX_EXPERIMENTAL_OR48"))return 11;
++  Tile48BatchOut a{},b{};
++  for(const Inputs& x:in){
++    for(int f=0;f<2;++f){
++       auto c=cpu;if(f)c.avx512vpopcntdq=false;
++       eval_tile48_8gen_generic<8>(cr,c,false,x.core,x.old,x.has.data(),x.lanes,a);
++       detail::center_orbit_tile48(x.core,x.old,x.has.data(),x.lanes,b);
++       if(!same(a,b,x.lanes)){std::fprintf(stderr,"CPU mode %d mismatch index %td\n",f,&x-in.data());return 1;}
++    }
++  }
++  std::printf("%d causal cones including both CPU diff dispatch paths; random, blank, sparse, rim, P2 contracts all exact.\n",N);
++  for(int v=0;v<2;++v){
++    double t[2]{};auto c=cpu;if(v)c.avx512vpopcntdq=false;
++    for(int round=0;round<6;++round)for(int z=0;z<2;++z){
++       const int which=z^(round&1);const auto t0=std::chrono::steady_clock::now();uint64_t hash=0;
++       for(int k=0;k<4;++k)for(const auto& x:in){
++         if(which)detail::center_orbit_tile48(x.core,x.old,x.has.data(),x.lanes,b);
++         else eval_tile48_8gen_generic<8>(cr,c,false,x.core,x.old,x.has.data(),x.lanes,b);
++         hash^=b.diff_all[k]+b.new_pop[0];}
++       asm volatile("" : "+r"(hash)::"memory");
++       if(round)t[which]+=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
++    }
++    std::printf("vpop=%d reference %.6f opt %.6f ratio %.4f (synthetic tile cones only)\n",int(c.avx512vpopcntdq),t[0],t[1],t[0]/t[1]);
++  }
++}
+diff --git a/tests/orbit48/check.py b/tests/orbit48/check.py
+new file mode 100644
+index 0000000..55a3098
+--- /dev/null
++++ b/tests/orbit48/check.py
+@@ -0,0 +1,12 @@
++"""Build independent 8-generation cone comparison with the repository's original compiled rule implementation."""
++from pathlib import Path
++import os,re,shlex,subprocess,sys
++tr=Path(__file__).resolve().parents[2];b=Path(sys.argv[1]).resolve();exe=Path(sys.argv[2]).resolve()
++cfg=(b/'CMakeFiles/golx_lib.dir/flags.make').read_text()
++flags=sum((shlex.split(m[1]) if (m:=re.search('^'+k+r' = ?(.*)$',cfg,re.M)) else [] for k in ('CXX_DEFINES','CXX_INCLUDES','CXX_FLAGS')),[])
++flags=['-I'+str(tr/'include'),*flags]
++l=[x for x in shlex.split((b/'CMakeFiles/golx.dir/link.txt').read_text()) if not x.startswith('-Wl,--dependency-file=')]
++ix=next(i for i,x in enumerate(l) if 'src/cli/main.cpp.o' in x)
++l[ix:ix+1]=[*flags,str(tr/'tests/orbit48/check.cpp')];l[l.index('-o')+1]=str(exe)
++subprocess.run(l,cwd=b,check=True)
++e=dict(os.environ);e.pop('GOLX_EXPERIMENTAL_OR48',None);subprocess.run([exe],env=e,check=True)
+diff --git a/tests/orbit48/handoff.cpp b/tests/orbit48/handoff.cpp
+new file mode 100644
+index 0000000..ca138eb
+--- /dev/null
++++ b/tests/orbit48/handoff.cpp
+@@ -0,0 +1,50 @@
++// No GPU code or timing here. Replays the original multi-stage output-view API on
++// independent T4-produced sampled G2 handoffs; several contain one, not two, phases.
++#include "golx/cuda/soup_cuda.hpp"
++#include "golx/engines/soup_engine.hpp"
++#include <algorithm>
++#include <bit>
++#include <cstdint>
++#include <cstdlib>
++#include <cstdio>
++#include <fstream>
++#include <iostream>
++#include <vector>
++#include <cstring>
++#include <stdexcept>
++namespace golx::cuda {
++using H=GpuSoupCompactHeader;
++static std::vector<H> head[4];static std::vector<uint64_t> payload[4];
++static std::vector<GpuExportedShip> ship;
++bool is_cuda_available(){return true;}
++bool eval_soups_stage_a_cuda_baseline(const std::array<uint8_t,512>&,const std::vector<SoupSeed>&,int,std::vector<CudaSoupOutcome>&){return false;}
++bool screen_ash_periods_cuda(const GpuRulePlan&,int,const std::vector<const Pattern2D*>&,std::vector<uint8_t>&){return false;}
++bool eval_soups_pipeline_view_cuda(const GpuRulePlan&,const GpuSoupBatchConfig&,const GpuSoupViewCallback& cb,const GpuSoupHostSeedFn&){
++ GpuSoupChunkView v{};
++ v.n_a_items=head[0].size();v.a_headers=head[0].data();v.a_payload=payload[0].data();
++ v.n_b_items=head[1].size();v.b_headers=head[1].data();v.b_payload=payload[1].data();
++ v.n_b2_items=head[2].size();v.b2_headers=head[2].data();v.b2_payload=payload[2].data();
++ v.n_b3_items=head[3].size();v.b3_headers=head[3].data();v.b3_payload=payload[3].data();
++ v.n_peeled_ships=ship.size();v.peeled_ships=ship.data();cb(v);return true;
++}
++void load(const char* path) {
++ std::ifstream f(path,std::ios::binary);auto get=[&](void* b,size_t n){if(n&&!f.read((char*)b,n))throw std::runtime_error("truncated record");};
++ char magic[8];get(magic,8);if(std::memcmp(magic,"GLG2H001",8))throw std::runtime_error("wrong file");
++ while(f.peek()!=std::char_traits<char>::eof()){
++  int32_t a[9];get(a,sizeof(a));auto[idx,W,flags,gen,y0,y1,n,np,ps]=a;
++  if(idx<0||idx>=50000||(W!=1&&W!=2&&W!=4&&W!=8)||n<0||n>W*64||n!=std::max(0,y1-y0+1)||(n&&(y0<0||y1>=W*64))||(np!=1&&np!=2)||ps<0||ps>4096)throw std::runtime_error("bad header");
++  const int slot=std::countr_zero((unsigned)W);auto& vec=payload[slot];
++  H h{};h.local_idx=idx;h.flags=flags;h.gen=gen;h.min_y=y0;h.max_y=y1;h.payload_off=vec.size()/W;h.peeled_off=ship.size();h.peeled_cnt=ps;
++  const size_t off=vec.size(),add=size_t(n)*W*np;vec.resize(off+add);if(add)get(vec.data()+off,add*8);
++  for(int k=0;k<ps;++k){int32_t t[7];get(t,sizeof t);GpuExportedShip q{};q.x0=t[0];q.y0=t[1];q.dx=t[2];q.dy=t[3];q.period=t[4];q.ship_class=t[5];q.gen_peeled=t[6];ship.push_back(q);}
++  head[slot].push_back(h);
++ }
++}
++}
++int main(int argc,char**argv){
++ using namespace golx;if(argc<2)return 2;cuda::load(argv[1]);const auto spec=parse_rule("B3/S2-i34q");auto features=detect_cpu_features();if(std::getenv("GOLX_REPLAY_NO_VPOPCNT"))features.avx512vpopcntdq=false;CompiledRule cr(spec,features);
++ SoupConfig cfg;cfg.soups=50000;cfg.max_gen=25000;cfg.threads=argc>2?std::atoi(argv[2]):1;cfg.seed="gpubench_tlife_";cfg.use_gpu=true;cfg.sample_count=50000;
++ auto r=run_soup_search(cfg,spec,cr);std::fprintf(stderr,"Captured CPU replay only %.7fs / %llu objects\n",r.elapsed_sec,(unsigned long long)r.total_objects);
++ for(auto&[code,n]:r.census)std::cout<<"census "<<code<<" "<<n<<"\n";
++ for(auto&[idx,counts]:r.sample_censuses)for(auto&[code,n]:counts)std::cout<<"sample "<<idx<<" "<<code<<" "<<n<<"\n";
++}
+diff --git a/tests/orbit48/handoff.py b/tests/orbit48/handoff.py
+new file mode 100644
+index 0000000..44afe38
+--- /dev/null
++++ b/tests/orbit48/handoff.py
+@@ -0,0 +1,29 @@
++"""Offline multi-stage actual-hand-off replay and per-record parity. Not a full T4 benchmark.
++usage: python handoff.py TREE BUILD OUT INPUT.gz
++"""
++from pathlib import Path
++import os,subprocess,re,shlex,gzip,sys,statistics,hashlib
++tree,b,out,inp=map(lambda s:Path(s).resolve(),sys.argv[1:5])
++out.mkdir(exist_ok=True,parents=True);f=out/'g2.bin';raw=inp.read_bytes();f.write_bytes(gzip.decompress(raw) if raw[:2]==b'\x1f\x8b' else raw)
++flags=(b/'CMakeFiles/golx_lib.dir/flags.make').read_text()
++cfg=['-I'+str(tree/'include'),*sum((shlex.split(m[1]) if(m:=re.search('^'+k+r' = ?(.*)$',flags,re.M)) else [] for k in ('CXX_DEFINES','CXX_INCLUDES','CXX_FLAGS')),[])]
++link=[v for v in shlex.split((b/'CMakeFiles/golx.dir/link.txt').read_text()) if not v.startswith('-Wl,--dependency-file=')]
++for n,src in zip(('host','replay'),(tree/'src/engines/soup_engine.cpp',tree/'tests/orbit48/handoff.cpp')):
++ subprocess.run([link[0],*cfg,'-DGOLX_HAS_CUDA=1','-I'+str(tree/'src/engines'),'-c',src,'-o',out/(n+'.o')],cwd=b,check=True)
++i=next(i for i,x in enumerate(link) if 'src/cli/main.cpp.o' in x);link[i:i+1]=[str(out/'host.o'),str(out/'replay.o')];exe=out/'replay';link[link.index('-o')+1]=str(exe);subprocess.run(link,cwd=b,check=True)
++if '--compile-only' in sys.argv:sys.exit(0)
++for threads in (1,2):
++ for no_v in (False,True):
++  ref=None;times=[[],[]]
++  for r in range(6):
++   for w in (r&1,1-(r&1)):
++    env=dict(os.environ,GOLX_EXPERIMENTAL_OR48=str(w))
++    if no_v:env['GOLX_REPLAY_NO_VPOPCNT']='1'
++    else:env.pop('GOLX_REPLAY_NO_VPOPCNT',None)
++    res=subprocess.run([exe,f,str(threads)],text=True,capture_output=True,env=env,check=True)
++    data=sorted(res.stdout.splitlines())
++    if ref is None:ref=data
++    assert ref==data,(r,w,no_v)
++    if r:times[w].append(float(re.search(r'only ([0-9.]+)s',res.stderr)[1]))
++  med=[statistics.median(x) for x in times]
++  print('actual handoffs CPU-only replay: threads',threads,'no_vpop',no_v,'origin/current medians',med,'ratio',med[0]/med[1],'records+codes',len(ref),'digest',hashlib.sha256('\n'.join(ref).encode()).hexdigest(),flush=True)
