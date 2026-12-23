@@ -36,6 +36,9 @@ void prepare_gun_reaction_stream();
 // predicate over the requested generations, never absence of all guns.
 struct alignas(16) CudaFixedGunCore { uint32_t rows[128][4]{}; };
 struct alignas(16) CudaWideFixedGunCore { uint32_t rows[256][8]{}; };
+// Raw fixed-box classification: 0 = absent, 1 = possible recurrence,
+// 2 = two-cell border reached before any such recurrence. Search settings
+// never change this observable first-edge status.
 bool possible_wide_gun_core_cuda(const GpuRulePlan&, const std::vector<CudaWideFixedGunCore>&,
                                  int min_period,int max_period,std::vector<uint8_t>& status);
 int gun_probe_device();

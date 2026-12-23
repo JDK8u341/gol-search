@@ -13,6 +13,9 @@
 
 #include "golx/cuda/soup_cuda.hpp"
 #include "gpu_kernels_common.cuh"
+#include "gun_witness_cone.hpp"
+#include "gun_wide_absence.hpp"
+#include <cstdlib>
 
 namespace golx::cuda {
 namespace {
@@ -1112,7 +1115,7 @@ __global__ void fixed_probe_kernel(const detail::DeviceRulePlan* plan,
 // Only promoted cores that were too wide or touched the 128-square border
 // use this second tier. The 2-cell guard makes every returned negative
 // independent of the dead padding outside this square.
-template<GpuRuleTier Tier>
+template<GpuRuleTier Tier,bool Witness=false>
 __global__ void wide_fixed_probe_kernel(const detail::DeviceRulePlan* plan,
                                         const CudaWideFixedGunCore* seeds,int lo,int hi,uint8_t* status) {
     __shared__ uint32_t plane[2][260][9]; // odd stride avoids row bank aliasing
@@ -1120,6 +1123,14 @@ __global__ void wide_fixed_probe_kernel(const detail::DeviceRulePlan* plan,
     const int y=threadIdx.x, lane=y&31, warp=y>>5, id=blockIdx.x;
     if(y<8) for (int p=0;p<2;++p)
         plane[p][0][y]=plane[p][1][y]=plane[p][258][y]=plane[p][259][y]=0u;
+    __shared__ detail::GunErrorRow error_rows[2][258];
+    bool uncertain=false;
+    if constexpr(Witness){
+        for(int ph=0;ph<2;ph++){
+            error_rows[ph][y+1]=detail::GunErrorRow::empty();
+            if(y==0)error_rows[ph][0]=error_rows[ph][257]=detail::GunErrorRow::empty();
+        }
+    }
     uint32_t core[8],cur[8],mask[8],cols[8],seedpop=0;
     #pragma unroll
     for(int w=0;w<8;++w) {cur[w]=core[w]=seeds[id].rows[y][w];plane[0][y+2][w]=core[w];seedpop|=core[w];}
@@ -1150,6 +1161,35 @@ __global__ void wide_fixed_probe_kernel(const detail::DeviceRulePlan* plan,
         uint32_t f=0;
         #pragma unroll
         for(int k=0;k<8;++k)f|=flags[p][k];
+        if constexpr(Witness){
+            if(uncertain || (f&4u)) {
+                uncertain=true;
+                auto row=detail::GunErrorRow::grow(error_rows[p^1][y],error_rows[p^1][y+1],error_rows[p^1][y+2],256);
+                // The nominal two-cell rim is conservative; the inner guard
+                // also covers original edge-contact conventions exactly.
+                if(y<2 || y>=254){
+                    #pragma unroll
+                    for(int w=0;w<8;w++)if(z[w])
+                        row.include(32*w+__ffs(z[w])-1,32*w+31-__clz(z[w]));
+                }else{
+                    if(z[0]&3u)row.include(0,1);
+                    if(z[7]&0xc0000000u)row.include(254,255);
+                }
+                error_rows[p][y+1]=row;
+                bool mismatch=false;
+                #pragma unroll
+                for(int w=0;w<8;w++){
+                    const uint32_t bits=(z[w]^core[w])&mask[w];
+                    if(bits && row.has_exact_difference(32*w+__ffs(bits)-1,32*w+31-__clz(bits)))mismatch=true;
+                }
+                // A certified interior mismatch rules out *only this phase*.
+                // If any allowed phase could match, including an unknown
+                // outside population, keep the original native fallback.
+                const int safe=__syncthreads_or(mismatch);
+                if(t>=lo && !safe){if(!y)status[id]=2;return;}
+                continue;
+            }
+        }
         if((f&4u)||(t>=lo&&(f&3u)==2u)){if(!y)status[id]=(f&4u)?2u:1u;return;}
         if(!(f&8u))break;
     }
@@ -1508,7 +1548,7 @@ int gun_probe_device() {
 
 template<typename Core>
 static bool dispatch_fixed_core(const GpuRulePlan& plan,const std::vector<Core>& cores,
-                            int min_p,int max_p,std::vector<uint8_t>& result) {
+                            int min_p,int max_p,std::vector<uint8_t>& result, bool prove_beyond_border=false) {
     result.clear();
     if (min_p<1 || max_p<min_p || max_p>1024 || (plan.lut_words[0]&1u)) return false;
     const auto dp=detail::make_device_plan(plan);
@@ -1540,7 +1580,11 @@ static bool dispatch_fixed_core(const GpuRulePlan& plan,const std::vector<Core>&
             if(dp.tier==GpuRuleTier::B3S23Fast)fixed_probe_kernel<GpuRuleTier::B3S23Fast><<<n,128,0,ws.stream>>>(dplan,din,min_p,max_p,ws.d_hit_flags);
             else fixed_probe_kernel<GpuRuleTier::IntPatch><<<n,128,0,ws.stream>>>(dplan,din,min_p,max_p,ws.d_hit_flags);
         } else {
-            if(dp.tier==GpuRuleTier::B3S23Fast)wide_fixed_probe_kernel<GpuRuleTier::B3S23Fast><<<n,256,0,ws.stream>>>(dplan,din,min_p,max_p,ws.d_hit_flags);
+            if(dp.tier==GpuRuleTier::B3S23Fast) {
+                if(prove_beyond_border)
+                    wide_fixed_probe_kernel<GpuRuleTier::B3S23Fast,true><<<n,256,0,ws.stream>>>(dplan,din,min_p,max_p,ws.d_hit_flags);
+                else wide_fixed_probe_kernel<GpuRuleTier::B3S23Fast><<<n,256,0,ws.stream>>>(dplan,din,min_p,max_p,ws.d_hit_flags);
+            }
             else wide_fixed_probe_kernel<GpuRuleTier::IntPatch><<<n,256,0,ws.stream>>>(dplan,din,min_p,max_p,ws.d_hit_flags);
         }
         if(cudaGetLastError()!=cudaSuccess || cudaMemcpyAsync(result.data()+off,ws.d_hit_flags,n,cudaMemcpyDeviceToHost,ws.stream)!=cudaSuccess ||
@@ -1554,6 +1598,17 @@ bool possible_gun_core_cuda(const GpuRulePlan& p,const std::vector<CudaFixedGunC
 }
 bool possible_wide_gun_core_cuda(const GpuRulePlan& p,const std::vector<CudaWideFixedGunCore>& c,int lo,int hi,std::vector<uint8_t>& o) {
     return dispatch_fixed_core(p,c,lo,hi,o);
+}
+
+bool detail::certified_wide_gun_absence_cuda(const GpuRulePlan& p,const std::vector<CudaWideFixedGunCore>& c,
+                                            int lo,int hi,std::vector<uint8_t>& absent) {
+    absent.clear();
+    if(p.tier!=GpuRuleTier::B3S23Fast || !dispatch_fixed_core(p,c,lo,hi,absent,true)) {
+        absent.clear();return false;
+    }
+    // Never expose a strengthened proof as a changed raw first-edge status.
+    for (auto& v:absent) v=static_cast<uint8_t>(v==0);
+    return true;
 }
 
 bool screen_guns_soup_cuda(const GpuRulePlan& plan,

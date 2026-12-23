@@ -36,6 +36,7 @@
 #include "golx/cuda/gpu_rule_plan.hpp"
 #include "golx/cuda/gun_cuda.hpp"
 #include "gun_checkpoint_negatives.hpp"
+#include "../cuda/gun_wide_absence.hpp"
 #include "gun_stream_splice.hpp"
 #include "golx/cuda/soup_cuda.hpp"
 
@@ -2100,6 +2101,10 @@ GunResult run_gun_search(const GunConfig& cfg,
             gpu_plan.tier==cuda::GpuRuleTier::B3S23Fast &&
             [] { const char* e=std::getenv("GOLX_GPU_FIXED_PROBE");return e && std::string_view(e)=="1"; }();
         const bool use_wide=use_fixed_batch && [] {const char* e=std::getenv("GOLX_GPU_FIXED_WIDE");return e&&std::string_view(e)=="1";}();
+        const bool use_wide_absence=use_wide && [] {
+            const char* v=std::getenv("GOLX_GUN_WIDE_WITNESS");
+            return v && std::string_view(v)=="1";
+        }();
         const int fixed_bound=use_wide?248:120;
         const int original_device=use_fixed_batch ? cuda::gun_probe_device() : -1;
         auto verify_original = [&](const Indices& hits, bool gpu,
@@ -2161,8 +2166,14 @@ GunResult run_gun_search(const GunConfig& cfg,
                         for(auto i:wide_idxs) {
                             if(pack(*tasks[i].h.promise().query,wide.emplace_back(),256))valid.push_back(i);else wide.pop_back();
                         }
-                        if(!valid.empty() && cuda::possible_wide_gun_core_cuda(gpu_plan,wide,lo,hi,cert) && cert.size()==valid.size())
-                            for(size_t j=0;j<cert.size();++j) tasks[valid[j]].h.promise().skip=(cert[j]==0);
+                        if(!valid.empty()) {
+                            if(use_wide_absence) {
+                                if(cuda::detail::certified_wide_gun_absence_cuda(gpu_plan,wide,lo,hi,cert) && cert.size()==valid.size())
+                                    for(size_t j=0;j<cert.size();++j) tasks[valid[j]].h.promise().skip=cert[j]!=0;
+                            } else if(cuda::possible_wide_gun_core_cuda(gpu_plan,wide,lo,hi,cert) && cert.size()==valid.size()) {
+                                for(size_t j=0;j<cert.size();++j) tasks[valid[j]].h.promise().skip=cert[j]==0;
+                            }
+                        }
                     }
                 }
                 for(size_t i=0;i<tasks.size();++i)if(tasks[i].result())chunk_recs.push_back(std::move(outputs[i]));
