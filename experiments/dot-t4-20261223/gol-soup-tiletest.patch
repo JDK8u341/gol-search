@@ -1,0 +1,151 @@
+diff --git a/src/cuda/soup_cuda.cu b/src/cuda/soup_cuda.cu
+index ff458d6..8c429a9 100644
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -13,6 +13,7 @@
+ #include "golx/common/hashsoup.hpp"
+ #include "gpu_kernels_common.cuh"
+ #include "soup_vertical_life.cuh"
++#include "soup_tile_wake.hpp"
+ #include "period_history.hpp"
+ 
+ namespace golx::cuda {
+@@ -1045,15 +1046,9 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
+             uint32_t changes = 0u;
+             #pragma unroll
+             for (unsigned w = 0; w < 4; ++w) {
+-                if (dv[w] != 0u) changes |= 1u << w;
+-                if ((dv[w] & 3u) != 0u) changes |= (1u << w) >> 1;
+-                if ((dv[w] & 0xc0000000u) != 0u) changes |= (1u << w) << 1;
+-            }
+-            changes &= 15u;
+-            // Four bits each: this band, the band above, and the one below.
+-            // The two-generation dependency radius is exactly two cells.
+-            uint32_t grouped = changes | (lane < 2 ? changes << 4 : 0u) |
+-                               (lane >= 30 ? changes << 8 : 0u);
++                changes |= detail::pair_column_wake(dv[w], 1u << w);
++            }
++            uint32_t grouped = detail::pack_four_column_wake(changes, static_cast<unsigned>(lane));
+             #pragma unroll
+             for (int delta = 16; delta >= 1; delta >>= 1)
+                 grouped |= __shfl_down_sync(0xffffffffu, grouped, delta);
+@@ -1075,9 +1070,9 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
+             __syncthreads();
+ 
+             const uint32_t bflags = s_loop_flags[fslot];
+-            awake_cols = (s_changed_cols[fslot][warp_id] |
+-                (warp_id > 0 ? s_changed_cols[fslot][warp_id - 1] >> 8 : 0u) |
+-                (warp_id < 3 ? s_changed_cols[fslot][warp_id + 1] >> 4 : 0u)) & 15u;
++            awake_cols = detail::merge_four_column_wake(s_changed_cols[fslot][warp_id],
++                warp_id > 0 ? s_changed_cols[fslot][warp_id - 1] : 0u,
++                warp_id < 3 ? s_changed_cols[fslot][warp_id + 1] : 0u);
+             border_128 = (bflags & 1u) != 0u;
+             p2_eq = (steps_since_peel >= 4) && ((bflags & 2u) == 0u);
+             empty_128 = ((bflags & 4u) == 0u) && !border_128;
+@@ -2759,9 +2754,7 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+                     if (w == 0) side |= nv & 3u;
+                     if (w == 15) side |= nv & 0xc0000000u;
+                     if constexpr (even) {
+-                        if (dv != 0u) change |= bit;
+-                        if ((dv & 3u) != 0u) change |= bit >> 1;
+-                        if ((dv & 0xc0000000u) != 0u) change |= bit << 1;
++                        change |= detail::pair_column_wake(dv, bit);
+                     }
+                 }
+                 live_tiles[dr] |= live;
+diff --git a/src/cuda/soup_tile_wake.hpp b/src/cuda/soup_tile_wake.hpp
+new file mode 100644
+index 0000000..cd94a38
+--- /dev/null
++++ b/src/cuda/soup_tile_wake.hpp
+@@ -0,0 +1,36 @@
++#pragma once
++
++#include <cstdint>
++
++#ifdef __CUDACC__
++#define GOLX_SOUP_HD __host__ __device__
++#else
++#define GOLX_SOUP_HD
++#endif
++
++namespace golx::cuda::detail {
++
++// A difference in an even phase can affect the next even phase at Chebyshev
++// distance at most two. The open exterior of the board is discarded by the
++// consumer's word-count mask.
++GOLX_SOUP_HD constexpr uint32_t pair_column_wake(uint32_t diff, uint32_t word_bit) {
++    return (diff ? word_bit : 0u) |
++           ((diff & 3u) ? word_bit >> 1 : 0u) |
++           ((diff & 0xc0000000u) ? word_bit << 1 : 0u);
++}
++
++// Pack the three four-word strips for the 128x128 kernel's single warp
++// reduction. OR distributes over both horizontal and vertical expansion.
++GOLX_SOUP_HD constexpr uint32_t pack_four_column_wake(uint32_t columns, unsigned lane) {
++    const uint32_t c = columns & 15u;
++    return c | (lane < 2 ? c << 4 : 0u) | (lane >= 30 ? c << 8 : 0u);
++}
++
++GOLX_SOUP_HD constexpr uint32_t merge_four_column_wake(uint32_t own,
++                                                      uint32_t north, uint32_t south) {
++    return (own | (north >> 8) | (south >> 4)) & 15u;
++}
++
++}  // namespace golx::cuda::detail
++
++#undef GOLX_SOUP_HD
+diff --git a/tests/test_soup_tile_wake.cpp b/tests/test_soup_tile_wake.cpp
+new file mode 100644
+index 0000000..f9cf1ef
+--- /dev/null
++++ b/tests/test_soup_tile_wake.cpp
+@@ -0,0 +1,48 @@
++// Check every changed cell against a geometric two-generation dependency
++// cone, including both sides of each word, warp and exterior boundary.
++#include <array>
++#include <cstdint>
++#include <cstdio>
++
++#include "../src/cuda/soup_tile_wake.hpp"
++
++template <int Tiles>
++bool check() {
++    using namespace golx::cuda::detail;
++    constexpr int dim = Tiles * 32;
++    constexpr uint32_t domain = (1u << Tiles) - 1u;
++    for (int y = 0; y < dim; ++y) {
++        for (int x = 0; x < dim; ++x) {
++            std::array<uint32_t, Tiles> expected{};
++            for (int yy = y - 2; yy <= y + 2; ++yy) {
++                if (yy < 0 || yy >= dim) continue;
++                for (int xx = x - 2; xx <= x + 2; ++xx) {
++                    if (xx >= 0 && xx < dim) expected[yy / 32] |= (1u << (xx / 32));
++                }
++            }
++            const uint32_t columns = pair_column_wake(1u << (x % 32), 1u << (x / 32));
++            std::array<uint32_t, Tiles> got{};
++            const int ty = y / 32, lane = y % 32;
++            if constexpr (Tiles == 4) {
++                std::array<uint32_t, Tiles> groups{};
++                groups[ty] = pack_four_column_wake(columns, lane);
++                for (int t = 0; t < Tiles; ++t)
++                    got[t] = merge_four_column_wake(groups[t],
++                        t ? groups[t - 1] : 0u, t + 1 < Tiles ? groups[t + 1] : 0u);
++            } else {
++                got[ty] = columns & domain;
++                if (lane < 2 && ty) got[ty - 1] = columns & domain;
++                if (lane >= 30 && ty + 1 < Tiles) got[ty + 1] = columns & domain;
++            }
++            if (got != expected) {
++                std::fprintf(stderr, "%dx%d wake mismatch at (%d,%d)\n", dim, dim, x, y);
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++int main() {
++    return (check<4>() && check<16>()) ? 0 : 1;
++}
