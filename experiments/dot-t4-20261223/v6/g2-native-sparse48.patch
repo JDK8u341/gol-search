@@ -1,0 +1,538 @@
+--- a/include/golx/cuda/soup_cuda.hpp
++++ b/include/golx/cuda/soup_cuda.hpp
+@@ -35,6 +35,7 @@
+     GPU_SOUP_STABLE_512      = 1u << 12,
+     GPU_SOUP_MAXGEN_512      = 1u << 13,
+     GPU_SOUP_PROMOTE_CPU_512 = 1u << 14,
++    GPU_SOUP_SPARSE48_SNAPSHOT = 1u << 15,
+ };
+ 
+ struct alignas(4) GpuExportedShip {
+@@ -59,6 +60,14 @@
+ };
+ 
+ // Zero-copy view into pinned host memory for parallel multi-threaded CPU consumption.
++// Optional exact native Tile48 checkpoint. kind 1/2 = fixed phase/limit;
++// 3/4 = population-triggered/forced verification (not a terminal assertion).
++struct GpuSparse48Snapshot {
++    enum : uint32_t { capacity=256 };
++    uint32_t kind, n;
++    int32_t at;
++    uint32_t cell[capacity]; // signed biased 15-bit x/y; bit 30: original Tile48 active
++};
+ struct GpuSoupChunkView {
+     uint64_t base_soup_idx = 0;
+ 
+@@ -87,6 +96,8 @@
+ 
+     uint64_t ash_counts[GpuAshStripPlan::kNumShapes]{};
+     uint64_t ship_counts[GpuShipPeelTable::kMaxClasses]{};
++    uint32_t n_sparse48=0;
++    const GpuSparse48Snapshot* sparse48=nullptr;
+ };
+ 
+ struct GpuSoupResultItem {
+@@ -104,6 +115,7 @@
+ };
+ 
+ struct GpuSoupBatchConfig {
++    bool native_sparse48_checkpoints=false;
+     uint64_t total_soups = 0;
+     std::string seed_prefix;
+     std::string symmetry = "C1";
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -69,6 +69,7 @@
+     uint32_t next_b3;
+     uint32_t ash_counts[GpuAshStripPlan::kNumShapes];
+     uint32_t ship_counts[GpuShipPeelTable::kMaxClasses];
++    uint32_t n_sparse48;
+ };
+ 
+ // A Stage-A promotion still counts as a Stage-B job. Only complete,
+@@ -3190,7 +3191,11 @@
+ // Persistent Double-Buffered Pipeline Context
+ // -----------------------------------------------------------------------------
+ 
++#include "soup_sparse48.cuh"
++
+ struct StreamSlot {
++    GpuSparse48Snapshot* d_sparse48=nullptr, *h_sparse48=nullptr;
++    unsigned* d_s48jobs=nullptr;
+     detail::CudaStreamParking parking;
+     cudaStream_t stream = nullptr;
+     uint64_t* d_init_64 = nullptr;
+@@ -3244,6 +3249,7 @@
+             end += (bytes + 15u) & ~size_t(15);
+             return pos;
+         };
++        const size_t sn=reserve(sizeof(*h_sparse48)*std::min<unsigned>(sparse48::maxjobs,c.n_sparse48));
+         const size_t a = reserve(sizeof(*h_a_headers) * c.n_a_items);
+         const size_t b = reserve(sizeof(*h_b_headers) * c.n_b_items);
+         const size_t b2 = reserve(sizeof(*h_b2_headers) * c.n_b2_items);
+@@ -3262,6 +3268,7 @@
+             host_buffer = replacement;
+             host_capacity = capacity;
+         }
++        h_sparse48 = reinterpret_cast<GpuSparse48Snapshot*>(host_buffer + sn);
+         h_a_headers = reinterpret_cast<GpuSoupCompactHeader*>(host_buffer + a);
+         h_b_headers = reinterpret_cast<GpuSoupCompactHeader*>(host_buffer + b);
+         h_b2_headers = reinterpret_cast<GpuSoupCompactHeader*>(host_buffer + b2);
+@@ -3294,6 +3301,8 @@
+             StreamSlot& sl = slots[s];
+             sl.parking.reset();
+             if (sl.stream) cudaStreamDestroy(sl.stream);
++            if(sl.d_sparse48)cudaFree(sl.d_sparse48);
++            if(sl.d_s48jobs)cudaFree(sl.d_s48jobs);
+             if (sl.d_init_64) cudaFree(sl.d_init_64);
+             if (sl.d_counts) cudaFree(sl.d_counts);
+             if (sl.d_a_headers) cudaFree(sl.d_a_headers);
+@@ -3589,6 +3598,7 @@
+ GpuSoupChunkView make_chunk_view(const StreamSlot& sl, uint64_t base_idx, uint32_t peeled_cap) {
+     const BatchCounters& c = *sl.h_counts;
+     GpuSoupChunkView v{};
++    v.sparse48=sl.h_sparse48;v.n_sparse48=std::min<unsigned>(sparse48::maxjobs,c.n_sparse48);
+     v.base_soup_idx = base_idx;
+     v.n_a_items = c.n_a_items;
+     v.a_headers = sl.h_a_headers;
+@@ -3876,6 +3886,12 @@
+     if (cudaMemcpyToSymbol(c_soup_plan, &device_plan, sizeof(device_plan)) != cudaSuccess) {
+         return false;
+     }
++    const char* s48env=std::getenv("GOLX_GPU_SOUP_SPARSE48");
++    bool use_s48=cfg.native_sparse48_checkpoints && device_plan.use_center_columns() && s48env && s48env[0]=='1';
++    if(use_s48)for(auto& sl:ws.slots){
++        if(!sl.d_sparse48 && cudaMalloc(&sl.d_sparse48,sizeof(GpuSparse48Snapshot)*sparse48::maxjobs)!=cudaSuccess){(void)cudaGetLastError();use_s48=false;break;}
++        if(!sl.d_s48jobs && cudaMalloc(&sl.d_s48jobs,sizeof(unsigned)*sparse48::maxjobs)!=cudaSuccess){(void)cudaGetLastError();use_s48=false;break;}
++    }
+     const char* fleet_env=std::getenv("GOLX_GPU_SOUP_FLEET");
+     const bool fleet=device_plan.use_center_columns() && fleet_env && *fleet_env=='1';
+     if (fleet) {
+@@ -3981,6 +3997,11 @@
+         }
+ 
+         if (!dispatch_tier(sl, base_idx, cnt)) return false;
++        if(use_s48){
++            sparse48::gather<<<std::min<unsigned>((cnt+127u)/128u,64u),128,0,sl.stream>>>(sl.d_counts,sl.d_a_headers,sl.d_b_headers,sl.d_b2_headers,sl.d_s48jobs,sparse48::maxjobs);
++            sparse48::run<<<std::min<unsigned>(cnt,128u),sparse48::threads,0,sl.stream>>>(sl.d_a_headers,sl.d_b_headers,sl.d_b2_headers,sl.d_a_payload,reinterpret_cast<const uint64_t*>(sl.d_b_payload),reinterpret_cast<const uint64_t*>(sl.d_b2_payload),sl.d_s48jobs,&sl.d_counts->n_sparse48,sparse48::maxjobs,cfg.max_gen,sl.d_sparse48);
++            if(cudaGetLastError()!=cudaSuccess)return false;
++        }
+ 
+         if (cudaMemcpyAsync(sl.h_counts, sl.d_counts, sizeof(BatchCounters),
+                             cudaMemcpyDeviceToHost, sl.stream) != cudaSuccess) {
+@@ -3993,6 +4014,7 @@
+         StreamSlot& sl = ws.slots[s];
+         const BatchCounters& c = *sl.h_counts;
+         if (!sl.prepare_output(ws.cap_peeled)) return false;
++        if(c.n_sparse48 && cudaMemcpyAsync(sl.h_sparse48,sl.d_sparse48,sizeof(GpuSparse48Snapshot)*std::min<unsigned>(sparse48::maxjobs,c.n_sparse48),cudaMemcpyDeviceToHost,sl.stream)!=cudaSuccess)return false;
+         if (c.n_a_items > 0u) {
+             if (cudaMemcpyAsync(sl.h_a_headers, sl.d_a_headers,
+                                 static_cast<size_t>(c.n_a_items) * sizeof(GpuSoupCompactHeader),
+--- /dev/null
++++ b/src/cuda/soup_sparse48.cuh
+@@ -0,0 +1,140 @@
++// Unbounded-coordinate, capacity-bounded Sparse48 continuation of existing raw
++// promotion packets. A 16x16 output tile depends only on its eight-cell halo
++// over an eight-generation native quantum. One independent warp evolves that
++// exact 32x32 window, holding one complete row per lane. The original packet
++// remains immutable on any overflow, unsupported edit or inconclusive result.
++namespace sparse48 {
++constexpr unsigned cap=256,mask=cap-1, full=0xffffffffu;
++constexpr int threads=256, maxjobs=512;
++struct Shared {
++  unsigned keys[cap], used[cap], wanted[cap], changed[cap], list[cap];
++  unsigned plane[2][cap][16]; // low half is even, high half preceding odd
++  int bad, n, pop, any_diff, done, offset, hg[32];
++};
++__device__ __forceinline__ int f3(int x){return x>=0?x/3:-((-x+2)/3);}
++__device__ __forceinline__ unsigned key(int x,int y){return unsigned(x+32768)|(unsigned(y+32768)<<16);}
++__device__ __forceinline__ int xof(unsigned k){return int(k&65535)-32768;}
++__device__ __forceinline__ int yof(unsigned k){return int(k>>16)-32768;}
++__device__ __forceinline__ unsigned base_slot(int x,int y){unsigned v=unsigned(x)*0x9e3779b1u^unsigned(y)*0x85ebca77u;return (v^(v>>16))&mask;}
++template<bool Add> __device__ int locate(Shared& s,int x,int y){
++  const unsigned k=key(x,y); const unsigned base=base_slot(x,y);
++  for(unsigned d=0;d<cap;d++){unsigned j=(base+d)&mask;
++    unsigned v=Add?atomicCAS(s.keys+j,0u,k):s.keys[j];
++    if(v==k || (Add&&v==0))return j;if(v==0)return -1;
++  }
++  if(Add)atomicExch(&s.bad,1);return -1;
++}
++__device__ __forceinline__ bool periodic(const int*hist,int n){
++ if(n>=4&&hist[(n-1)&31]==hist[(n-2)&31]&&hist[(n-1)&31]==hist[(n-3)&31]&&hist[(n-1)&31]==hist[(n-4)&31])return true;
++ if(n>=14)for(int p=2;p<=8;p++){bool ok=true;for(int k=1;k<=6;k++)ok&=hist[(n-k)&31]==hist[(n-k-p)&31];if(ok)return true;}
++ if(n>=21){bool ok=true;for(int k=1;k<=6;k++)ok&=hist[(n-k)&31]==hist[(n-k-15)&31];return ok;}return false;
++}
++__device__ __forceinline__ unsigned plane_row(Shared& s,int ping,int k,int y){return k>=0?s.plane[ping][k][y&15]&65535u:0u;}
++__device__ __forceinline__ unsigned dirbits(unsigned d,int sx,int sy){
++ if(!d)return 0;bool w=sx==0&&(d&255u),e=sx==2&&(d&65280u);bool n=sy<8,so=sy>=40;
++ return 256u|unsigned(n&&w)|(unsigned(n)<<1)|(unsigned(n&&e)<<2)|(unsigned(w)<<3)|(unsigned(e)<<4)|(unsigned(so&&w)<<5)|(unsigned(so)<<6)|(unsigned(so&&e)<<7);
++}
++__device__ __forceinline__ bool active_native(Shared&s,int tx,int ty){
++ const int nx=f3(tx),ny=f3(ty);
++ // Only cells in nonempty destination tiles are queried. Original Tile48
++ // marks these on *any* neighbor rim difference, regardless of rim population.
++ for(int i=0;i<int(cap);i++)if(s.changed[i]){
++   unsigned k=s.keys[i];int dx=nx-f3(xof(k)),dy=ny-f3(yof(k));
++   if(dx<-1||dx>1||dy<-1||dy>1)continue;
++   if(dx==0&&dy==0)return true;
++   int bb=(dy+1)*3+dx+1;if(bb>4)--bb;if(s.changed[i]&(1u<<bb))return true;
++ }
++ return false;
++}
++__device__ void evolve(Shared& s,int w,const golx::cuda::GpuSoupCompactHeader&h,const uint64_t*src,int limit,golx::cuda::GpuSparse48Snapshot*o){
++ const unsigned tid=threadIdx.x,lane=tid&31,warp=tid>>5;
++ const int y0=h.min_y,nr=h.max_y-y0+1,g0=h.gen;
++ if(!tid){s.bad=0;s.done=0;o->kind=0;}s.keys[tid]=s.used[tid]=s.wanted[tid]=s.changed[tid]=0;
++ for(int r=0;r<16;r++){s.plane[0][tid][r]=0;s.plane[1][tid][r]=0;}
++ __syncthreads();
++ if(nr<=0||g0<2||g0>limit-8||h.peeled_cnt)return;
++ // Input origin matches native load_64x64/128x128/256x256, including absolute
++ // Tile48 seams. Header rows can be cropped; never shift y0 to the origin.
++ for(int a=tid;a<nr*w*4;a+=threads){int t=a%(w*4),y=y0+a/(w*4),j=(y-y0)*w+t/4,sh=16*(t&3);
++   unsigned v=(unsigned(src[j]>>sh)&65535u)|(unsigned(src[j+nr*w]>>sh)<<16);
++   if(v){int k=locate<true>(s,t,y/16);if(k>=0){s.plane[0][k][y&15]=v;atomicOr(s.used+k,1u);}}}
++ __syncthreads(); if(s.bad)return;
++ int ping=0,at=g0,nstep=0;
++ const int first=g0<512?512:((g0+128)&~127),soft=max(512,g0+48);
++ while(at<=limit-8 && nstep<128){
++   if(!tid){s.n=0;s.pop=0;s.any_diff=0;}
++   s.wanted[tid]=0;s.changed[tid]=0; __syncthreads();
++   if(s.used[tid]){unsigned k=s.keys[tid];int x=xof(k),y=yof(k);
++     for(int yy=-1;yy<=1;yy++)for(int xx=-1;xx<=1;xx++){
++       int i=locate<true>(s,x+xx,y+yy);if(i>=0)atomicOr(s.wanted+i,1u);
++     }}
++   __syncthreads(); if(s.bad)return;
++   if(s.wanted[tid]){int i=atomicAdd(&s.n,1);s.list[i]=tid;}
++   __syncthreads();
++   for(int k=warp;k<s.n;k+=threads/32){const int i=s.list[k];unsigned name=s.keys[i];const int x=xof(name),y=yof(name);
++     // Only nine hash lookups per tile; share the result among its 32 rows.
++     int nb=-1;if(lane<9)nb=locate<false>(s,x+int(lane%3)-1,y+int(lane/3)-1);
++     const int j=(lane<8?0:lane<24?1:2)*3,ry=(int(lane)+8)&15;
++     int l=__shfl_sync(full,nb,j),m=__shfl_sync(full,nb,j+1),r=__shfl_sync(full,nb,j+2);
++     unsigned a=(plane_row(s,ping,l,ry)>>8)|(plane_row(s,ping,m,ry)<<8)|(plane_row(s,ping,r,ry)<<24);
++     unsigned base=(a>>8)&65535u,old=s.plane[ping][i][ry]>>16,dd=0,last=0;
++     #pragma unroll
++     for(int hgen=1;hgen<=8;hgen++){
++       unsigned n=__shfl_up_sync(full,a,1),b=__shfl_down_sync(full,a,1),z;
++       if(lane==0)n=0;if(lane==31)b=0;detail::center_orbit_columns<1>(&n,&a,&b,&z,1u);
++       a=z;unsigned center=(a>>8)&65535u;dd|=center^(hgen&1?old:base);if(hgen==7)last=center;
++     }
++     unsigned p=(a>>8)&65535u,physical=unsigned(lane-8)<16u;
++     unsigned cu=physical?p:0,any=physical?(p|last):0;
++     unsigned d=physical?dirbits(dd,x-f3(x)*3,(y-f3(y)*3)*16+ry):0;
++     if(physical)s.plane[ping^1][i][ry]=p|(last<<16);
++     int pop=__popc(cu);
++     #pragma unroll
++     for(int j=16;j;j>>=1){d|=__shfl_xor_sync(full,d,j);any|=__shfl_xor_sync(full,any,j);pop+=__shfl_xor_sync(full,pop,j);}
++     if(!lane){s.changed[i]=d;s.used[i]=!!any;if(d)atomicOr(&s.any_diff,1);if(pop)atomicAdd(&s.pop,pop);}
++   }
++   __syncthreads(); ping^=1;at+=8;++nstep;
++   if(!tid){s.hg[(nstep-1)&31]=s.pop;
++     s.done=!s.any_diff||!s.pop?1:(at>=limit?2:(at>=first?4:(at>=soft&&periodic(s.hg,nstep)?3:0)));
++     s.offset=0;
++   }
++   __syncthreads();if(!s.done)continue;
++   if(s.pop>int(golx::cuda::GpuSparse48Snapshot::capacity))return;
++   unsigned out=0;int tx=0,ty=0;bool active=false;
++   if(s.used[tid]){unsigned k=s.keys[tid];tx=xof(k);ty=yof(k);
++     if(tx<=-1024||tx>=1023||ty<=-1024||ty>=1023)atomicExch(&s.bad,1);
++     active=active_native(s,tx,ty);
++     for(int r=0;r<16;r++)out+=__popc(s.plane[ping][tid][r]&65535u);
++   }
++   __syncthreads();if(s.bad)return;
++   if(out){unsigned off=atomicAdd(&s.offset,out);
++     for(int y=0;y<16;y++){unsigned r=s.plane[ping][tid][y]&65535u;while(r){int x=__ffs(r)-1;r&=r-1;
++       o->cell[off++]=unsigned(tx*16+x+16384)|(unsigned(ty*16+y+16384)<<15)|(unsigned(active)<<30);
++     }}}
++   __syncthreads();if(!tid&&s.offset==s.pop){o->n=s.pop;o->at=at;o->kind=s.done;}return;
++ }
++}
++// A short gather prevents admitting an entire thread block per common terminal.
++// Saturation leaves the original unchecked headers available to the native path.
++__global__ void gather(BatchCounters*c,const GpuSoupCompactHeader*a,const GpuSoupCompactHeader*b,
++ const GpuSoupCompactHeader*d,unsigned*jobs,unsigned capjobs){
++ unsigned i=blockIdx.x*blockDim.x+threadIdx.x; unsigned total=c->n_a_items+c->n_b_items+c->n_b2_items;
++ for(;i<total;i+=gridDim.x*blockDim.x){const unsigned g=i<c->n_a_items?0u:i<c->n_a_items+c->n_b_items?1u:2u;
++ unsigned j=g==0?i:g==1?i-c->n_a_items:i-c->n_a_items-c->n_b_items;const auto&h=(g==0?a:g==1?b:d)[j];
++ unsigned flags=g==0?GPU_SOUP_PROMOTE_CPU_64:g==1?GPU_SOUP_PROMOTE_CPU_128:GPU_SOUP_PROMOTE_CPU_256;
++ if(!(h.flags&flags)||(h.flags&GPU_SOUP_PERIODIC_GT2)||h.peeled_cnt||h.max_y<h.min_y)continue;
++ unsigned ix=atomicAdd(&c->n_sparse48,1u);if(ix<capjobs)jobs[ix]=(g<<29)|j;
++ }}
++__global__ __launch_bounds__(threads) void run(GpuSoupCompactHeader*a,GpuSoupCompactHeader*b,GpuSoupCompactHeader*d,
++ const uint64_t*ap,const uint64_t*bp,const uint64_t*dp,unsigned*jobs,const unsigned*count,unsigned capjobs,
++ int limit,GpuSparse48Snapshot*o){
++ __shared__ Shared s;const unsigned tid=threadIdx.x;
++ const unsigned n=min(*count,capjobs);
++ for(unsigned j=blockIdx.x;j<n;j+=gridDim.x){
++   unsigned k=jobs[j],g=k>>29,ix=k&0x1fffffffu;auto&h=(g==0?a:g==1?b:d)[ix];
++   const int w=1<<g;const uint64_t*p=(g==0?ap:g==1?bp:dp)+size_t(h.payload_off)*w;
++   evolve(s,w,h,p,limit,o+j); __syncthreads();
++   if(!tid&&o[j].kind){h.flags|=GPU_SOUP_SPARSE48_SNAPSHOT;h.peeled_off=j;}
++   __syncthreads();
++ }}
++} // namespace sparse48
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -5415,6 +5415,9 @@
+ 
+             const int tg = g.total_gen();
+             if (g.active_tiles.empty() || g.live_pop == 0 || tg >= cfg.max_gen) {
++#ifdef GOLX_VERIFY_SPARSE48
++                audit_sparse48(g,g.active_tiles.empty()||g.live_pop==0?1u:2u);
++#endif
+                 finish_stage_b_grid(g, false);
+                 continue;
+             }
+@@ -5425,6 +5428,9 @@
+             }
+ 
+             if (force_check || (tg >= g.next_check_gen && g.is_pop_periodic())) {
++#ifdef GOLX_VERIFY_SPARSE48
++                audit_sparse48(g,force_check?4u:3u);
++#endif
+                 extract_fast_comps_48(g);
+                 const int large_max_p = (force_check || tg >= 2048) ? 256 : 32;
+                 if (check_fast_comps_stabilized(large_max_p)) {
+@@ -7040,6 +7046,42 @@
+         }
+     }
+ 
++#ifdef GOLX_VERIFY_SPARSE48
++    struct Audit48 {cuda::GpuSparse48Snapshot snap; int width;};
++    std::map<uint64_t,Audit48> s48audit; unsigned s48matched=0,s48bad=0,s48outside=0,s48types[5]{};
++    void audit_sparse48(const FastSparseGrid48&g,unsigned why){
++        auto it=s48audit.find(g.soup_idx);if(it==s48audit.end())return;
++        auto &v=it->second.snap;const int limit=it->second.width;std::vector<uint32_t> cells;bool outside=false;
++        for(const auto&t:g.tiles)for(int ly=0;ly<48;ly++){uint64_t b=t.rows[0][ly];while(b){const int x=t.tx*48+ctz64(b),y=t.ty*48+ly;b&=b-1;
++            outside|=x<0||y<0||x>=limit||y>=limit;cells.push_back(uint32_t(x+16384)|(uint32_t(y+16384)<<15)|(uint32_t(t.active)<<30));}}
++        std::sort(cells.begin(),cells.end());bool ok=v.kind==why&&v.at==g.total_gen()&&v.n==cells.size()&&v.n<=v.capacity;
++        if(ok){std::sort(v.cell,v.cell+v.n);ok=std::equal(cells.begin(),cells.end(),v.cell);}
++        if(ok){++s48matched;s48outside+=outside;++s48types[why];}else{++s48bad;std::fprintf(stderr,"SPARSE48_WRONG soup=%llu nativeGen=%d nativeWhy=%u pktGen=%d pktWhy=%u\n",(unsigned long long)g.soup_idx,g.total_gen(),why,v.at,v.kind);}
++        s48audit.erase(it);
++    }
++#endif
++    unsigned sparse48_trials=0,sparse48_finished=0;
++    bool consume_sparse48(const cuda::GpuSoupChunkView&v,const cuda::GpuSoupCompactHeader&h,uint64_t si){
++        if(use_tile24 || !(h.flags&cuda::GPU_SOUP_SPARSE48_SNAPSHOT) || h.peeled_cnt ||
++           !v.sparse48 || h.peeled_off>=v.n_sparse48)return false;
++        const auto&z=v.sparse48[h.peeled_off];
++        if(z.kind<1 || z.kind>4 || z.n>cuda::GpuSparse48Snapshot::capacity || z.at<=h.gen || z.at>cfg.max_gen || ((z.at-h.gen)&7))return false;
++        ++sparse48_trials;
++        auto&g=scratch_grid48;g.reset();g.start_gen=h.gen;g.gen=z.at-h.gen;g.soup_idx=si;g.in_use=true;
++        for(unsigned i=0;i<z.n;i++){
++            uint32_t p=z.cell[i];int x=int(p&32767u)-16384,y=int((p>>15)&32767u)-16384;
++            int tx=x>=0?x/48:-((-x+47)/48),ty=y>=0?y/48:-((-y+47)/48);
++            uint32_t id=g.get_or_create_tile(tx,ty);auto&t=g.tiles[id];const auto bit=1ull<<(x-tx*48);
++            if(t.rows[0][y-ty*48]&bit){g.reset();return false;}
++            t.rows[0][y-ty*48]|=bit;++t.pop;++g.live_pop;
++            if(p&(1u<<30))g.mark_active(id);
++        }
++        if(z.kind<3){finish_stage_b_grid(g,false);return true;}
++        extract_fast_comps_48(g);
++        if(!check_fast_comps_stabilized((z.kind==4 || z.at>=2048)?256:32)){g.reset();return false;}
++        finish_stage_b_grid(g,true);return true;
++    }
++
+     template <int NLanes>
+     void process_gpu_view_generic(const cuda::GpuSoupChunkView& view,
+                                   std::atomic<size_t>& next_item,
+@@ -7048,6 +7090,7 @@
+         const size_t n_b = view.n_b_items;
+         const size_t n_b2 = view.n_b2_items;
+         const size_t n_b3 = view.n_b3_items;
++        const bool v_sparse48_active=view.n_sparse48!=0;
+         const size_t total = n_a + n_b + n_b2 + n_b3;
+         const size_t kBatch = (!order && total >= 2048) ? 8 : 1;
+ 
+@@ -7073,6 +7116,15 @@
+             const size_t end = std::min(total, start + kBatch);
+             for (size_t pos = start; pos < end; ++pos) {
+                 const size_t idx = order ? order[pos] : pos;
++                if(v_sparse48_active && idx<n_a+n_b+n_b2){
++                    const auto& sh=idx<n_a?view.a_headers[idx]:(idx<n_a+n_b?view.b_headers[idx-n_a]:view.b2_headers[idx-n_a-n_b]);
++#if defined(GOLX_VERIFY_SPARSE48)
++                    if((sh.flags&cuda::GPU_SOUP_SPARSE48_SNAPSHOT)&&sh.peeled_off<view.n_sparse48&&view.sparse48)
++                        s48audit[view.base_soup_idx+sh.local_idx]={view.sparse48[sh.peeled_off],idx<n_a?64:idx<n_a+n_b?128:256};
++#else
++                    if((sh.flags&cuda::GPU_SOUP_SPARSE48_SNAPSHOT)&&consume_sparse48(view,sh,view.base_soup_idx+sh.local_idx)){++sparse48_finished;++stage_b_promoted;continue;}
++#endif
++                }
+                 if (idx < n_a) {
+                     const cuda::GpuSoupCompactHeader& h = view.a_headers[idx];
+                     const uint64_t soup_idx = view.base_soup_idx + h.local_idx;
+@@ -7450,6 +7502,7 @@
+             cuda::build_gpu_ship_peel_table(compiled, &ship_class_codes);
+ 
+         cuda::GpuSoupBatchConfig bcfg;
++        bcfg.native_sparse48_checkpoints=true;
+         bcfg.total_soups = total_soups;
+         bcfg.seed_prefix = prefix;
+         bcfg.symmetry = cfg.symmetry;
+@@ -7752,6 +7805,10 @@
+         if (gpu_ok) {
+             for (const auto& wptr : workers) {
+                 const WorkerContext& ctx = *wptr;
++#ifdef GOLX_VERIFY_SPARSE48
++                std::fprintf(stderr,"SPARSE48_NATIVE_PART matched=%u wrong=%u unvisited=%zu escaped=%u fixed=%u limit=%u population=%u forced=%u\n",ctx.s48matched,ctx.s48bad,ctx.s48audit.size(),ctx.s48outside,ctx.s48types[1],ctx.s48types[2],ctx.s48types[3],ctx.s48types[4]);
++#endif
++                if(ctx.sparse48_trials&&std::getenv("GOLX_SOUP_SPARSE48_STATS")) std::fprintf(stderr,"SPARSE48_CHECK accepted=%u attempts=%u\n",ctx.sparse48_finished,ctx.sparse48_trials);
+                 if (ctx.forest_attempts && std::getenv("GOLX_SOUP_FOREST_STATS"))
+                     std::fprintf(stderr, "GOLX_FOREST accepted=%llu attempts=%llu\n",
+                         (unsigned long long)ctx.forest_accepts,(unsigned long long)ctx.forest_attempts);
+--- /dev/null
++++ b/tests/sparse48/reference.hpp
+@@ -0,0 +1,30 @@
++#pragma once
++#include <algorithm>
++#include <array>
++#include <unordered_set>
++#include <unordered_map>
++#include <vector>
++#include <stdexcept>
++#include <bit>
++#include <cmath>
++#include <set>
++using namespace golx;
++namespace advref{
++using Set=std::unordered_set<unsigned>;
++static unsigned key(int x,int y){return unsigned(x+16384)|(unsigned(y+16384)<<15);}
++static unsigned X(unsigned k){return k&32767u;}static unsigned Y(unsigned k){return (k>>15)&32767u;}
++static int floorq(int x,int d){return x>=0?x/d:-((-x+d-1)/d);}
++struct Snap {unsigned kind=0;int at=0;std::vector<unsigned> cell;};
++static Set step(const Set& c,const RuleSpec&r){std::unordered_map<unsigned,unsigned> lut;lut.reserve(c.size()*6);for(auto k:c)for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){unsigned d=k+dy*32768+dx;lut[d]|=1u<<((dy+1)*3+dx+1);}Set s;for(auto [k,a]:lut)if(r.lut[(a&15)|((a>>1)&240)|((a&16)<<4)])s.insert(k);return s;}
++static bool per(const int*h,int n){if(n>=4&&h[(n-1)&31]==h[(n-2)&31]&&h[(n-1)&31]==h[(n-3)&31]&&h[(n-1)&31]==h[(n-4)&31])return true;
++ if(n>=14)for(int p=2;p<=8;p++){bool yes=true;for(int j=1;j<=6;j++)yes&=h[(n-j)&31]==h[(n-p-j)&31];if(yes)return true;}if(n>=21){bool yes=true;for(int j=1;j<=6;j++)yes&=h[(n-j)&31]==h[(n-15-j)&31];return yes;}return false;}
++static Snap future(Set c,Set p,int at,int limit,const RuleSpec&r){int n=0,h[32],soft=std::max(512,at+48),force=at<512?512:((at+128)&~127);Snap o;
++ while(at+8<=limit&&n<128){std::set<unsigned> act;Set e=c,old=p;
++   auto witness=[&](unsigned q){int x=int(X(q))-16384,y=int(Y(q))-16384,tx=floorq(x,48),ty=floorq(y,48);x-=tx*48;y-=ty*48;int wx=x<8?-1:x>=40?1:0,wy=y<8?-1:y>=40?1:0;act.insert(key(tx,ty));if(wx)act.insert(key(tx+wx,ty));if(wy)act.insert(key(tx,ty+wy));if(wx&&wy)act.insert(key(tx+wx,ty+wy));};
++   for(int j=1;j<=8;j++){auto z=step(c,r);const auto&ref=j&1?old:e;
++     for(auto a:z)if(!ref.count(a))witness(a);for(auto a:ref)if(!z.count(a))witness(a);p=std::move(c);c=std::move(z);
++   }at+=8;h[n++&31]=c.size();int k=act.empty()||c.empty()?1:at==limit?2:at>=force?4:at>=soft&&per(h,n)?3:0;
++   if(k){o.kind=k;o.at=at;for(auto q:c){int tx=floorq(int(X(q))-16384,48),ty=floorq(int(Y(q))-16384,48);o.cell.push_back(q|(unsigned(act.count(key(tx,ty)))<<30));}std::sort(o.cell.begin(),o.cell.end());return o;}
++ }return o;
++}
++}
+--- /dev/null
++++ b/tests/sparse48/check.cu
+@@ -0,0 +1,65 @@
++// Unscored first-native-gate differential for the real SM75 persistent kernel.
++// Build/run with scripts/check-sparse48.sh. No device is required to build it.
++#include <cuda_runtime.h>
++#include "golx/cuda/soup_cuda.hpp"
++#include "gpu_kernels_common.cuh"
++#include "golx/rules/rule_ir.hpp"
++#include "reference.hpp"
++#include <cstdio>
++#include <cstdlib>
++#include <random>
++namespace golx::cuda { namespace {
++struct BatchCounters{unsigned n_a_items,n_b_items,n_b2_items,n_sparse48;};
++#include "soup_sparse48.cuh"
++__global__ void check_kernel(int w,GpuSoupCompactHeader h,const uint64_t*p,int upper,GpuSparse48Snapshot*o){
++ __shared__ sparse48::Shared s;sparse48::evolve(s,w,h,p,upper,o);
++}
++}
++static void ck(cudaError_t x){if(x!=cudaSuccess){std::fprintf(stderr,"CUDA: %s\n",cudaGetErrorString(x));std::exit(1);}}
++int test(){
++ int ndev=0;if(cudaGetDeviceCount(&ndev)!=cudaSuccess||ndev==0){std::puts("SKIP: no CUDA device");return 77;}
++ std::mt19937 rng(18200741);auto rule=parse_rule("B3/S2-i34q");unsigned total=0,accept=0,cross=0,crop=0,forces=0,high=0,atlimit=0,seams=0,refusals=0;
++ uint64_t*d=nullptr;GpuSparse48Snapshot*o=nullptr;ck(cudaMalloc(&d,8*256*sizeof(uint64_t)));ck(cudaMalloc(&o,sizeof(GpuSparse48Snapshot)));
++ for(int i=0;i<195;i++){
++  int w=1<<(i%3),width=64*w,gen=i%5==0?74:(i%5==1?96:(i%5==2?496:(i%5==3?502:600)));
++  int limit=i%13==0?gen+16:25000;advref::Set c,prev;
++  auto put=[&](advref::Set&a,int x,int y){if(unsigned(x)<unsigned(width)&&unsigned(y)<unsigned(width))a.insert(advref::key(x,y));};
++  int cx=(i/3)%5==0?2:(i/3)%5==1?15:(i/3)%5==2?31:(i/3)%5==3?47:width-5;
++  int cy=(i/4)%4==0?2:(i/4)%4==1?16:(i/4)%4==2?48:width-7;
++  if(i<2){gen=96;limit=25000;cx=47;cy=47;for(int yy=0;yy<2;yy++)for(int xx=0;xx<2;xx++)put(c,cx+xx,cy+yy);prev=c;if(i)prev.erase(advref::key(cx+1,cy+1));}
++  else if(i==4){cx=width-3;cy=width-3;for(int yy=0;yy<3;yy++)for(int xx=0;xx<3;xx++)if((0x1e2>>(3*yy+xx))&1)put(c,cx+xx,cy+yy);prev=c;}
++  else if(i==6||i==9){cx=15;cy=47;gen=430;limit=i==9?446:25000;
++     for(int y=0;y<2;y++)put(c,cx,cy+y);for(int y=0;y<5;y++)put(c,cx+1,cy+y);
++     auto q=c;bool early=false;for(int t=1;t<=160;t++){prev=q;q=advref::step(q,rule);if(t<160&&q==c)early=true;}if(early||q!=c){std::fprintf(stderr,"bad independently verified period-160 fixture\n");return 6;}++high;
++  }
++  else if(i<4){for(int y=0;y<2;y++)for(int x=0;x<2;x++)put(c,cx+x,cy+y);for(int x=0;x<3;x++)put(c,cx+x+7,cy);if(i&1)c.erase(advref::key(cx+1,cy+1));prev=c;}
++  else if(i%4==0){for(int y=0;y<3;y++)for(int x=0;x<3;x++)if((0x1e2>>(3*y+x))&1)put(c,cx+x,cy+y);prev=c;}
++  else {for(int u=0;u<3+(i%33);u++)put(c,cx+int(rng()%11)-5,cy+int(rng()%11)-5);prev=c;
++    if(i%7)prev=advref::step(c,rule);if(i%8==0)for(int y=0;y<2;y++)for(int x=0;x<2;x++){put(c,width/2+x,cy+y);put(prev,width/2+x,cy+y);}}
++  // Initial packets are finite and may be y-cropped, as native D2H packets are.
++  std::vector<uint64_t> raw(2*w*width);int low=width,hi=-1;
++  for(int phase=0;phase<2;phase++)for(auto q:phase?prev:c){int x=int(advref::X(q))-16384,y=int(advref::Y(q))-16384;
++    if(x<0||y<0||x>=width||y>=width)continue;low=std::min(low,y);hi=std::max(hi,y);raw[(phase*width+y)*w+x/64]|=1ull<<(x%64);}
++  if(hi<low)continue;std::vector<uint64_t> packet;advref::Set ec,ep;
++  for(int z=0;z<2;z++)for(int y=low;y<=hi;y++)for(int b=0;b<w;b++){auto v=raw[(z*width+y)*w+b];packet.push_back(v);while(v){int x=__builtin_ctzll(v);v&=v-1;(z?ep:ec).insert(advref::key(b*64+x,y));}}
++  auto expect=advref::future(ec,ep,gen,limit,rule);GpuSoupCompactHeader h{};h.min_y=low;h.max_y=hi;h.gen=gen;GpuSparse48Snapshot got{};
++  ck(cudaMemcpy(d,packet.data(),packet.size()*8,cudaMemcpyHostToDevice));check_kernel<<<1,256>>>(w,h,d,limit,o);ck(cudaGetLastError());ck(cudaMemcpy(&got,o,sizeof got,cudaMemcpyDeviceToHost));++total;
++  if(i<2){if(got.at!=(i?112:104)||got.kind!=1){std::fprintf(stderr,"same endpoint but wrong first gate\n");return 7;}++seams;}
++  if(i==6&&got.kind<3)return 7;if(i==9&&got.kind!=2)return 7;
++  if(!got.kind)continue;accept++;forces+=got.kind>=3;atlimit+=got.kind==2;crop+=hi-low+1<width;
++  if(got.n>got.capacity)return 4;
++  std::vector<unsigned> actual(got.cell,got.cell+got.n);std::sort(actual.begin(),actual.end());
++  for(auto q:actual)if(int(advref::X(q))-16384<0||int(advref::Y(q))-16384<0||int(advref::X(q))-16384>=width||int(advref::Y(q))-16384>=width){++cross;break;}
++  if(got.n>got.capacity||got.at!=expect.at||got.kind!=expect.kind||actual!=expect.cell){std::fprintf(stderr,"FAIL case=%d got=(%d,%u,%u) expected=(%d,%u,%zu)\n",i,got.at,got.kind,got.n,expect.at,expect.kind,expect.cell.size());return 4;}
++ }
++ // Outstanding peeled edits, insufficient quanta and exhausted sparse storage must
++ // all leave kind=0. An old candidate's successful result must not leak through.
++ for(int k=0;k<3;k++){GpuSoupCompactHeader h{};h.gen=500;h.min_y=0;h.max_y=255;h.peeled_cnt=k==0;
++   std::vector<uint64_t> all(2*256*4,~uint64_t(0));ck(cudaMemcpy(d,all.data(),all.size()*8,cudaMemcpyHostToDevice));
++   check_kernel<<<1,256>>>(4,h,d,k==1?504:25000,o);ck(cudaGetLastError());GpuSparse48Snapshot z{};ck(cudaMemcpy(&z,o,sizeof z,cudaMemcpyDeviceToHost));if(z.kind)return 8;++refusals;}
++ std::printf("SPARSE48_EDGE_QA seam_histories=%u p160=%u elapsed=%u guard_refusals=%u\n",seams,high,atlimit,refusals);
++ cudaFree(d);cudaFree(o);std::printf("SPARSE48_GATE_QA %u/%u native-first events, %u cropped, %u outside original board, %u check gates; exact generation, reason, current cells and per-cell native 48-tile activity\n",accept,total,crop,cross,forces);
++ return accept>=145&&crop>=100&&forces>=10&&cross>0&&atlimit>0&&high==2&&seams==2&&refusals==3?0:5;
++}
++}
++int main(){return golx::cuda::test();}
+--- /dev/null
++++ b/scripts/check-sparse48.sh
+@@ -0,0 +1,9 @@
++#!/usr/bin/env sh
++# Offline CUDA test on bounded synthetic unbounded-coordinate continuations.
++# Usage: sh scripts/check-sparse48.sh /path/to/existing/cuda-cmake-build
++set -eu
++root=$(CDPATH='' cd "$(dirname -- "$0")/.." && pwd)
++build=$(CDPATH='' cd "${1:-$root/build}" && pwd)
++nvcc=${NVCC:-nvcc}
++"$nvcc" -std=c++17 -O3 -arch=sm_75 -DGOLX_HAS_CUDA=1 -I"$root/include" -I"$root/src/cuda" "$root/tests/sparse48/check.cu" "$build/libgolx_lib.a" -Xcompiler=-pthread -o "$build/check-sparse48"
++"$build/check-sparse48"
+--- /dev/null
++++ b/scripts/check-sparse48-native.py
+@@ -0,0 +1,20 @@
++"""Unscored full native gate differential, original cold scope and input. No raw records exported.
++Usage: python3 scripts/check-sparse48-native.py EXISTING_CUDA_BUILD [optional seed].
++Original flags (incl. OR48 / fleet) may be inherited; this forces the opt-in feature being audited.
++"""
++from pathlib import Path
++import re,shlex,sys,subprocess as sp,os,tempfile
++root=Path(__file__).resolve().parents[1];build=Path(sys.argv[1]).resolve();seed=sys.argv[2] if len(sys.argv)>2 else 'gpubench_tlife_'
++flags=(build/'CMakeFiles/golx_lib.dir/flags.make').read_text();opts=[a for k in ('CXX_DEFINES','CXX_INCLUDES','CXX_FLAGS') for m in [re.search('^'+k+r' = ?(.*)$',flags,re.M)] if m for a in shlex.split(m[1])]
++extra=re.search(r'^# Custom defines: .*?/soup_engine.cpp.o_DEFINES = (.*)$',flags,re.M)
++if extra:opts.extend('-D'+x for x in extra[1].split(';') if x)
++link=[x for x in shlex.split((build/'CMakeFiles/golx.dir/link.txt').read_text()) if not x.startswith('-Wl,--dependency-file=')]
++with tempfile.TemporaryDirectory(dir=build) as d:
++ d=Path(d);o=d/'verify.o';exe=d/'verify';sp.run([link[0],*opts,'-DGOLX_VERIFY_SPARSE48=1','-I'+str(root/'src/engines'),'-c',str(root/'src/engines/soup_engine.cpp'),'-o',o],cwd=build,check=True)
++ link.insert(link.index('-o'),str(o));link[link.index('-o')+1]=str(exe);sp.run(link,cwd=build,check=True)
++ p=sp.run([exe,'soup','--rule','B3/S2-i34q','--sym','C1','-n','50000','--max-gen','25000','-s',seed,'--backend','gpu','--threads','2','--json',d/'report.json'],cwd=build,env={**os.environ,'GOLX_GPU_SOUP_SPARSE48':'1'},capture_output=True,text=True,check=True)
++ matches=[list(map(int,m)) for m in re.findall(r'SPARSE48_NATIVE_PART matched=(\d+) wrong=(\d+) unvisited=(\d+) escaped=(\d+) fixed=(\d+) limit=(\d+) population=(\d+) forced=(\d+)',p.stderr)]
++ if len(matches)!=2: raise RuntimeError('missing native worker gate records: '+p.stderr[-1400:]);
++ total=list(map(sum,zip(*matches)));ok=total[0]>=250 and total[1]==0 and total[2]==0 and total[3]>0 and total[6]>0 and total[7]>0
++ print('SPARSE48_NATIVE_QA',*total,'ok='+str(ok));
++ if not ok: print('\n'.join(row for row in p.stderr.splitlines() if row.startswith('SPARSE48_WRONG'))[:1600]);sys.exit(1)
+--- /dev/null
++++ b/docs/SPARSE48_EXPERIMENT.md
+@@ -0,0 +1,18 @@
++# Experimental device-resident sparse continuation
++
++`GOLX_GPU_SOUP_SPARSE48=1` is opt-in. The rule dispatcher first verifies the full 512-entry supported non-totalistic rule. The extension consumes ordinary unpeeled 64-, 128- and 256-wide **nonterminal** CPU promotions. Original sampled records, already-peeled packets, higher-period terminal extraction, count limits and the cold engine timer are not replaced.
++
++A thread block holds moving, signed-coordinate 16×16 tiles from a single soup. A warp expands one tile to its exact 32×32 eight-generation light cone; the saved phases are `g+8` and `g+7`. A job stops at the first native eight-generation event, comparing **all four** even and odd phases with the incoming pair. Its output contains the exact generation, reason, all live coordinates, and the native 48×48 active-tile bit for each cell. A period-triggered event is an invitation for the original host test, not proof of stability. Only successful native classification is committed. The original pre-advance packet remains available if the sparse arena, coordinate range, checkpoint size, or verification fails. No record is discarded by the bounds.
++
++`GOLX_SOUP_SPARSE48_STATS=1` logs attempted and accepted checkpoints per worker. The fixed-size speculative packets, their allocations, every launch and transfer are inside the original timed search. Current device resources for SM75 on the 12.8 compiler: 52 registers and 38,048 bytes shared per block, no spills. This is an experiment, not a measured end-to-end speedup.
++
++## Independent checks
++
++With an existing Linux CUDA CMake build and its usual release options:
++
++```sh
++sh scripts/check-sparse48.sh build
++python3 scripts/check-sparse48-native.py build
++```
++
++The first program directly runs the production device kernel against an independent point-set truth-table stepper on synthetic crops, 16-/48-cell seams, an oscillator of period 160, elapsed-limit cases, escapes and refused work. The second relinks an **unscored** native host receiver. It still executes every original CPU continuation and compares the first exact checkpoint against the GPU receipt, including every cell and activity bit. It requires at least 250 checked original-seed receipts and zero mismatches/unvisited receipts. The extra native computation exists only in the verification binary, never in the speed measurement. Both checks require an actual CUDA GPU; building them without a GPU is not an execution pass.
