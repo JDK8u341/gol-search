@@ -1,0 +1,261 @@
+--- a/src/engines/gun_engine.cpp
++++ b/src/engines/gun_engine.cpp
+@@ -2,6 +2,7 @@
+ #include "gun_compact_motion.hpp"
+ #include "gun_flight.hpp"
+ #include "gun_adaptive_rows.hpp"
++#include "gun_rule_fleet.hpp"
+ #include "golx/engines/gun_engine.hpp"
+ 
+ #include <algorithm>
+@@ -1144,7 +1145,10 @@
+     int64_t dx;
+     int64_t dy;
+ };
+-using MotionCache = std::unordered_map<uint64_t, ShipMotion>;
++// One immutable search rule and one owner per verifier worker.
++struct MotionCache : std::unordered_map<uint64_t, ShipMotion> {
++    std::unique_ptr<detail::RuleFlightAtlas> rule_orbits;
++};
+ 
+ // A routine stops only at its own exact necessary-condition probe. Each
+ // suspended Pattern2D belongs to its coroutine frame; the scheduler either
+@@ -1216,6 +1220,14 @@
+     const bool use_flight = cfg.max_time_sec <= 0 && rule.kind==RuleKind::B3S23 &&
+         []{const char* e=std::getenv("GOLX_GUN_FLIGHT");return e&&std::string_view(e)=="1";}();
+     const bool use_mixed = use_flight && [] {const char* e=std::getenv("GOLX_GUN_FLIGHT_MIXED");return e&&std::string_view(e)=="1";}();
++    const bool rule_fleet=cfg.max_time_sec<=0 && compiled.tier()==KernelTier::IntPatch &&
++        []{const char*v=std::getenv("GOLX_GUN_RULE_FLEET");return v&&std::string_view(v)=="1";}();
++    std::unique_ptr<detail::RuleFleet> analytic;
++    if(rule_fleet) {
++        analytic=std::make_unique<detail::RuleFleet>();
++        if(!motions.rule_orbits || !motions.rule_orbits->uses(compiled))
++            motions.rule_orbits=std::make_unique<detail::RuleFlightAtlas>(compiled);
++    }
+     detail::FlightPlan flight;
+     auto flight_cache=[]() -> detail::FlightCache& {thread_local detail::FlightCache c;return c;};
+     auto strip_outward_ships = [&](const SparseTileGrid& grid, Pattern2D& out_core,
+@@ -1224,6 +1236,8 @@
+         had_ships = false;
+         std::vector<MooreComponent> comps = extract_moore_components(grid);
+         if(use_flight && &grid==&sim)flight.load(comps,flight_cache());
++        const bool own = rule_fleet && &grid == &sim;
++        if (own) analytic->start();
+         if (comps.size() < 2) return false;
+ 
+         struct CompTag {
+@@ -1242,6 +1256,7 @@
+                 if (pattern.width <= 8 && pattern.height <= 8) {
+                     for (const auto& [x, y] : pattern.cells) key |= 1ULL << (8 * y + x);
+                 }
++                if (own && key) analytic->add(ct.mc, motions.rule_orbits->get(key));
+                 const auto it = key ? motions.find(key) : motions.end();
+                 if (it != motions.end()) {
+                     ct.si = it->second;
+@@ -1558,6 +1573,9 @@
+ 
+     auto advance_flight=[&](int end,bool settling) {
+         const int span=end-cur_g;
++        if(rule_fleet)return analytic->advance(sim,span,[&](uint64_t p){
++            pop_hist.push_back(p);++cur_g;return !(settling&&(cur_g&63)==0&&cur_g<end&&is_pop_settled());
++        });
+         if(!use_flight || span<=0)return true;
+         if(!flight.prove(span)){
+             if(!use_mixed){flight.reset();return true;}
+--- /dev/null
++++ b/src/engines/gun_rule_fleet.hpp
+@@ -0,0 +1,128 @@
++#pragma once
++#include "golx/core/bit_sim.hpp"
++#include <array>
++#include <algorithm>
++#include <bit>
++#include <cstdint>
++#include <unordered_map>
++#include <vector>
++#include <numeric>
++
++namespace golx::detail {
++struct RuleFlightPhase {uint64_t bits=0;int x=0,y=0,w=0,h=0,pop=0;};
++struct RuleFlightOrbit {int p=0,dx=0,dy=0;std::array<RuleFlightPhase,5> ph;};
++// Per immutable search rule and per worker. Every accepted phase is obtained
++// from literal execution, not from an assumed spaceship catalogue. Five is a
++// bounded optional search: longer orbits simply remain on the native path.
++class RuleFlightAtlas {
++ const CompiledRule* compiled;
++ std::unordered_map<uint64_t,RuleFlightOrbit> m;
++public:
++ explicit RuleFlightAtlas(const CompiledRule& cr):compiled(&cr){}
++ bool uses(const CompiledRule& cr) const {return compiled==&cr;}
++ static uint64_t pack(const Pattern2D& q) {
++   if(q.cells.empty()||q.width<1||q.height<1||q.width>8||q.height>8)return 0;
++   uint64_t bits=0;
++   for(auto[x,y]:q.cells) {
++     if(unsigned(x)>=unsigned(q.width)||unsigned(y)>=unsigned(q.height))return 0;
++     bits|=uint64_t(1)<<(8*y+x);
++   }
++   return bits;
++ }
++ const RuleFlightOrbit* get(uint64_t bits) {
++ if (!bits || compiled->spec().lut[0] || !(bits & 255u) ||
++     !(bits & UINT64_C(0x0101010101010101))) return nullptr;
++ const auto& cr = *compiled;
++ if (auto it = m.find(bits); it != m.end()) return &it->second;
++ if (m.size() >= 4096) return nullptr;
++ RuleFlightOrbit o;
++ // A step radius of one and 24 blank cells protect every sampled state even
++ // under the fastest possible front. Use the actual compiled rule's LUT.
++ uint64_t in[64]{},out[64]{};for(int y=0;y<8;++y)in[y+24]=((bits>>(8*y))&255u)<<24;
++ for(int t=0;t<=5;t++){int x0=64,x1=0,y0=64,y1=0;uint64_t occ=0,bb=0;
++  for (int y=24-t; y<32+t; ++y) {
++    if (in[y]) {occ|=in[y];y0=std::min(y0,y);y1=y;}
++  }
++  if (!occ) break;
++  x0=std::countr_zero(occ);x1=63-std::countl_zero(occ);if(x1-x0>=8||y1-y0>=8)break;
++  for(int y=y0;y<=y1;++y)bb|=(in[y]>>x0)<<(8*(y-y0));
++  if(t&&bb==bits){o.p=t;o.dx=x0-24;o.dy=y0-24;break;}if(t==5)break;
++  o.ph[t]={bb,x0-24,y0-24,x1-x0+1,y1-y0+1,int(std::popcount(bb))};
++  cr.step_64x64(in,out);std::copy_n(out,64,in);
++ }
++ return &m.emplace(bits,o).first->second;
++ }};
++class RuleFleet {
++ struct O{int64_t x,y;const RuleFlightOrbit*o;};struct B{int64_t x0,y0,x1,y1;};
++ std::vector<O> o,live;std::vector<B> paths;std::vector<uint8_t> bad;
++ static B box(O z,int t){auto&p=z.o->ph[t%z.o->p];int64_t x=z.x+p.x+int64_t(t/z.o->p)*z.o->dx,y=z.y+p.y+int64_t(t/z.o->p)*z.o->dy;return {x,y,x+p.w-1,y+p.h-1};}
++ static B path(O z,int n){B b=box(z,0);for(int k=0;k<z.o->p&&k<n;k++){auto a=box(z,k),c=box(z,k+((n-1-k)/z.o->p)*z.o->p);
++    b={std::min({b.x0,a.x0,c.x0}),std::min({b.y0,a.y0,c.y0}),std::max({b.x1,a.x1,c.x1}),std::max({b.y1,a.y1,c.y1})};}return b;}
++ static bool far(B a,B b){return a.x1+2<b.x0||b.x1+2<a.x0||a.y1+2<b.y0||b.y1+2<a.y0;}
++ // At common phase r, both boxes translate linearly with integer q in
++ // t=r+q*lcm(p1,p2). Intersect the two closed integer q intervals where
++ // the axis projections might be within two cells. A possible contact
++ // keeps BOTH movers native, not just one of them.
++ static int64_t floordiv(int64_t a,int64_t b){return a>=0?a/b:-((-a+b-1)/b);}
++ static bool axis(int64_t d,int64_t v,int64_t lower,int64_t upper,int64_t&lo,int64_t&hi){
++   if(!v)return d>=lower&&d<=upper;
++   if(v<0)return axis(-d,-v,-upper,-lower,lo,hi);
++   lo=std::max(lo,-floordiv(d-lower,v));hi=std::min(hi,floordiv(upper-d,v));return lo<=hi;
++ }
++ static bool near_some(B a,B b,int64_t vx,int64_t vy,int64_t maxk){int64_t lo=0,hi=maxk;
++    return axis(a.x0-b.x0,vx,-(a.x1-a.x0)-2,b.x1-b.x0+2,lo,hi)&&axis(a.y0-b.y0,vy,-(a.y1-a.y0)-2,b.y1-b.y0+2,lo,hi);
++ }
++ static bool disjoint(O a,O b,int n){int l=std::lcm(a.o->p,b.o->p),vx=a.o->dx*(l/a.o->p)-b.o->dx*(l/b.o->p),vy=a.o->dy*(l/a.o->p)-b.o->dy*(l/b.o->p);
++   for (int ph=0; ph<l && ph<n; ++ph) {
++     if (near_some(box(a,ph),box(b,ph),vx,vy,(n-1-ph)/l)) return false;
++   }
++   return true;
++ }
++ static void paint(SparseTileGrid&g,O z,int t,bool on){auto b=box(z,t);for(uint64_t v=z.o->ph[t%z.o->p].bits;v;v&=v-1){int k=std::countr_zero(v);g.set_cell(b.x0+(k&7),b.y0+(k>>3),on);}}
++ static bool has(const SparseTileGrid&g,B b){int phase=g.generation()&1;auto&ts=g.tiles();
++  for(auto ty=b.y0>>5;ty<=b.y1>>5;++ty)for(auto tx=b.x0>>5;tx<=b.x1>>5;++tx){int i=g.find_tile_index(int32_t(tx),int32_t(ty));if(i<0||!ts[i].phase_pop[phase])continue;
++    int x0=std::max<int64_t>(0,b.x0-32*tx),x1=std::min<int64_t>(31,b.x1-32*tx),y0=std::max<int64_t>(0,b.y0-32*ty),y1=std::min<int64_t>(31,b.y1-32*ty);uint32_t mask=(~0u<<x0)&(~0u>>(31-x1));for(int y=y0;y<=y1;++y)if(ts[i].phase_rows[phase][y]&mask)return true;}return false;}
++ static B section(O z,int t,int h){B a=box(z,t);int p=z.o->p;for(int i=0;i<p&&i<h;i++){
++  auto b=box(z,t+i),c=box(z,t+i+((h-1-i)/p)*p);a={std::min({a.x0,b.x0,c.x0}),std::min({a.y0,b.y0,c.y0}),std::max({a.x1,b.x1,c.x1}),std::max({a.y1,b.y1,c.y1})};}return a;}
++public:
++ void start(){o.clear();}
++ void add(const MooreComponent&c, const RuleFlightOrbit*orb){if(orb&&orb->p&&(orb->dx||orb->dy))o.push_back({c.min_x,c.min_y,orb});}
++ // Resets only at original checkpoint boundaries. Each positive observer
++ // callback corresponds to exactly one native generation; callers retain
++ // their own chronological population/settlement/deadline policy. There
++ // is at least one nonempty periodic mover during each such callback. If
++ // all movers become native, return before stepping and let the caller's
++ // original loop perform every subsequent check (including extinction).
++ template<class Observe> bool advance(SparseTileGrid&sim,int n,Observe observe){
++  live.clear();if(o.empty()||n<8||o.size()>64){o.clear();return true;}
++  bad.assign(o.size(),0);paths.clear();for(auto z:o)paths.push_back(path(z,n));
++  for(size_t i=0;i<o.size();++i)for(size_t j=0;j<i;++j)if(!far(paths[i],paths[j])&&!disjoint(o[i],o[j],n))bad[i]=bad[j]=1;
++  for (size_t i=0; i<o.size(); ++i) {
++    if (!bad[i]) live.push_back(o[i]);
++  }
++  o.clear();
++  for(auto z:live)paint(sim,z,0,false);
++  for(int t=0;t<n&&!live.empty();){int h=std::min(16,n-t);
++   // Within this block the native residual cannot propagate farther than h-1.
++   // If the coarse box is inconclusive, reduce the shared horizon. At one tick,
++   // return each actual-contact mover to the residual BEFORE the rule is evaluated.
++   for(;;){uint64_t hazard=0;
++    for(size_t i=0;i<live.size();++i){B b=section(live[i],t,h);int pad=h+1;b.x0-=pad;b.x1+=pad;b.y0-=pad;b.y1+=pad;
++     if(!has(sim,b))continue;
++     if(h==1){bool hits=false;auto bb=box(live[i],t);for(uint64_t v=live[i].o->ph[t%live[i].o->p].bits;v&&!hits;v&=v-1){int k=std::countr_zero(v);auto x=bb.x0+(k&7),y=bb.y0+(k>>3);hits=has(sim,B{x-2,y-2,x+2,y+2});}if(!hits)continue;}
++     hazard|=uint64_t(1)<<i;}
++    if (!hazard) break;
++    if (h>1) {h=(h+1)/2;continue;}
++    size_t k=0;for(size_t i=0;i<live.size();++i){if(hazard&(uint64_t(1)<<i))paint(sim,live[i],t,true);else live[k++]=live[i];}live.resize(k);break;
++   }if(live.empty())break;std::array<uint64_t,16> extra{};
++   for(auto z:live)for(int j=0;j<h;++j)extra[j]+=z.o->ph[(t+j+1)%z.o->p].pop;
++   for(int j=0;j<h;++j){sim.step();if(!observe(sim.population()+extra[j])){
++      // Preserve the complete world even at the first rejecting observation.
++      for(auto z:live)paint(sim,z,t+j+1,true);
++      live.clear();return false;
++    }}
++   t+=h;if(t==n)for(auto z:live)paint(sim,z,t,true);
++  }live.clear();return true;
++ }
++};
++}
+--- /dev/null
++++ b/tests/test_gun_rule_fleet.cpp
+@@ -0,0 +1,63 @@
++#include "../src/engines/gun_rule_fleet.hpp"
++#include "golx/cuda/gpu_rule_plan.hpp"
++#include "golx/rules/rule_ir.hpp"
++#include <algorithm>
++#include <array>
++#include <cstdio>
++#include <random>
++#include <stdexcept>
++using namespace golx;
++namespace {
++void need(bool b,const char*m){if(!b)throw std::runtime_error(m);}
++using XY=std::vector<std::pair<int64_t,int64_t>>;
++XY cells(const SparseTileGrid&g){int64_t ox=0,oy=0;auto p=g.to_pattern(&ox,&oy);XY a;for(auto[x,y]:p.cells)a.emplace_back(x+ox,y+oy);std::sort(a.begin(),a.end());return a;}
++void paint(SparseTileGrid&g,uint64_t b,int64_t x,int64_t y){for(;b;b&=b-1){int k=std::countr_zero(b);g.set_cell(x+(k&7),y+(k>>3),true);}}
++struct LiteralOrbit {int p=0,dx=0,dy=0; bool fits=true;};
++LiteralOrbit literal(uint64_t bits,const CompiledRule&cr){SparseTileGrid g(&cr);paint(g,bits,-39,37);auto init=cells(g);bool fits=true;for(int t=1;t<=5;++t){g.step();int64_t x0,y0,x1,y1;if(!g.bounding_box(x0,y0,x1,y1))break;
++ fits = fits && x1-x0<8 && y1-y0<8;
++ if(g.population()!=init.size())continue;int dx=x0+39,dy=y0-37;bool ok=true;for(auto[x,y]:init)ok=ok&&g.get_cell(x+dx,y+dy);if(ok)return {t,dx,dy,fits};}return {};}
++}
++int main(){
++ std::mt19937 rng(431573);uint64_t checked=0,orbits=0,runs=0,worlds=0,positive=0,stops=0,partial=0,raw_prefixes=0;
++ for(const char*r:{"B3/S2-i34q","B3/S23","B36/S23"}){
++ const auto spec=parse_rule(r);CompiledRule cr(spec);detail::RuleFlightAtlas atlas(cr);
++ auto st=cuda::build_gpu_ship_peel_table(cr);std::vector<uint64_t> movers,east,west;
++ for(unsigned i=0;i<st.num_entries;++i){auto&e=st.entries[i];movers.push_back(e.bb);if(e.dx>0&&!e.dy)east.push_back(e.bb);if(e.dx<0&&!e.dy)west.push_back(e.bb);}
++ need(!movers.empty(),"no fixtures");
++ std::vector<uint64_t> cases=movers;for(unsigned k=1;k<512;++k){uint64_t b=((k&7u)|((k>>3&7u)<<8)|((k>>6&7u)<<16));if((b&255)&&(b&0x10101u))cases.push_back(b);}
++ for(int k=0;k<600;++k){const int w=1+rng()%8,h=1+rng()%8;uint64_t b=1;for(int i=0;i<1+int(rng()%19);i++)b|=uint64_t(1)<<(8*(rng()%h)+rng()%w);cases.push_back(b);}
++ for(auto b:cases){auto*o=atlas.get(b);need(o!=nullptr,"unexpected atlas miss");auto e=literal(b,cr);if(e.p && e.fits)need(o->p!=0,"missed first in-bounds recurrence");
++   if(o->p){++orbits;
++   need(o->p==e.p&&o->dx==e.dx&&o->dy==e.dy,"wrong first recurrence or displacement");SparseTileGrid g(&cr);paint(g,b,-39,37);for(int t=0;t<=2*o->p+1;t++){auto& f=o->ph[t%o->p];int64_t x=-39+int64_t(t/o->p)*o->dx+f.x,y=37+int64_t(t/o->p)*o->dy+f.y;need(g.population()==unsigned(f.pop),"orbit population");
++   for(auto z=f.bits;z;z&=z-1){int k=std::countr_zero(z);need(g.get_cell(x+(k&7),y+(k>>3)),"orbit phase");}g.step();++raw_prefixes;}
++ }++checked;}
++ for(unsigned sample=0;sample<210;sample++){
++  SparseTileGrid start(&cr);int kind=sample%9;auto ship=[&](const std::vector<uint64_t>&v){return v[rng()%v.size()];};
++  int64_t ox=(int(rng()%5)-2)*32-1,oy=(int(rng()%5)-2)*32+1;
++  if(kind==0)paint(start,ship(movers),ox,oy);
++  else if(kind==1||east.empty()||west.empty()){paint(start,ship(movers),ox-25,oy+7);paint(start,ship(movers),ox+36,oy-17);}
++  else if(kind==2){paint(start,ship(east),ox-16,oy);paint(start,ship(west),ox+16,oy+int(rng()%3));}
++  else if(kind==3){paint(start,ship(east),ox-23,oy);paint(start,0x303u,ox+8,oy);}
++  else if(kind==4){for(int i=0;i<8;++i)paint(start,ship(east),ox+int(rng()%9),oy+i*10);}
++  else if(kind==5){paint(start,ship(east),ox-24,oy);for(int i=0;i<11;++i)start.set_cell(ox+rng()%7,oy+rng()%7,true);}
++  else if(kind==6){paint(start,ship(east),ox-15,oy);paint(start,ship(west),ox+15,oy+19);paint(start,0x303u,ox,oy+8);}
++  else if(kind==7){for(int i=0;i<4;++i)paint(start,ship(movers),ox-35+rng()%70,oy-35+rng()%70);}
++  else{for(int i=0;i<65;++i)paint(start,ship(east),ox+(i%9)*12,oy+(i/9)*12);}
++  if(sample%3==0)paint(start,0x303u,ox+4,oy+27);if(sample%4==1)paint(start,7,ox+2,oy-9);
++  auto cs=extract_moore_components(start);std::vector<uint64_t> pops;std::vector<XY> truth;SparseTileGrid ref=start;
++  int horizon=kind==8?16:52+int(rng()%63);for(int i=0;i<=horizon;i++){pops.push_back(ref.population());truth.push_back(cells(ref));ref.step();}
++  for(int bound:std::array<int,6>{1,7,8,15,31,horizon}){bound=std::min(bound,horizon);for(int stop:std::array<int,3>{0,std::max(1,bound/2),bound}){
++    SparseTileGrid cur=start;detail::RuleFleet plan;plan.start();for(auto&c:cs)plan.add(c,atlas.get(atlas.pack(c.pattern)));int t=0;
++    bool ok=plan.advance(cur,bound,[&](uint64_t p){++t;need(t<=bound&&p==pops[t],"wrong observed population");return !stop||t!=stop;});
++    if(t>0)++positive;if(!ok){need(t==stop&&cells(cur)==truth[t],"wrong first stop tick/phase");++stops;++worlds;}
++    else{need(!stop||t<stop,"missed stop");if(t<bound&&t>0)++partial;need(cells(cur)==truth[t],"wrong materialized fallback");++worlds;
++      while(t<bound&&(!stop||t<stop)){cur.step();++t;need(cur.population()==pops[t],"wrong fallback population");}
++      need(cells(cur)==truth[t],"wrong final phase");++worlds;}
++    ++runs;
++  }}
++ }
++ }
++ need(orbits>100&&positive>1000&&stops>500&&partial>10,"missing positive/demotion/stop cases");
++ std::printf("%llu source orbits incl %llu certified, %llu literal phases; %llu mixed prefix/stop cases, %llu full materialized worlds, %llu analytical, %llu exact first stops, %llu partial native handoffs\n",
++ (unsigned long long)checked,(unsigned long long)orbits,(unsigned long long)raw_prefixes,(unsigned long long)runs,(unsigned long long)worlds,(unsigned long long)positive,(unsigned long long)stops,(unsigned long long)partial);
++}
