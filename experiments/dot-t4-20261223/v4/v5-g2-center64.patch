@@ -1,0 +1,160 @@
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -887,6 +887,8 @@
+ //   - Clean Stage B2 (256x256) promotion on border_128 (or exact Stage-A fallback
+ //     if a peeled-ship soup ever aborts!)
+ // -----------------------------------------------------------------------------
++
++#include "center64_b128.cuh"
+ 
+ template <GpuRuleTier Tier, bool Columns = false>
+ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __restrict__ d_init_64,
+@@ -1019,7 +1021,7 @@
+         if (b_idx >= total_b) break;
+ 
+         if constexpr (Columns) {
+-            if (!bypass_stage_a && d_b_in_meta[b_idx].gen < 0) {
++            if (!bypass_stage_a && d_b_in_meta[b_idx].gen == -1) {
+                 __syncthreads();
+                 continue;
+             }
+@@ -1038,6 +1040,7 @@
+             s_loop_flags[1] = 0u;
+         }
+ 
++        unsigned compact_exit=0u;
+         uint32_t soup_local_idx = 0u;
+         int gen = 0;
+         uint4 cur = make_uint4(0u, 0u, 0u, 0u);
+@@ -1055,6 +1058,9 @@
+             const StageBMeta meta = d_b_in_meta[b_idx];
+             soup_local_idx = meta.local_idx;
+             gen = meta.gen;
++            if constexpr(Columns) if(gen < -1) {
++                const unsigned tag=unsigned(-2-gen);compact_exit=tag&15u;gen=int(tag>>4);
++            }
+             if (tid >= 32u && tid < 96u) {
+                 const uint2 r = reinterpret_cast<const uint2*>(
+                     d_b_in_cur + static_cast<size_t>(b_idx) * 64)[tid - 32u];
+@@ -1073,12 +1079,12 @@
+         const bool can_peel = has_ships && !is_sample && !bypass_stage_a;
+         const bool enable_hash_period = !is_sample && (max_gen >= 2048);
+ 
+-        bool p2_eq = false;
++        bool p2_eq = (compact_exit&1u)!=0;
+         bool border_128 = false;
+-        bool empty_128 = false;
+-        bool odd_phase = false;
+-        bool hash_periodic = false;
+-        bool hash_use_p1 = false;
++        bool empty_128 = (compact_exit&2u)!=0;
++        bool odd_phase = (compact_exit&12u)==4u;
++        bool hash_periodic = (compact_exit&8u)!=0;
++        bool hash_use_p1 = (compact_exit&12u)==12u;
+         int steps_in_b = 0;
+         int steps_since_peel = 1000000;
+         int hash_cnt = 0;
+@@ -1101,7 +1107,7 @@
+         };
+ 
+         uint32_t awake_cols = 15u;
+-        while (gen + 2 <= limit_gen) {
++        while (!compact_exit && gen + 2 <= limit_gen) {
+             // Ship removal edits the current phase after the votes. Always
+             // recompute the following pair. All lanes still publish halos
+             // and reach both block barriers, including sleeping warps.
+@@ -3545,6 +3551,12 @@
+                 base_idx,sample_count,sl.d_counts,fleet);
+             if (cudaGetLastError() != cudaSuccess) return false;
+         }
++        const char* compact=std::getenv("GOLX_GPU_B128_CENTER64");
++        if(compact&&compact[0]=='1'&&!compact[1]&&!bypass_stage_a&&max_gen>0){
++            center64_b128_kernel<<<(cnt+3u)/4u,128,0,sl.stream>>>(sl.d_b_in_cur,sl.d_b_in_prev,
++                sl.d_b_in_meta,base_idx,sample_count,max_gen,limit_gen,allow_odd_phase,sl.d_counts);
++            if(cudaGetLastError()!=cudaSuccess)return false;
++        }
+     }
+ 
+     if (max_gen > 0) {
+--- /dev/null
++++ b/src/cuda/center64_b128.cuh
+@@ -0,0 +1,79 @@
++// Non-sampled promoted boards entirely inside the middle 64 square can often
++// finish B without ever reaching the 128 rim. Conservatively retry an untouched
++// original A checkpoint on any two-phase guard contact, cap, or ambiguity.
++__global__ void center64_b128_kernel(uint64_t* __restrict__ cur64,
++        uint64_t* __restrict__ prev64,StageBMeta* __restrict__ meta,
++        uint64_t base,uint64_t samples,int max_gen,int limit,bool allow_odd,
++        const BatchCounters* __restrict__ counts) {
++    constexpr unsigned full=0xffffffffu;
++    const unsigned id=blockIdx.x*4u+threadIdx.x/32u;
++    if(id>=counts->n_b_in)return;
++    const auto input=meta[id];int g=input.gen;
++    if(g<0||base+input.local_idx<samples||g>=limit||limit>0x07ffffff)return;
++    const int lane=threadIdx.x&31;
++    auto* a=reinterpret_cast<uint2*>(cur64+size_t(id)*64u);
++    auto* p=reinterpret_cast<uint2*>(prev64+size_t(id)*64u);
++    uint2 c0=a[2*lane],c1=a[2*lane+1],p0=p[2*lane],p1=p[2*lane+1];
++    auto edge=[&](uint2 x,uint2 y,uint2 w,uint2 z){
++        const unsigned lo=x.x|y.x|w.x|z.x,hi=x.y|y.y|w.y|z.y;
++        return (lo&3u)||(hi&0xc0000000u)||((lane==0||lane==31)&&(lo|hi));
++    };
++    if(__any_sync(full,edge(c0,c1,p0,p1)))return;
++    auto step=[&](uint2 x,uint2 y,uint2& xx,uint2& yy){
++        uint2 n=make_uint2(__shfl_up_sync(full,y.x,1),__shfl_up_sync(full,y.y,1));
++        uint2 s=make_uint2(__shfl_down_sync(full,x.x,1),__shfl_down_sync(full,x.y,1));
++        if(lane==0)n=make_uint2(0,0);if(lane==31)s=make_uint2(0,0);
++        xx=detail::eval_rule_row64_tier<GpuRuleTier::IntPatch,true>(c_soup_plan,nullptr,0,0,n,x,y);
++        yy=detail::eval_rule_row64_tier<GpuRuleTier::IntPatch,true>(c_soup_plan,nullptr,0,0,x,y,s);
++    };
++    auto pc=[](uint2 x,uint2 y){return __popc(x.x)+__popc(x.y)+__popc(y.x)+__popc(y.y);};
++    auto sum=[&](unsigned v){for(int k=16;k;k/=2)v+=__shfl_xor_sync(full,v,k);return v;};
++    auto row_hash=[](uint2 v,int y,uint64_t& a,uint64_t& b){
++        if(!(v.x|v.y))return;
++        // Embed the row exactly as the 128 kernel: words [0,low,high,0].
++        const uint64_t lo=uint64_t(v.x)<<32,hi=v.y;
++        const uint64_t t=uint64_t(y+33)*0x9e3779b97f4a7c15ull;
++        a^=soup_hash_mix64(lo^t^(hi*0x517cc1b727220a95ull));
++        b^=soup_hash_mix64(hi^(t*3ull)^(lo*0x94d049bb133111ebull));
++    };
++    int count=0,candidate=0,seek=0;unsigned seek_pop=0,kept_pop=0,flags=0;
++    uint64_t kept0=0,kept1=0;
++    while(g+2<=limit){
++        uint2 q0,q1,r0,r1;step(c0,c1,q0,q1);step(q0,q1,r0,r1);g+=2;
++        if(__any_sync(full,edge(q0,q1,r0,r1)))return;
++        const bool same=__all_sync(full,!(c0.x^r0.x||c0.y^r0.y||c1.x^r1.x||c1.y^r1.y));
++        const bool empty=!__any_sync(full,r0.x|r0.y|r1.x|r1.y|q0.x|q0.y|q1.x|q1.y);
++        const bool odd=same&&allow_odd&&g>=4&&__all_sync(full,!(p0.x^q0.x||p0.y^q0.y||p1.x^q1.x||p1.y^q1.y));
++        c0=r0;c1=r1;p0=q0;p1=q1;
++        if(same||empty){flags=(same?1u:0u)|(empty?2u:0u)|(odd?4u:0u);break;}
++        if(max_gen<2048)continue;
++        if(seek>0){
++            seek-=2;
++            const unsigned pcur=sum(pc(c0,c1)),pprev=sum(pc(p0,p1));
++            if(pprev<=seek_pop){flags=8u|4u;break;}
++            if(pcur<=seek_pop||seek<=0){flags=8u;break;}
++        }
++        if(!seek&&g>=256&&(g&7)==0){
++            uint64_t a0=0,a1=0;row_hash(c0,2*lane,a0,a1);row_hash(c1,2*lane+1,a0,a1);
++            a0=warp_xor_u64(a0);a1=warp_xor_u64(a1);unsigned pop=sum(pc(c0,c1));
++            // Distributed copy of PeriodHistory: choose the most recent actual
++            // pair+population match, confirm its period on the next sample.
++            const int slot=count&31;
++            const unsigned matches=__ballot_sync(full,lane<count&&a0==kept0&&a1==kept1&&pop==kept_pop);
++            bool found=candidate>0&&candidate<=count&&((matches>>((count-candidate)&31))&1u);
++            if(!found){unsigned ordered=__funnelshift_r(matches,matches,slot);
++                const int d=ordered?__clz(ordered)+1:0;candidate=(d<=count)?d:0;}
++            if(lane==slot){kept0=a0;kept1=a1;kept_pop=pop;}++count;
++            if(found){
++                unsigned low=((slot-lane)&31)<=candidate?kept_pop:pop;
++                for(int k=16;k;k/=2)low=min(low,__shfl_xor_sync(full,low,k));
++                if(pop<=low){flags=8u;break;}seek=candidate*8+8;seek_pop=low;
++            }
++        }
++    }
++    if(!flags)return;
++    // Only terminal states replace A. The unchanged B-stage extraction, ash
++    // removal and counters then consume exactly these same two phases.
++    a[2*lane]=c0;a[2*lane+1]=c1;p[2*lane]=p0;p[2*lane+1]=p1;
++    if(lane==0)meta[id].gen=-2-int((unsigned(g)<<4)|flags);
++}
