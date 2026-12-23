@@ -1,0 +1,384 @@
+diff --git a/src/cuda/resident24/control24.hpp b/src/cuda/resident24/control24.hpp
+index 8cbe9b0..8725859 100644
+--- a/src/cuda/resident24/control24.hpp
++++ b/src/cuda/resident24/control24.hpp
+@@ -7,11 +7,19 @@
+ #define RCTL inline
+ #endif
+ namespace r24 {
+-struct Track {int64_t x,y;int dx,dy,at;};
++// Layout is exactly 32 bytes. Outbound records preserve both phases,
++// including the odd-plane five-by-five patch required for later reinjection.
++struct Track {
++    int64_t x=0,y=0; int at=0; u32 m25=0; int16_t dx=0,dy=0; u16 m9=0,pad=0;
++    Track()=default;
++    RCTL Track(int64_t xx,int64_t yy,int ddx,int ddy,int time,u16 mask9=0,u32 mask25=0):
++        x(xx),y(yy),at(time),m25(mask25),dx(int16_t(ddx)),dy(int16_t(ddy)),m9(mask9){}
++};
++static_assert(sizeof(Track)==32,"compact complete tracked-glider record");
+ struct Control {
+     int at,limit,count,ray,peel,check,force;
+     int64_t hist[32];
+-    bool peel_enabled,allow;
++    bool peel_enabled,allow,device_peel;
+ };
+ enum class Gate : unsigned char {run,terminal,possible_ray,possible_peel,component,capacity,tail};
+ RCTL bool periodic(const Control&c){
+@@ -65,11 +73,9 @@ template<class T> RCTL int possible_peel(const T&t,int& x,int&y,u32&m){
+ // Classify only when no native edit has yet been committed at this time.
+ // Original peel boxes are based on the first M9 candidate (including one
+ // rejected by a later test). All subsequent tests share that first boundary.
+-template<class G> RCTL bool actual_peel(const G&g,const Track*tracks,int n,int at,bool&nonempty){
+-    int first=-1;Box edge{};
+-    for(int ai=0;ai<g.na;++ai){
+-        int id=g.active[ai];const auto&t=g.t[id];nonempty|=t.pop!=0;
+-        int x=0,y=0;u32 m=0;int d=possible_peel(t,x,y,m);if(!d)continue;
++template<class G> RCTL bool peel_candidate(const G&g,int id,const Track*tracks,int n,int at,int&first,Box&edge,Track*record){
++        const auto&t=g.t[id];
++        int x=0,y=0;u32 m=0;int d=possible_peel(t,x,y,m);if(!d)return false;
+         if(first<0){first=id;edge={INT64_MAX,INT64_MAX,INT64_MIN,INT64_MIN};
+             for(int j=0;j<g.nt;++j){const auto&o=g.t[j];if(j==id||!o.pop)continue;
+                 if(o.x<edge.x0)edge.x0=o.x;if(o.y<edge.y0)edge.y0=o.y;
+@@ -80,7 +86,7 @@ template<class G> RCTL bool actual_peel(const G&g,const Track*tracks,int n,int a
+         if(t.nz){u32 mask=31u<<(x+3);
+             for(int yy=0;yy<24;++yy){u32 row=t.prev[yy]&Core;
+                 if(row&&(yy<y-1||yy>y+3||(row&~mask))){pass=false;break;}}}
+-        if(!pass)continue;
++        if(!pass)return false;
+         for(int j=0;j<g.nt&&pass;++j){const auto&o=g.t[j];if(j==id||!o.pop)continue;
+             Box b=whole(o);
+             if(gap(gx,gy,dx,dy,b)>=8)continue;
+@@ -91,16 +97,50 @@ template<class G> RCTL bool actual_peel(const G&g,const Track*tracks,int n,int a
+             }
+             if(gap(gx,gy,dx,dy,b)<8)pass=false;
+         }
+-        if(!pass)continue;
++        if(!pass)return false;
+         for(int j=0;j<n&&pass;++j){const auto&p=tracks[j];int64_t k=(int64_t(at)-p.at)>>2;
+             int64_t xx=gx-p.x-k*p.dx,yy=gy-p.y-k*p.dy;
+             if(xx>-8&&xx<8&&yy>-8&&yy<8){pass=false;break;}
+             int rx=dx-p.dx,ry=dy-p.dy;
+             if((rx||ry)&&!((rx>0&&xx>5)||(rx<0&&xx<-5)||(ry>0&&yy>5)||(ry<0&&yy<-5)))pass=false;
+         }
+-        if(pass)return true;
+-    }return false;
++        if(!pass)return false;
++        if(record){u32 odd=0;for(int ry=0;ry<5;++ry)odd|=((t.prev[y-1+ry]>>(x+3))&31u)<<(5*ry);
++            *record=Track(gx,gy,dx,dy,at,u16(m),odd);}
++        return true;
++}
++template<class G> RCTL bool actual_peel(const G&g,const Track*tracks,int n,int at,bool&nonempty){
++    int first=-1;Box edge{};
++    for(int ai=0;ai<g.na;++ai){int id=g.active[ai];nonempty|=g.t[id].pop!=0;
++        if(peel_candidate(g,id,tracks,n,at,first,edge,nullptr))return true;}
++    return false;
++}
++// A scheduled peel is an exact discrete event, not merely a test that a tile
++// resembles a glider. Only consume the event when we can finish this entire
++// native post-wave branch without a subsequent component/terminal handoff at
++// the same tick. Otherwise the native owner resumes BEFORE any mutation.
++template<class G,class Erase> RCTL bool device_peel(G&g,Control&c,Track*tracks,int&n,int cap,Erase&erase){
++    if(!c.device_peel || c.at>=c.force || (c.at>=c.check&&periodic(c)))return false;
++    bool anchor=false;int upper=0;
++    for(int j=0;j<g.na;++j){const int pop=g.t[g.active[j]].pop;upper+=pop==5;anchor|=pop!=0&&pop!=5;}
++    if(!anchor || n+upper>cap)return false;
++    const int start=n;int first=-1;Box frozen{};
++    for(int ai=0;ai<g.na;){const int id=g.active[ai];Track add{};
++        if(!peel_candidate(g,id,tracks,n,c.at,first,frozen,&add)){++ai;continue;}
++        tracks[n++]=add;erase(g,ai,id); // swap-with-last: reprocess ai, keep frozen edge.
++    }
++    if(n==start)return false;
++    c.ray=0;c.peel=c.at+32;return true;
+ }
++// Independent host implementation used by differential and wire fault tests.
++template<int N> struct NativeErase {
++    RCTL void operator()(State<N>&g,int ai,int id)const{
++        auto&t=g.t[id];g.set_pop(id,0);t.active=t.queued=t.prev_nz=false;t.rim=0;t.dirty=255;
++        for(int i=0;i<32;++i)t.row[i]=0;for(int i=0;i<24;++i)t.prev[i]=0;
++        for(int d=0;d<8;++d){int v=t.nbr[d];if(v>=0)g.t[v].dirty|=u8(1u<<(7-d));}
++        g.active[ai]=g.active[--g.na];
++    }
++};
+ template<class G> RCTL Gate pre(const G&g,const Control&c){
+     if(g.overflow)return Gate::capacity;
+     if(g.na==0||g.live==0||c.at>=c.limit)return Gate::terminal;
+diff --git a/src/cuda/resident24/onchip24.cuh b/src/cuda/resident24/onchip24.cuh
+index 4e54c21..614b700 100644
+--- a/src/cuda/resident24/onchip24.cuh
++++ b/src/cuda/resident24/onchip24.cuh
+@@ -74,6 +74,17 @@ __device__ __forceinline__ void spop(Onchip&s,int i,u16 p){
+     auto&a=s.meta[i];int prior=a.pop;a.pop=p;s.live+=int(p)-prior;if((prior==0)==(p==0))return;
+     for(int d=0;d<8;++d){int j=a.n[d];if(j>=0){auto&v=s.meta[j].nz;u8 mask=1u<<(7-d);if(p)v|=mask;else v&=u8(~mask);}}
+ }
++struct OnchipErase {
++    Onchip&s; Tile*data;
++    __device__ __forceinline__ void operator()(ControlView&g,int ai,int id)const{
++        auto&t=s.meta[id];spop(s,id,0);
++        t.active=t.queued=t.prev_nz=0;t.rim=0;t.dirty=255;
++        for(int i=0;i<32;++i)data[id].row[i]=0;
++        for(int i=0;i<24;++i)data[id].prev[i]=0;
++        for(int d=0;d<8;++d){int v=t.n[d];if(v>=0)s.meta[v].dirty|=u8(1u<<(7-d));}
++        s.q[s.side][ai]=s.q[s.side][--s.na];g.na=s.na;g.live=s.live;
++    }
++};
+ __device__ __forceinline__ u8 swm(const Onchip&s,int i,const Transition&o){
+     return !o.pop?0u:(o.diff_rim&~s.meta[i].nz)?o.cur_rim:255u;
+ }
+@@ -152,12 +163,15 @@ template<class E,class P> __device__ __forceinline__ void onchip_span(State<cap>
+     while(s.why==Gate::run&&s.rounds<bound){
+         swave(s,g.t);
+         if(!tid){if(s.overflow)s.why=Gate::capacity;else{++s.rounds;s.c.at+=4;s.c.hist[s.c.count++&31]=s.live;
+-            s.why=post(readview(s,g.t),s.c,s.tracks,s.count);
++            auto cv=readview(s,g.t);s.why=post(cv,s.c,s.tracks,s.count);
++            if(s.why==Gate::possible_peel&&s.c.device_peel){OnchipErase erase{s,g.t};
++                if(device_peel(cv,s.c,s.tracks,s.count,track_cap,erase))s.why=Gate::run;}
+             if(s.why!=Gate::run)s.after=true;else if(s.rounds<bound)s.why=pre(readview(s,g.t),s.c);}}
+         __syncthreads();
+     }
+     if(!tid){out->rounds=s.rounds;out->why=s.why;out->post=s.after;g.overflow=s.overflow;g.nt=s.nt;g.na=s.na;g.nn=s.nn;g.ne=s.ne;
+-        g.live=s.live;g.last_b4=s.last_b4;g.last_odd=s.last_odd;e.c=s.c;}
++        g.live=s.live;g.last_b4=s.last_b4;g.last_odd=s.last_odd;e.c=s.c;
++        for(int j=e.ntracks;j<s.count&&j<track_cap;++j)e.tracks[j]=s.tracks[j];e.ntracks=s.count;}
+     for(int i=tid;i<s.na;i+=blockDim.x)g.active[i]=s.q[s.side][i];
+     for(int i=tid;i<s.ne;i+=blockDim.x)g.eval[i]=s.ev[i];
+     for(int i=tid;i<s.nt;i+=blockDim.x){auto&a=g.t[i];const auto&m=s.meta[i];
+diff --git a/src/cuda/resident24/pool24.cu b/src/cuda/resident24/pool24.cu
+index 1f4c626..b5e6e2c 100644
+--- a/src/cuda/resident24/pool24.cu
++++ b/src/cuda/resident24/pool24.cu
+@@ -30,15 +30,19 @@ __global__ void wire_pack(const BatchState* state,const BatchState* before,const
+     int i=blockIdx.x,tid=threadIdx.x;Wire&z=h[i];const int slot=z.slot;const auto&g=state[slot];const auto&old=before[slot];const auto&p=pa[i];
+     if(p.why==Gate::capacity||g.overflow){if(!tid){z.why=Gate::capacity;z.nwords=0;z.rounds=0;z.post=false;}return;}
+     __shared__ u32 sizes[C24+1],masks[C24][mw];
+-    u32*base=chunks+i*maxwords,*of=base+g.na,*payload=of+g.nt+1;
++    __shared__ int old_n,added;
++    if(!tid){old_n=z.ntracks;added=e[slot].ntracks-old_n;}
++    __syncthreads();
++    u32*base=chunks+i*maxwords,*of=base+g.na+added*trackw,*payload=of+g.nt+1;
+     for(int t=tid;t<g.nt;t+=blockDim.x){auto m=different(g.t[t],t<old.nt?&old.t[t]:nullptr);
+         for(int j=0;j<mw;++j)masks[t][j]=m.b[j];sizes[t]=len(m);}
+     __syncthreads();
+     if(!tid){int k=0;for(int t=0;t<g.nt;++t){int n=sizes[t];sizes[t]=k;k+=n;}sizes[g.nt]=k;
+-      z.nwords=g.na+g.nt+1+k;z.ntracks=0;z.nt=g.nt;z.na=g.na;z.live=g.live;z.last_b4=g.last_b4;z.last_odd=g.last_odd;
++      z.nwords=g.na+added*trackw+g.nt+1+k;z.ntracks=added;z.nt=g.nt;z.na=g.na;z.live=g.live;z.last_b4=g.last_b4;z.last_odd=g.last_odd;
+       z.ctl=e[slot].c;z.rounds=p.rounds;z.why=p.why;z.post=p.post;}
+     __syncthreads();
+     for(int j=tid;j<g.na;j+=blockDim.x)base[j]=g.active[j];
++    for(int j=tid;j<added;j+=blockDim.x)memcpy(base+g.na+j*trackw,e[slot].tracks+old_n+j,sizeof(Track));
+     for(int j=tid;j<=g.nt;j+=blockDim.x)of[j]=sizes[j];
+     for(int t=tid;t<g.nt;t+=blockDim.x)if(sizes[t+1]!=sizes[t]){
+         Mask m;for(int j=0;j<mw;++j)m.b[j]=masks[t][j];emit(payload+sizes[t],g.t[t],m);}
+@@ -52,9 +56,10 @@ struct Pool {
+     int slots;bool bad=false,stats=false;cudaStream_t stream=nullptr;cudaEvent_t ka=nullptr,kb=nullptr,ready=nullptr;
+     BatchState*s=nullptr,*before=nullptr,*mir=nullptr;Work*w=nullptr;Execution*e=nullptr;Wire*h=nullptr,*hh=nullptr;
+     Pause*p=nullptr;u32 *din=nullptr,*dout=nullptr,*chunks=nullptr,*hostin=nullptr,*hostout=nullptr;
+-    unsigned long long calls=0,jobs=0,fails=0,rounds=0,h2d=0,d2h=0,assist_checks=0,assist_units=0;double kt=0,ct=0;
++    unsigned long long calls=0,jobs=0,fails=0,rounds=0,h2d=0,d2h=0,assist_checks=0,assist_units=0,added_tracks=0;double kt=0,ct=0;
+     Pool(int n):slots(n){}
+     ~Pool(){if(stats&&calls)std::fprintf(stderr,"GOLX_R24_BATCH groups=%llu jobs=%llu accepted_waves=%llu capacity=%llu H2D=%llu D2H=%llu evolve_ms=%.3f driver_ms=%.3f\n",calls,jobs,rounds,fails,h2d,d2h,kt,ct);
++      if(stats&&added_tracks)std::fprintf(stderr,"GOLX_R24_EDITS full_two_phase_tracks=%llu\n",added_tracks);
+       if(stats&&assist_checks)std::fprintf(stderr,"GOLX_R24_ASSIST GPU_wait_checks=%llu useful_quanta=%llu\n",assist_checks,assist_units);
+       if(stream)cudaStreamSynchronize(stream);if(ready)cudaEventDestroy(ready);if(ka)cudaEventDestroy(ka);if(kb)cudaEventDestroy(kb);
+       cudaFree(s);cudaFree(before);cudaFree(w);cudaFree(e);cudaFree(h);cudaFree(p);cudaFree(din);cudaFree(dout);cudaFree(chunks);
+@@ -100,7 +105,7 @@ struct Pool {
+       d2h+=size_t(n)*sizeof(Wire)+size_t(total)*4;
+       if(total&&(!ck(cudaMemcpyAsync(hostout,dout,total*4,cudaMemcpyDeviceToHost,stream))||!ck(cudaStreamSynchronize(stream))))return false;
+       for(int j=0;j<n;++j){auto&z=hh[j];if(z.slot!=a[j].slot||z.offset<0||z.nwords<0||z.offset+z.nwords>total||!accept(a[j],z,hostout+z.offset)){bad=true;return false;}
+-        if(a[j].why==Gate::capacity){++fails;continue;}rounds+=a[j].rounds;auto&dst=mir[z.slot];auto&src=*a[j].state;dst.nt=src.nt;memcpy(dst.t,src.t,src.nt*sizeof(Tile));}
++        if(a[j].why==Gate::capacity){++fails;continue;}rounds+=a[j].rounds;added_tracks+=a[j].added;auto&dst=mir[z.slot];auto&src=*a[j].state;dst.nt=src.nt;memcpy(dst.t,src.t,src.nt*sizeof(Tile));}
+       if(stats){float ms=0;if(!ck(cudaEventElapsedTime(&ms,ka,kb)))return false;kt+=ms;ct+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();}
+       return true;
+     }
+diff --git a/src/cuda/resident24/wire24.hpp b/src/cuda/resident24/wire24.hpp
+index d509ffd..f8c7034 100644
+--- a/src/cuda/resident24/wire24.hpp
++++ b/src/cuda/resident24/wire24.hpp
+@@ -12,7 +12,7 @@ namespace r24 {
+ constexpr int C24=384, T24=96, Block24=128;
+ using BatchState=State<C24>;
+ struct BatchArg {int slot=0;bool reset=true;BatchState* state=nullptr;Control* ctl=nullptr;const Track* tracks=nullptr;int ntracks=0;
+-                 int rounds=0; Gate why=Gate::capacity;bool post=false;};
++                 int rounds=0; Gate why=Gate::capacity;bool post=false; Track* appended=nullptr;int added=0;};
+ struct Wire {int slot=0,reset=0,nt=0,na=0,ntracks=0,offset=0,nwords=0,rounds=0;
+              int64_t live=0;Control ctl{};bool last_b4=false,last_odd=false,post=false; Gate why=Gate::capacity;};
+ static_assert(std::is_trivially_copyable<Tile>::value&&sizeof(Tile)==272&&sizeof(Track)%4==0,"wire assumes four-byte POD tiles/tracks");
+@@ -65,14 +65,16 @@ inline int pack_input(BatchArg&a,const BatchState*prior,Wire&h,u32*d){
+     offsets[s.nt]=z;h.nwords=int(payload-d)+z;return h.nwords;
+ }
+ inline bool accept(BatchArg&a,const Wire&h,const u32*d) {
+-    a.rounds=h.rounds;a.why=h.why;a.post=h.post;
++    a.rounds=h.rounds;a.why=h.why;a.post=h.post;a.added=0;
+     if(h.why==Gate::capacity)return true;
+     auto&s=*a.state;
+-    if(h.nt<0||h.nt>C24||h.na<0||h.na>C24||h.nwords<h.na+h.nt+1||h.ntracks!=0)return false;
+-    const u32*of=d+h.na,*payload=of+h.nt+1;const int lim=h.nwords-int(payload-d);
++    if(h.nt<0||h.nt>C24||h.na<0||h.na>C24||h.ntracks<0||a.ntracks+h.ntracks>T24||(h.ntracks&&!a.appended)||h.nwords<h.na+h.ntracks*trackw+h.nt+1)return false;
++    const u32*of=d+h.na+h.ntracks*trackw,*payload=of+h.nt+1;const int lim=h.nwords-int(payload-d);
+     if(of[0]!=0||of[h.nt]!=(unsigned)lim)return false;
+     for(int i=0;i<h.nt;++i){if(i>=s.nt)s.t[i]=Tile{};if(of[i]>of[i+1]||of[i+1]>(unsigned)lim||!apply(s.t[i],payload+of[i],of[i+1]-of[i]))return false;}
+     for(int j=0;j<h.na;++j){if(d[j]>=(uint32_t)h.nt)return false;s.active[j]=u16(d[j]);}
++    if(h.ntracks)memcpy(static_cast<void*>(a.appended),d+h.na,h.ntracks*sizeof(Track));
++    a.added=h.ntracks;
+     s.nt=h.nt;s.na=h.na;s.ne=s.nn=0;s.overflow=false;s.live=h.live;s.last_b4=h.last_b4;s.last_odd=h.last_odd;*a.ctl=h.ctl;
+     return true;
+ }
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index 1ba98ac..30503f2 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -6538,7 +6538,7 @@ struct WorkerContext {
+         FastSparseGrid24 g;
+         std::unique_ptr<r24::BatchState> r;
+         r24::Control ctrl{};
+-        std::vector<r24::Track> tracks;
++        std::vector<r24::Track> tracks;std::array<r24::Track,r24::T24> returned_tracks{};
+         bool fresh=true;
+     };
+     struct ResidentDeleter {void operator()(void*ptr)const{r24_pool_delete(ptr);}};
+@@ -6553,7 +6553,7 @@ struct WorkerContext {
+         for(int i=0;i<r.nt;++i){const auto&a=g.tiles[i];auto&v=r.t[i];v.x=a.tx;v.y=a.ty;v.pop=a.pop;v.nz=a.nbr_nz_mask;v.rim=a.rim_wm;v.dirty=a.dirty_mask;v.active=a.active;v.queued=a.queued;v.prev_nz=a.r1_nz;
+             std::copy_n(a.nbr,8,v.nbr);std::copy_n(a.row,32,v.row);std::copy_n(a.r1+4,24,v.prev);}
+         std::copy(g.active_tiles.begin(),g.active_tiles.end(),r.active);
+-        j.tracks.clear();for(const auto&t:g.peeled_gliders)j.tracks.push_back({t.x0,t.y0,t.dx,t.dy,t.gen_peeled});
++        j.tracks.clear();for(const auto&t:g.peeled_gliders)j.tracks.emplace_back(t.x0,t.y0,t.dx,t.dy,t.gen_peeled,t.m9,t.m25_r1);
+         auto&c=j.ctrl;c.at=g.total_gen();c.limit=0;c.count=g.pop_count;c.ray=g.next_ray_gen;c.peel=g.next_peel_gen;c.check=g.next_check_gen;c.force=g.unconditional_next;
+         c.peel_enabled=g.peel_enabled;std::copy(g.pop_hist.begin(),g.pop_hist.end(),c.hist);
+     }
+@@ -6600,6 +6600,8 @@ struct WorkerContext {
+         if(!r24pool){r24failed=true;fallback();return;}
+         const char*assist=std::getenv("GOLX_GPU_RESIDENT24_ASSIST");
+         const int requested=assist?std::atoi(assist):0;
++        const char*peel_flag=std::getenv("GOLX_GPU_RESIDENT24_PEEL");
++        const bool device_peel=peel_flag&&std::atoi(peel_flag)>0;
+         // Percentage of currently live independent soups available to the
+         // same CPU worker. They are not copied into the submitted GPU group;
+         // subsequent groups see any native changes via their ordinary deltas.
+@@ -6614,8 +6616,8 @@ struct WorkerContext {
+             for(size_t i=0;i<count;++i){auto&j=r24jobs[i];auto&g=j.g;if(!g.in_use)continue;
+                 if(g.active_tiles.empty()||!g.live_pop||cfg.max_gen-g.total_gen()<4||g.tiles.size()>r24::C24||g.active_tiles.size()>192||g.peeled_gliders.size()>r24::T24){
+                     run_stage_b_grid24_body<false>(g,false);continue;}
+-                export_r24(j);j.ctrl.limit=cfg.max_gen;j.ctrl.allow=cfg.allow_glider_peeling;
+-                r24batch.push_back({int(i),j.fresh,j.r.get(),&j.ctrl,j.tracks.data(),int(j.tracks.size())});
++                export_r24(j);j.ctrl.limit=cfg.max_gen;j.ctrl.allow=cfg.allow_glider_peeling;j.ctrl.device_peel=device_peel;
++                r24batch.push_back({int(i),j.fresh,j.r.get(),&j.ctrl,j.tracks.data(),int(j.tracks.size())});r24batch.back().appended=j.returned_tracks.data();
+             }
+             if(r24batch.size()<min_jobs){fallback();return;}
+             int width=int(r24batch.size());
+@@ -6633,6 +6635,8 @@ struct WorkerContext {
+             for(int jgpu=0;jgpu<ngpu;++jgpu){auto&a=r24batch[jgpu];auto&j=r24jobs[a.slot];j.fresh=false;
+                 if(a.why==r24::Gate::capacity){run_stage_b_grid24_body<false>(j.g,false);continue;}
+                 import_r24(j,a.rounds);
++                for(int k=0;k<a.added;++k){const auto&t=j.returned_tracks[k];j.g.peeled_gliders.push_back({
++                    t.x,t.y,int8_t(t.dx),int8_t(t.dy),t.at,t.m9,t.m25});}
+                 if(a.why!=r24::Gate::run)run_stage_b_grid24_body<true>(j.g,a.post);
+             }
+         }
+diff --git a/tests/resident24_batch/README.md b/tests/resident24_batch/README.md
+index e09b445..f63730c 100644
+--- a/tests/resident24_batch/README.md
++++ b/tests/resident24_batch/README.md
+@@ -63,3 +63,15 @@ and injects a per-slot result refusal, checking that independent native
+ progress survives without duplicating any soup. Compare full unchanged G1
+ with native baseline, resident alone, and resident plus assist. Separately
+ `GOLX_RESIDENT_STATS=1` reports accepted CPU work as well as GPU work.
++
++## Local exact glider edits (optional)
++With resident24 enabled, `GOLX_GPU_RESIDENT24_PEEL=1` lets a resident soup
++commit a complete scheduled peel without a host round trip. It preserves the
++first-candidate bounding-box convention, ordered swap-removal, both phase
++masks, timer reset and the full ordered track list. No check is skipped in a
++terminal/ambiguous or component-due round; if the fixed buffer could overflow,
++the host processes the entire event untouched. Track additions are accepted
++only after successful whole-group return. Use `GOLX_RESIDENT_STATS=1` separately
++from timings to see actual device edit counts. Source-only native differential:
++`python tests/resident24_batch/check_native_peels.py TREE BUILD OUT HANDOFF.GZ`.
++Run the pooled replay with fault cases, full untouched G1 and G3 before using.
+diff --git a/tests/resident24_batch/check_native_peels.py b/tests/resident24_batch/check_native_peels.py
+new file mode 100644
+index 0000000..5871f68
+--- /dev/null
++++ b/tests/resident24_batch/check_native_peels.py
+@@ -0,0 +1,53 @@
++"""Differential test: compare each admitted local peel transaction against native AVX soup mutation.
++Reads ordinary CUDA handoff records, never changes or times the production binary. Usage:
++python tests/resident24_batch/check_native_peels.py TREE BUILD OUT HANDOFF.GZ
++"""
++from pathlib import Path
++import gzip,re,shlex,subprocess,sys
++tree,b,out=map(lambda z:Path(z).resolve(),sys.argv[1:4]);f=Path(sys.argv[4]);out.mkdir(exist_ok=True,parents=True)
++inp=f.read_bytes();(out/'raw.bin').write_bytes(gzip.decompress(inp) if inp[:2]==b'\x1f\x8b' else inp)
++s=(tree/'src/engines/soup_engine.cpp').read_text()
++i=s.index('    void try_peel_gliders_24(FastSparseGrid24& g) {')
++s=s[:i]+s[i:].replace('    void try_peel_gliders_24(FastSparseGrid24& g) {', '''    unsigned long long peel_observe=0,peel_applied=0,peel_records=0,peel_multi=0;
++    ~WorkerContext(){fprintf(stderr,"PEEL_NATIVE ticks=%llu edits=%llu records=%llu multiple=%llu\\n",peel_observe,peel_applied,peel_records,peel_multi);}
++    std::unique_ptr<r24::BatchState> observed;
++    void try_peel_gliders_24(FastSparseGrid24& g) {
++        if(!g.peel_enabled||g.active_tiles.empty()||g.tiles.size()>r24::C24||g.peeled_gliders.size()>r24::T24){
++            native_peel24_unmodified(g);return;
++        }
++        ++peel_observe;if(!observed)observed=std::make_unique<r24::BatchState>();
++        auto& rr=*observed;rr.nt=g.tiles.size();rr.na=g.active_tiles.size();rr.live=g.live_pop;
++        std::copy(g.active_tiles.begin(),g.active_tiles.end(),rr.active);
++        auto load=[](r24::Tile&v,const Tile24&t){
++            v.x=t.tx;v.y=t.ty;std::copy_n(t.row,32,v.row);std::copy_n(t.r1+4,24,v.prev);std::copy_n(t.nbr,8,v.nbr);
++            v.pop=t.pop;v.rim=t.rim_wm;v.dirty=t.dirty_mask;v.nz=t.nbr_nz_mask;v.active=t.active;v.queued=t.queued;v.prev_nz=t.r1_nz;
++        };
++        for(int k=0;k<rr.nt;++k)load(rr.t[k],g.tiles[k]);
++        r24::Track tracks[r24::T24]{};int nt=0;
++        for(const auto&t:g.peeled_gliders)tracks[nt++]={t.x0,t.y0,t.dx,t.dy,t.gen_peeled,t.m9,t.m25_r1};
++        int start=nt;r24::Control ctl{};ctl.count=g.pop_count;ctl.at=g.total_gen();ctl.peel=g.next_peel_gen;ctl.check=g.next_check_gen;ctl.force=g.unconditional_next;
++        std::copy_n(g.pop_hist.begin(),32,ctl.hist);ctl.ray=g.next_ray_gen;ctl.device_peel=true;
++        r24::NativeErase<r24::C24> erase;
++        bool admitted=r24::device_peel(rr,ctl,tracks,nt,r24::T24,erase);
++        native_peel24_unmodified(g);
++        if(!admitted)return;
++        ++peel_applied;peel_records+=nt-start;peel_multi+=nt-start>1;
++        if(nt!=(int)g.peeled_gliders.size()||rr.live!=g.live_pop||rr.na!=(int)g.active_tiles.size()||g.next_ray_gen!=ctl.ray)abort();
++        if(!std::equal(g.active_tiles.begin(),g.active_tiles.end(),rr.active))abort();
++        for(int k=0;k<rr.nt;++k){r24::Tile exact{};load(exact,g.tiles[k]);if(std::memcmp(&exact,&rr.t[k],sizeof exact))abort();}
++        for(int k=0;k<nt;++k){const auto&t=g.peeled_gliders[k];const auto&a=tracks[k];
++            if(t.x0!=a.x||t.y0!=a.y||t.dx!=a.dx||t.dy!=a.dy||t.gen_peeled!=a.at||t.m9!=a.m9||t.m25_r1!=a.m25)abort();}
++    }
++    void native_peel24_unmodified(FastSparseGrid24& g) {''',1)
++# Use V3-native route, never dispatch pooled device functions.
++s='#include "wire24.hpp"\n'+s
++(out/'test.cpp').write_text(s)
++flags=(b/'CMakeFiles/golx_lib.dir/flags.make').read_text();cfg=sum((shlex.split(m[1]) if(m:=re.search('^'+key+r' = ?(.*)$',flags,re.M)) else [] for key in ('CXX_DEFINES','CXX_INCLUDES','CXX_FLAGS')),[])
++cfg=[x for x in cfg if not x.startswith('-DGOLX_HAS_RESIDENT24')]
++link=[z for z in shlex.split((b/'CMakeFiles/golx.dir/link.txt').read_text()) if not z.startswith('-Wl,--dependency-file=')]
++for src,obj in [(out/'test.cpp',out/'host.o'),(tree/'tests/resident24_batch/replay.cpp',out/'replay.o')]:
++    subprocess.run([link[0],*cfg,'-DGOLX_HAS_CUDA=1','-U','GOLX_HAS_RESIDENT24','-I'+str(tree/'src/cuda/resident24'),'-I'+str(tree/'src/engines'),'-c',src,'-o',obj],cwd=b,check=True)
++cli=next(x for x in link if 'src/cli/main.cpp.o' in x);k=link.index(cli);link[k:k+1]=[str(out/'host.o'),str(out/'replay.o')]
++exe=out/'diff-peel';link[link.index('-o')+1]=str(exe);subprocess.run(link,cwd=b,check=True)
++r=subprocess.run([exe,out/'raw.bin','1'],text=True,capture_output=True,check=True);(out/'log.txt').write_text(r.stderr+'\n'+r.stdout)
++print(r.stderr.strip());m=re.search(r'PEEL_NATIVE ticks=(\d+) edits=(\d+) records=(\d+) multiple=(\d+)',r.stderr);assert m and int(m[2])>0 and int(m[3])>=int(m[2])
+diff --git a/tests/resident24_batch/pool_mock.cpp b/tests/resident24_batch/pool_mock.cpp
+index c45b425..c09bf97 100644
+--- a/tests/resident24_batch/pool_mock.cpp
++++ b/tests/resident24_batch/pool_mock.cpp
+@@ -19,7 +19,7 @@ extern "C" bool r24_pool_call(void*ctx,r24::BatchArg*a,int n,int bound){
+     if(pack_input(j,j.reset?nullptr:&old,w,m.in.data())<0)return false;
+     const u32*of=m.in.data()+w.na+w.ntracks*trackw,*data=of+w.nt+1;
+     if(w.na)for(int k=0;k<w.na;++k)g.active[k]=m.in[k];
+-    std::vector<Track> tracks(w.ntracks);if(w.ntracks)memcpy(tracks.data(),m.in.data()+w.na,w.ntracks*sizeof(Track));
++    std::vector<Track> tracks(T24);int ntracks=w.ntracks;if(w.ntracks)memcpy(tracks.data(),m.in.data()+w.na,w.ntracks*sizeof(Track));
+     for(int i=0;i<w.nt;++i){if(i>=prior)g.t[i]=Tile{};if(!apply(g.t[i],data+of[i],of[i+1]-of[i]))std::abort();
+       if(memcmp(g.t+i,j.state->t+i,sizeof(Tile)))std::abort();}
+     g.overflow=false;g.nt=w.nt;g.na=w.na;g.ne=g.nn=0;g.live=w.live;g.last_odd=w.last_odd;g.last_b4=w.last_b4;auto c=w.ctl;
+@@ -27,11 +27,14 @@ extern "C" bool r24_pool_call(void*ctx,r24::BatchArg*a,int n,int bound){
+     int steps=0;Gate gate=Gate::run;bool after=false;
+     while(steps<bound){gate=pre(g,c);if(gate!=Gate::run)break;
+       if(g.na>192||!cpu_wave(g,m.scratch.get())||g.na>192||(std::getenv("GOLX_MOCK_TILE_LIMIT")&&g.nt>std::atoi(std::getenv("GOLX_MOCK_TILE_LIMIT")))){gate=Gate::capacity;break;}
+-      ++steps;c.at+=4;c.hist[c.count++&31]=g.live;gate=post(g,c,tracks.data(),tracks.size());if(gate!=Gate::run){after=true;break;}}
++      ++steps;c.at+=4;c.hist[c.count++&31]=g.live;gate=post(g,c,tracks.data(),ntracks);
++      if(gate==Gate::possible_peel&&c.device_peel){NativeErase<C24> er;
++          if(device_peel(g,c,tracks.data(),ntracks,T24,er))gate=Gate::run;}
++      if(gate!=Gate::run){after=true;break;}}
+     ++m.jobs;
+     if(inject>0&&m.calls%inject==0&&q==n/2)return false; // previous jobs' scratch mutated, native checkpoints untouched
+     Wire o{};o.why=gate;o.rounds=steps;o.post=after;
+-    if(gate!=Gate::capacity){BatchArg returned=j;returned.state=&g;returned.ctl=&c;returned.ntracks=0;
++    if(gate!=Gate::capacity){BatchArg returned=j;returned.state=&g;returned.ctl=&c;returned.tracks=tracks.data()+w.ntracks;returned.ntracks=ntracks-w.ntracks;
+        if(pack_input(returned,&copy,o,m.out.data())<0)return false;m.words+=o.nwords+w.nwords+2*sizeof(Wire)/4;
+        if(!accept(j,o,m.out.data()))std::abort();
+        if(memcmp(g.t,j.state->t,g.nt*sizeof(Tile))||memcmp(j.state->active,g.active,g.na*sizeof(g.active[0])))std::abort();
