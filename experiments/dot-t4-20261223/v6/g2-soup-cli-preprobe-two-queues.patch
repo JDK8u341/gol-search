@@ -1,0 +1,628 @@
+diff --git a/docs/SOUP_CLI_PREPROBE_TWO_QUEUES.md b/docs/SOUP_CLI_PREPROBE_TWO_QUEUES.md
+new file mode 100644
+--- /dev/null
++++ b/docs/SOUP_CLI_PREPROBE_TWO_QUEUES.md
+@@ -0,0 +1,29 @@
++# Opt-in startup for the two-stream soup CLI (experimental)
++
++`GOLX_SOUP_CLI_PREPROBE_TWO_QUEUES=1` asks a standalone CUDA-enabled Linux `golx soup` process to use two device connections **only when its compiled dispatch metadata proves that the two nonblocking producer slots are its only possible active streams**. It never forces one connection, starts a daemon, borrows a context, chooses rules by name, or stores any user's environment. An existing `CUDA_DEVICE_MAX_CONNECTIONS` **or** `CUDA_DEVICE_MAX_COPY_CONNECTIONS`, including an empty value, wins.
++
++The ordinary producer can issue a payload copy from one slot while launching work on the other. A deferred-ash callback has its own stream, and resident or producer-assisted workers can submit additional work. Small single-batch jobs and any ambiguous plan keep their ordinary connection settings. A GPU request whose ineligibility only becomes known after CPU compilation still swaps the two untimed preparation steps, but its queue configuration is untouched; these paths must be included in regression controls. The proof shares the dispatch batch size, deferred-screen predicate, resident capability and actual count of producer slots with their respective consumers; in particular, both possible hardware-lowering outcomes of a host INT patch must be eligible. Sampling, seeds, results and machine speed are not inputs to the policy.
++
++## Timing and effects
++
++The original command performs **two distinct CUDA availability calls** on the ordinary GPU path: first in the CLI before the engine starts (for backend selection and warning), then normally inside the timed engine. Resolving the CPU rule and compiling its host plan also belonged to the original untimed CLI setup. Only in the opt-in, non-progress preparation path do those two existing CPU operations precede that same original CLI call so its connection setting can be selected in time:
++
++| Event | Standard | Eligible opt-in |
++| --- | --- | --- |
++| CPU parse and host rule compile | before engine, after CLI probe | before engine, before CLI probe |
++| CLI availability/warning | before engine | before engine, same call |
++| Engine start clock; usual engine availability; GPU rule/ash/ship plan, context, dispatch, callbacks, fallback, engine stop clock | unchanged | unchanged |
++
++No operation previously inside either engine clock is moved outside; there is no extra availability, warmup or driver query before the first call, and no early device-plan construction. New command-only policy bookkeeping (checking the host tier, setting the process environment, and restoring it after the public search or during unwinding) is included in **whole-process wall time**, not reported as kernel work. Embedding the library does not change its settings. A failed parse or CPU compilation still produces the original explicit-GPU fallback warning before its original exception is reported. Progress mode retains the original warning/LUT/event order. CPU, GPU-baseline, progress and override configurations retain their original ordering and policy.
++
++This is distinct from the earlier `GOLX_SOUP_CLI_TWO_QUEUES` experiment, which **additionally charged the old untimed CLI probe inside the engine**. This branch does not implement that flag. No speed estimate from either that instrumented boundary or a driver-only microbenchmark is evidence that this version is faster. Compare pristine and candidate cold CLI processes, both engine and process times, same exact inputs/outputs, no externally set queue variables, and guard other supported topologies before any claim or deployment.
++
++Example: `GOLX_SOUP_CLI_PREPROBE_TWO_QUEUES=1 golx soup --backend gpu --rule B36/S23 -n 40000 --max-gen 3000`. A driver can ignore a connection cap; this is not a universal setting or a promise of speed.
++
++## Local structural QA
++
++Alongside CTest, the following disposable GNU/Linux witness compiles the **real** reference/candidate CLI and engine against the same CPU support archive, injects failures and bounded delays, and verifies both complete command outputs and causal call/timer order. Use a separate checkout of reference `486dfd722bbdbdf7015b06a5ce8368b339902d7a`; this does not require a GPU and is not a benchmark.
++
++```sh
++python3 scripts/check-soup-cli-preprobe.py /path/to/pristine-486 . /path/to/candidate-cpu-release-build
++```
+diff --git a/scripts/check-soup-cli-preprobe.py b/scripts/check-soup-cli-preprobe.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/check-soup-cli-preprobe.py
+@@ -0,0 +1,125 @@
++#!/usr/bin/env python3
++"""Non-scoring independent CLI/clock/recovery regression (GNU/Linux, C++20).
++
++  python3 scripts/check-soup-cli-preprobe.py PRISTINE_486_TREE CANDIDATE_TREE CANDIDATE_CPU_RELEASE_BUILD
++
++The corresponding native release CTests exercise the real API. This separate
++test recompiles each actual CLI and engine, injects only a test CUDA interface,
++forwards every parse/CPU compile/search through the true implementation, and
++checks both the visible result and event sequence. It never queries a real GPU,
++warms a scored executable or reports a performance result.
++"""
++import os,sys,re,subprocess,tempfile,pathlib,hashlib
++if not __debug__: raise SystemExit('Assertions are mandatory: run python without -O')
++if len(sys.argv)!=4:raise SystemExit(__doc__)
++base,src,build=[pathlib.Path(x).resolve() for x in sys.argv[1:]]
++cache=(build/'CMakeCache.txt').read_text()
++if not (re.search(r'^GOLX_ENABLE_CUDA:BOOL=OFF$',cache,re.M) and
++        re.search(r'^CMAKE_BUILD_TYPE:STRING=Release$',cache,re.M) and
++        re.search(r'^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$',cache,re.M)[1]==str(src)):
++ raise SystemExit('Supply the matching candidate CPU-only Release build as the native support archive.')
++pins={'src/cli/main.cpp': '5fde36e6f294534977ad4184b4e8a9edbb4e4b76a6568f9c593c299185ac3bd8', 'src/engines/soup_engine.cpp': '13c10f9f8591e4e391a9002d2add898c2f7842ec1fb3b164e48a5512b69eec11', 'include/golx/engines/soup_engine.hpp': 'd00c34753a49e38e5a559540a8f6edc258552fa8de87f5365fe230e736f71e51'}
++if any(hashlib.sha256((base/f).read_bytes()).hexdigest()!=sha for f,sha in pins.items()):
++ raise SystemExit('Reference CLI/engine differs from the pinned 486dfd72 reference.')
++if (build/'libgolx_lib.a').is_file()==False:raise SystemExit('Build golx_lib first')
++tmp=tempfile.TemporaryDirectory(prefix="golx-preprobe-audit-");q=pathlib.Path(tmp.name)
++cxx=os.environ.get('CXX','c++')
++abi=['_ZN4golx10parse_ruleERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE','_ZN4golx12CompiledRuleC1ERKNS_8RuleSpecERKNS_11CpuFeaturesE','_ZN4golx15run_soup_searchERKNS_10SoupConfigERKNS_8RuleSpecERKNS_12CompiledRuleE']
++def obj(tr,f,name):
++ o=q/(name+'.o');subprocess.run([cxx,'-std=c++20','-O3','-DNDEBUG','-DGOLX_HAS_CUDA=1','-I'+str(tr/'include'),'-c',str(f),'-o',str(o)],check=True);return o
++audit=obj(src,src/'tests/support/soup_cli_preprobe_audit.cpp','audit')
++for side,tr in [('base',base),('candidate',src)]:
++ main=obj(tr,tr/'src/cli/main.cpp',side+'-main');engine=obj(tr,tr/'src/engines/soup_engine.cpp',side+'-engine')
++ subprocess.run([cxx,str(main),str(engine),str(audit),*['-Wl,--wrap='+f for f in abi],str(build/'libgolx_lib.a'),'-pthread','-o',str(q/('audit-'+side))],check=True)
++ENV='GOLX_SOUP_CLI_PREPROBE_TWO_QUEUES';CON='CUDA_DEVICE_MAX_CONNECTIONS';COPY='CUDA_DEVICE_MAX_COPY_CONNECTIONS';NA='<unset>'
++flags={'GOLX_GPU_FIXED_PROBE':'1','GOLX_GPU_FIXED_WIDE':'1','GOLX_GUN_COMPACT_MOTION':'1','GOLX_GPU_PARK_WAITS':'1','GOLX_GPU_RESIDENT24':'192','GOLX_GPU_RESIDENT24_ASSIST':'1','GOLX_EXPERIMENTAL_OR48':'1','GOLX_GUN_REACTION_CP_MEMO':'1','GOLX_GPU_RESIDENT24_REFILL':'1','GOLX_GPU_RESIDENT24_PEEL':'1','GOLX_GPU_RESIDENT24_WAKE':'1','GOLX_GPU_SOUP_FLEET':'1','GOLX_GUN_FLIGHT':'1','GOLX_GUN_FLIGHT_MIXED':'1','GOLX_GUN_STREAM_SPLICE':'1','GOLX_GPU_SOUP_SPARSE48':'1','GOLX_GUN_CLI_SINGLE_QUEUE':'1'}
++def call(side,args,env):
++ p=q/'qtrace';p.write_text('')
++ ee={k:v for k,v in os.environ.items() if not (k in [CON,COPY,'GOL_DESKTOP_PROGRESS','GOLX_SOUP_CLI_TWO_QUEUES',ENV] or k.startswith('GOLX_Q_'))}
++ ee.update(flags);ee.update({ENV:'1','GOLX_Q_TRACE':str(p),'GOLX_Q_INTERLEAVE':'1'});ee.update(env)
++ r=subprocess.run([q/('audit-'+side),*args],env=ee,capture_output=True,text=True,timeout=100)
++ events=[v.split('\t') for v in p.read_text().splitlines()]
++ et=[l for l in r.stderr.splitlines() if not l.startswith('@qa ')]
++ # progress timestamps can add repeated snapshots; preserve first/last values and
++ # warning/LUT/error order. Tiny control workloads avoid time-based drift.
++ return r.returncode,r.stdout,'\n'.join(et),events,r.stderr.splitlines()
++def norm(s):return re.sub(r'\b(elapsed|rate)=[\d.]+',r'\1=TIMING',s)
++def soup(rule='B3/S2-i34q',n=8193,mg=25000,backend=('--backend','gpu')):
++ return ['soup','--rule',rule,'-n',str(n),'--max-gen',str(mg),'--threads','2','--seed','preprobe-native-qa',*backend]
++jobs=[]
++def add(name,args,two=False,early=True,env=None):jobs.append((name,args,two,early,env or {}))
++for flag,ask in [(('--backend','gpu'),True),(('--gpu',),True),(('--backend','auto'),True),(('--backend','cpu'),False),((),False)]:add('backend:'+str(flag),soup(n=8193 if ask else 5,backend=flag),ask,ask)
++add('G1',soup('B3/S23',100000,25000))
++add('G2',soup('B3/S2-i34q',50000,25000),True)
++add('G3',soup('B2e3-jnqr8/S234cijrty',2000,1000))
++add('other_totalistic',soup('B36/S23',40000,3000),True)
++add('other_robdd',soup('B2e3-jnqr8/S234cijrty',50000,25000))
++for n in (0,1,8192,8193,32768,32769):add('n'+str(n),soup(n=n),n>8192,n>0)
++for g in (0,1,2048,2049):add('max'+str(g),soup(mg=g),g>2048,g>0)
++for v in ('','0','01','true'):add('feature'+v,soup(),False,False,{ENV:v})
++for name in [CON,COPY]:
++ for v in ('','1','2','8','invalid'):add(name+v,soup(),False,False,{name:v})
++add('oldflag_not_alias',soup(),False,False,{ENV:'0','GOLX_SOUP_CLI_TWO_QUEUES':'1'})
++add('unavailable_explicit',soup(),True,True,{'GOLX_Q_DEVICE':'0'})
++add('unavailable_implicit',soup(backend=('--gpu',)),True,True,{'GOLX_Q_DEVICE':'0'})
++add('unavailable_auto',soup(backend=('--backend','auto')),True,True,{'GOLX_Q_DEVICE':'0'})
++add('runtime_declined',soup(),True,True,{'GOLX_Q_REJECT':'1'})
++add('baseline',soup(n=7,backend=('--gpu-baseline',)),False,False)
++add('conflict',soup(backend=('--gpu-baseline','--backend','cpu')),False,False)
++add('alternating',soup('B0/S23'),False,True,{'GOLX_Q_DEVICE':'0'})
++add('syntax',soup('not_a_rule'),False,True,{'GOLX_Q_DEVICE':'0'})
++add('unknown_option',soup()+['--bad-option'],False,False)
++add('bad_n',soup()+['-n','-1'],False,False);add('invalid_stage',soup()+['--stage-a-gen','-1'],False,False)
++add('stage_a_zero',soup()+['--stage-a-gen','0'],True)
++add('progress_cli',soup(n=4,mg=2)+['--progress-stream'],False,False,{'GOLX_Q_DEVICE':'0'})
++add('progress_env',soup(n=4,mg=2),False,False,{'GOL_DESKTOP_PROGRESS':'1','GOLX_Q_DEVICE':'0'})
++for fault in ('parse','compile','first','again','pipeline'):
++ add('throw_'+fault,soup(),fault not in ('parse','compile'),True,{'GOLX_Q_THROW':fault,'GOLX_Q_DEVICE':'0' if fault in ('parse','compile') else '1'})
++add('throw_compile_progress',soup(n=4,mg=2)+['--progress-stream'],False,False,{'GOLX_Q_THROW':'compile','GOLX_Q_DEVICE':'0'})
++report=[]
++for name,args,two,early,env in jobs:
++ a=call('base',args,env);b=call('candidate',args,env)
++ assert a[0]==b[0] and norm(a[1])==norm(b[1]) and a[2]==b[2],(name,'visible mismatch',a[:3],b[:3])
++ orig=env.get(CON,NA);cpy=env.get(COPY,NA)
++ for i,r in enumerate((a,b)):
++  rows=r[3];ev=[x[0] for x in rows]
++  if not rows:continue
++  assert all(x[2]==cpy for x in rows),(name,'copy override',rows)
++  if 'first' in ev:
++   assert ev.count('first')==1 and ev[-1]=='exit', (name,ev)
++   assert rows[ev.index('first')][1]==('2' if i and two else orig) and rows[-1][1]==orig,(name,'first or exit',i,rows)
++  if 'enter' in ev:
++   assert ev.index('first')<ev.index('enter') and ev.index('parse')<ev.index('enter') and ev.index('compile')<ev.index('enter'),(name,ev)
++   assert 'again' not in ev or ev.index('enter')<ev.index('again'),(name,ev)
++  assert ev.count('parse')<=1 and ev.count('compile')<=1, (name,'duplicate',ev)
++  if 'parse' in ev and 'first'in ev:assert (ev.index('parse')<ev.index('first'))==bool(i and early),(name,i,early,ev)
++  if 'compile' in ev and 'first'in ev:assert (ev.index('compile')<ev.index('first'))==bool(i and early),(name,i,early,ev)
++  if any(v.startswith('@lut ') for v in r[4]):
++   lut=next(idx for idx,v in enumerate(r[4]) if v.startswith('@lut '))
++   assert r[4].index('@qa first')<lut<r[4].index('@qa compile'),(name,r[4])
++  for e,cap,_,_,_ in rows:
++   if i and two and e in ('first','enter','again','pipeline','leave','unwind'):assert cap=='2',(name,rows)
++   else:assert cap==orig,(name,e,cap,orig)
++ ae=[x[0] for x in a[3] if x[0] not in ('parse','compile')];be=[x[0] for x in b[3] if x[0] not in ('parse','compile')]
++ assert ae==be,(name,'extra/missing/relocated CUDA calls',ae,be)
++ rank={r[0]:i for i,r in enumerate(b[3])}
++ if name in ('G1','G2','G3','syntax','throw_compile','throw_compile_progress','progress_env'):print(name,b[0],[r[:4] for r in b[3][:8]],flush=True)
++ report.append({'name':name,'two':two,'early':early,'pristine':[r[0] for r in a[3]],'candidate':[r[0] for r in b[3]]})
++print('PREPROBE_CONTROLS_OK',len(report),'cases',sum(r['two'] for r in report),'eligible_two_queue_cases',flush=True)
++# Delays do not model a driver. The exact t0/t1 interval must be bracketed
++# by our independent monotonic entry/return markers even under CPU contention.
++for event in ('parse','compile','first','again','pipeline'):
++ pair=[]
++ for side in ('base','candidate'):
++  r=call(side,soup(),{'GOLX_Q_DELAY':event})
++  assert r[0]==0
++  rows=r[3];idx={row[0]:i for i,row in enumerate(rows)};t=lambda e:int(rows[idx[e]][4])
++  elapsed=float(re.search('elapsed=([.0-9]+)',r[1])[1]);pair.append(elapsed)
++  # Four-decimal CLI elapsed rounding plus tiny cross-clock measurement error.
++  assert 0<=elapsed<=(t('leave')-t('enter'))*1e-9+.001,(event,side,'outside search bracket')
++  assert idx[event]+1<len(rows) and (int(rows[idx[event]+1][4])-t(event))*1e-9>=.145,(event,'missing deliberate delay')
++  if event in ('parse','compile','first'):
++   assert idx[event]<idx['enter'],(event,'prep moved inside public search')
++  else:
++   assert idx['enter']<idx[event]<idx['leave'] and elapsed>=.145,(event,'missed timed operation')
++ print('PREPROBE_SYNTHETIC_DELAY_OK',event,'unscored',*pair,flush=True)
+diff --git a/src/cli/main.cpp b/src/cli/main.cpp
+--- a/src/cli/main.cpp
++++ b/src/cli/main.cpp
+@@ -27,6 +27,7 @@
+ #include "golx/cuda/soup_cuda.hpp"
+ #include "golx/engines/gun_engine.hpp"
+ #include "../engines/gun_cli_context.hpp"
++#include "../engines/soup_cli_context.hpp"
+ #include "golx/engines/react_engine.hpp"
+ #include "golx/engines/ship_engine.hpp"
+ #include "golx/engines/soup_engine.hpp"
+@@ -681,23 +682,48 @@
+         cfg.use_gpu = true;
+     }
+ 
+-    const bool cuda_avail = cuda::is_cuda_available();
+-    if (explicit_backend_gpu && !cuda_avail) {
+-        std::cerr << "[golx] note: CUDA unavailable, falling back to CPU\n";
+-    }
++    // Standalone startup only. Both the original first availability probe and
++    // the original parse/CPU compilation precede run_soup_search's timer.
++    // For an eligible opt-in, exchange their order so the already-needed CPU
++    // plan can constrain the driver before that same first probe. No timed
++    // device/host setup runs here. Progress mode always keeps its old order.
++    const bool plan_first = detail::soup_cli_queue_requested(
++        cfg, desktop::enabled.load(std::memory_order_relaxed));
++    bool cuda_avail = false;
++    const auto preflight = [&] {
++        cuda_avail = cuda::is_cuda_available();
++        if (explicit_backend_gpu && !cuda_avail)
++            std::cerr << "[golx] note: CUDA unavailable, falling back to CPU\n";
++    };
++    if (!plan_first) preflight();
++
++    // With progress disabled, rule preparation has no user-visible outputs.
++    // On failure emit the original CUDA warning (if any) before rethrowing.
++    // Each successful or exceptional CLI path performs the old probe once.
++    const auto checked = [&](auto&& prepare) {
++        try { return prepare(); }
++        catch (...) { if (plan_first) preflight(); throw; }
++    };
++    const RuleSpec rule = checked([&] { return parse_rule(rule_str); });
++    if (!plan_first) desktop::send_rule(rule);
++    const CompiledRule compiled = checked([&] { return CompiledRule(rule); });
++    detail::SoupCliQueueScope queue(plan_first &&
++        detail::soup_cli_only_ordinary_streams(compiled,cfg.max_gen,cfg.soups));
++    if (plan_first) {
++        preflight();
++        desktop::send_rule(rule);  // disabled in this branch, like the original
++    }
++
++    // Keep the public search and all its clocks, probes, setup and fallback.
++    // The CLI owns the temporary setting; it restores it even on exceptions.
++    const SoupResult res = run_soup_search(cfg, rule, compiled);
++    queue.restore();
++
+     const char* eff_backend = "cpu";
+     if (cuda_avail && cfg.max_gen > 0) {
+-        if (cfg.use_baseline_cuda) {
+-            eff_backend = "gpu-baseline";
+-        } else if (cfg.use_gpu) {
+-            eff_backend = "gpu";
+-        }
+-    }
+-
+-    const RuleSpec rule = parse_rule(rule_str);
+-    desktop::send_rule(rule);
+-    const CompiledRule compiled(rule);
+-    const SoupResult res = run_soup_search(cfg, rule, compiled);
++        if (cfg.use_baseline_cuda) eff_backend = "gpu-baseline";
++        else if (cfg.use_gpu) eff_backend = "gpu";
++    }
+ 
+     std::cout << "[golx soup] rule=" << res.rule
+               << " sym=" << res.symmetry
+diff --git a/src/cuda/soup_cuda.cu b/src/cuda/soup_cuda.cu
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -1,4 +1,5 @@
+ #include "golx/cuda/soup_cuda.hpp"
++#include "soup_pipeline_topology.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -3292,12 +3293,12 @@
+     bool has_b3 = false;
+     uint8_t* d_prefix = nullptr;
+     detail::FleetTable* d_fleet = nullptr;
+-    StreamSlot slots[2]{};
++    StreamSlot slots[detail::kSoupProducerSlots]{};
+ 
+     ~PipelineWorkspace() { destroy(); }
+ 
+     void destroy() {
+-        for (int s = 0; s < 2; ++s) {
++        for (int s = 0; s < detail::kSoupProducerSlots; ++s) {
+             StreamSlot& sl = slots[s];
+             sl.parking.reset();
+             if (sl.stream) cudaStreamDestroy(sl.stream);
+@@ -3348,7 +3349,7 @@
+         const size_t n512_in = static_cast<size_t>(alloc_b3) * 512u;
+         const size_t n512_work = static_cast<size_t>(kMaxB3WorkBlocks) * 2u * 514u * 16u;
+         const size_t n512_u4 = static_cast<size_t>(alloc_b3) * 4096u;
+-        for (int s = 0; s < 2; ++s) {
++        for (int s = 0; s < detail::kSoupProducerSlots; ++s) {
+             StreamSlot& sl = slots[s];
+             if (cudaMalloc(&sl.d_b3_in_cur, n512_in * sizeof(uint4)) != cudaSuccess) return false;
+             if (cudaMalloc(&sl.d_b3_in_prev, n512_in * sizeof(uint4)) != cudaSuccess) return false;
+@@ -3376,7 +3377,7 @@
+             (!need_b3 || !has_b3 || cap_b3 >= req_b3)) {
+             if (need_host_init && !has_host_init) {
+                 const size_t n64 = static_cast<size_t>(cap_batch) * 64;
+-                for (int s = 0; s < 2; ++s) {
++                for (int s = 0; s < detail::kSoupProducerSlots; ++s) {
+                     if (cudaHostAlloc(&slots[s].h_init_64, n64 * sizeof(uint64_t),
+                                       cudaHostAllocDefault) != cudaSuccess) {
+                         destroy();
+@@ -3418,7 +3419,7 @@
+         const size_t n256_in = static_cast<size_t>(alloc_b2) * 128;
+         const size_t n256_u4 = static_cast<size_t>(alloc_b2) * 1024;    // 512 rows * 2 uint4s (cur+prev)
+ 
+-        for (int s = 0; s < 2; ++s) {
++        for (int s = 0; s < detail::kSoupProducerSlots; ++s) {
+             StreamSlot& sl = slots[s];
+             if (cudaStreamCreateWithFlags(&sl.stream, cudaStreamNonBlocking) != cudaSuccess) { destroy(); return false; }
+             if (cudaMalloc(&sl.d_init_64, n64 * sizeof(uint64_t)) != cudaSuccess) { destroy(); return false; }
+@@ -3874,7 +3875,7 @@
+     struct StreamSyncGuard {
+         PipelineWorkspace& w;
+         ~StreamSyncGuard() {
+-            for (int s = 0; s < 2; ++s) {
++            for (int s = 0; s < detail::kSoupProducerSlots; ++s) {
+                 if (w.slots[s].stream) {
+                     (void)cudaStreamSynchronize(w.slots[s].stream);
+                 }
+diff --git a/src/cuda/soup_pipeline_topology.hpp b/src/cuda/soup_pipeline_topology.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/cuda/soup_pipeline_topology.hpp
+@@ -0,0 +1,32 @@
++#pragma once
++#include "golx/cuda/gpu_rule_plan.hpp"
++#include "golx/rules/rule_ir.hpp"
++
++namespace golx::cuda::detail {
++// The producer really allocates this many nonblocking streams (one per slot)
++// and launches the next batch while transferring/consuming the previous one.
++inline constexpr int kSoupProducerSlots=2;
++static_assert(kSoupProducerSlots==2,"the existing producer's ping/pong index uses XOR 1");
++
++// Shared with SoupConfig -> GpuSoupBatchConfig so small one-batch runs are
++// not described as concurrent. The device further clamps to total, never lifts
++// this requested size. Non-CLI callers may provide a different batch size.
++inline constexpr uint32_t requested_soup_batch_size(GpuRuleTier tier,uint64_t total) {
++    return tier==GpuRuleTier::Robdd3Lut ? 1024u : (total<=32768ULL ? 8192u : 16384u);
++}
++
++inline constexpr bool soup_uses_deferred_device_ash(GpuRuleTier tier,int max_gen) {
++    return tier==GpuRuleTier::Robdd3Lut || (tier!=GpuRuleTier::B3S23Fast && max_gen<=2048);
++}
++
++// A conservative topology proof, not a choice of speeds/inputs. B3's resident
++// worker and optional prefix producer can do device work in a host callback.
++// Deferred ash owns a separate CUDA stream; its callback can overlap the next
++// producer batch. Neither route is permitted to claim just the producer slots.
++inline bool soup_has_resident_worker_capability(const RuleSpec& rule) {
++    return rule.kind==RuleKind::B3S23;
++}
++inline constexpr bool only_soup_producer_streams(GpuRuleTier tier,int max_gen) {
++    return tier!=GpuRuleTier::B3S23Fast && !soup_uses_deferred_device_ash(tier,max_gen);
++}
++}  // namespace golx::cuda::detail
+diff --git a/src/engines/gun_cli_context.hpp b/src/engines/gun_cli_context.hpp
+--- a/src/engines/gun_cli_context.hpp
++++ b/src/engines/gun_cli_context.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include "golx/engines/gun_engine.hpp"
++#include "standalone_cuda_connections.hpp"
+ #include <cstdlib>
+ #include <iostream>
+ 
+@@ -35,34 +36,8 @@
+     return !rule.spec().lut[0] && !supports_parallel_gun_device_paths(rule);
+ }
+ 
+-inline bool configure_gun_cli_queue() {
+-#if defined(__linux__)
+-    // Never override an environment choice, including an empty value. Do
+-    // not start a thread, create a context, touch a device or persist state.
+-    return std::getenv("CUDA_DEVICE_MAX_CONNECTIONS")==nullptr &&
+-           ::setenv("CUDA_DEVICE_MAX_CONNECTIONS","1",0)==0;
+-#else
+-    return false;
+-#endif
+-}
+-
+-class GunCliQueueScope {
+-    bool installed;
+-public:
+-    explicit GunCliQueueScope(bool selected):installed(selected && configure_gun_cli_queue()) {}
+-    GunCliQueueScope(const GunCliQueueScope&)=delete;
+-    GunCliQueueScope& operator=(const GunCliQueueScope&)=delete;
+-    void restore() noexcept {
+-#if defined(__linux__)
+-        if(installed){
+-            const char* v=std::getenv("CUDA_DEVICE_MAX_CONNECTIONS");
+-            if(v && v[0]=='1' && !v[1])::unsetenv("CUDA_DEVICE_MAX_CONNECTIONS");
+-            installed=false;
+-        }
+-#endif
+-    }
+-    ~GunCliQueueScope(){restore();}
+-};
++inline bool configure_gun_cli_queue() { return StandaloneCudaConnections<1>::install_if_absent(); }
++using GunCliQueueScope=StandaloneCudaConnections<1>;
+ 
+ inline void warn_gun_cuda_fallback() {
+     std::cerr << "[golx] note: CUDA unavailable, falling back to CPU\n";
+diff --git a/src/engines/soup_cli_context.hpp b/src/engines/soup_cli_context.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/engines/soup_cli_context.hpp
+@@ -0,0 +1,46 @@
++#pragma once
++#include "golx/engines/soup_engine.hpp"
++#include "../cuda/soup_pipeline_topology.hpp"
++#include "standalone_cuda_connections.hpp"
++#include <cstdlib>
++
++namespace golx::detail {
++inline constexpr bool soup_cuda_cli_built =
++#if defined(__linux__) && defined(GOLX_HAS_CUDA)
++    true;
++#else
++    false;
++#endif
++
++inline bool soup_cli_queue_requested(const SoupConfig& cfg,bool progress,
++                                     bool cuda_build=soup_cuda_cli_built) {
++    if(!cuda_build || !cfg.use_gpu || cfg.use_baseline_cuda || !cfg.soups ||
++       cfg.max_gen<=0 || progress)return false;
++    const char* v=std::getenv("GOLX_SOUP_CLI_PREPROBE_TWO_QUEUES");
++    return v && v[0]=='1' && !v[1] && !std::getenv("CUDA_DEVICE_MAX_CONNECTIONS")
++           && !std::getenv("CUDA_DEVICE_MAX_COPY_CONNECTIONS");
++}
++
++// This pure predicate reads host metadata already compiled by the CLI. It
++// does not build the timed GPU plan, query CUDA, or touch the environment.
++// An IntPatch plan can fall back during checked GPU
++// register encoding; require BOTH outcomes to have exactly the same topology.
++// A Robdd plan may also fall back; conservatively decline its ambiguous case.
++inline bool soup_cli_only_ordinary_streams(const CompiledRule& rule,int max_gen,uint64_t total) {
++    using T=cuda::GpuRuleTier;
++    using cuda::detail::only_soup_producer_streams;
++    if(rule.spec().lut[0] || max_gen<=0 || cuda::detail::soup_has_resident_worker_capability(rule.spec()))return false;
++    const auto two_active=[&](T tier){
++        return only_soup_producer_streams(tier,max_gen) && total>cuda::detail::requested_soup_batch_size(tier,total);
++    };
++    switch(rule.tier()) {
++        case KernelTier::TotalisticBS: return two_active(T::TotalisticBS);
++        case KernelTier::IntPatch: return two_active(T::IntPatch) && two_active(T::Lut512Fallback);
++        case KernelTier::B3S23Fast:
++        case KernelTier::Robdd3Lut:
++        default: return false;
++    }
++}
++using SoupCliQueueScope=StandaloneCudaConnections<cuda::detail::kSoupProducerSlots>;
++
++}  // namespace golx::detail
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -1,6 +1,7 @@
+ // Modified for Gol Desktop: opt-in progress counters.
+ #include "golx/progress.hpp"
+ #include "golx/engines/soup_engine.hpp"
++#include "../cuda/soup_pipeline_topology.hpp"
+ #include "packed_soup_components.hpp"
+ #include "center_orbit_tile48.hpp"
+ #include "orbit_forest.hpp"
+@@ -7099,7 +7100,7 @@
+         // AVX512 pair ordering. Ineligible rules/CPUs keep their original route.
+         const char*setting=std::getenv("GOLX_GPU_RESIDENT24");
+         const int level=setting?std::atoi(setting):0;
+-        const int r_size=level>0 && !r24failed && use_avx512 && rule.kind==RuleKind::B3S23
++        const int r_size=level>0 && !r24failed && use_avx512 && cuda::detail::soup_has_resident_worker_capability(rule)
+             ? (level==1?96:std::clamp(level,8,192)):0;
+         const bool carry = std::getenv("GOLX_GPU_RESIDENT24_CARRY") != nullptr;
+         const char* rfill=std::getenv("GOLX_GPU_RESIDENT24_REFILL");
+@@ -7512,18 +7513,14 @@
+         bcfg.max_gen = cfg.max_gen;
+         bcfg.stage_b_max_delta = (plan.tier == cuda::GpuRuleTier::B3S23Fast) ? 8192 : 1024;
+         bcfg.sample_count = actual_samples;
+-        bcfg.batch_size = (plan.tier == cuda::GpuRuleTier::Robdd3Lut)
+-            ? 1024u
+-            : ((total_soups <= 32768ULL) ? 8192u : 16384u);
++        bcfg.batch_size = cuda::detail::requested_soup_batch_size(plan.tier,total_soups);
+         bcfg.ash_strip = ash_plan;
+         bcfg.ship_table = (gpu_ships.num_entries > 0u) ? &gpu_ships : nullptr;
+         bcfg.enable_stage_b2_256 = true;
+         bcfg.enable_stage_b3_512 = (cfg.max_gen <= 2048) || (plan.tier == cuda::GpuRuleTier::B3S23Fast);
+ 
+         const int n_threads = std::max(1, cfg.threads);
+-        const bool use_gpu_ash_screen =
+-            (plan.tier == cuda::GpuRuleTier::Robdd3Lut) ||
+-            (plan.tier != cuda::GpuRuleTier::B3S23Fast && cfg.max_gen <= 2048);
++        const bool use_gpu_ash_screen = cuda::detail::soup_uses_deferred_device_ash(plan.tier,cfg.max_gen);
+         std::vector<std::unique_ptr<WorkerContext>> workers;
+         workers.reserve(static_cast<size_t>(n_threads));
+         for (int t = 0; t < n_threads; ++t) {
+diff --git a/src/engines/standalone_cuda_connections.hpp b/src/engines/standalone_cuda_connections.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/engines/standalone_cuda_connections.hpp
+@@ -0,0 +1,35 @@
++#pragma once
++#include <cstdlib>
++
++namespace golx::detail {
++// Shared only by private, opt-in standalone CLI entries. At this point no
++// workers or CUDA context exist. Never persist or overwrite a caller's choice.
++template<int Count>
++class StandaloneCudaConnections {
++    static_assert(Count==1 || Count==2);
++    static constexpr char value[2]={char('0'+Count), '\0'};
++    bool installed_;
++public:
++    static bool install_if_absent() noexcept {
++#if defined(__linux__)
++        return !std::getenv("CUDA_DEVICE_MAX_CONNECTIONS") &&
++               ::setenv("CUDA_DEVICE_MAX_CONNECTIONS",value,0)==0;
++#else
++        return false;
++#endif
++    }
++    explicit StandaloneCudaConnections(bool selected):installed_(selected && install_if_absent()) {}
++    StandaloneCudaConnections(const StandaloneCudaConnections&)=delete;
++    StandaloneCudaConnections& operator=(const StandaloneCudaConnections&)=delete;
++    void restore() noexcept {
++#if defined(__linux__)
++        if(installed_){
++            const char* v=std::getenv("CUDA_DEVICE_MAX_CONNECTIONS");
++            if(v && v[0]==value[0] && !v[1])::unsetenv("CUDA_DEVICE_MAX_CONNECTIONS");
++            installed_=false;
++        }
++#endif
++    }
++    ~StandaloneCudaConnections(){restore();}
++};
++}  // namespace golx::detail
+diff --git a/tests/support/soup_cli_preprobe_audit.cpp b/tests/support/soup_cli_preprobe_audit.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/support/soup_cli_preprobe_audit.cpp
+@@ -0,0 +1,43 @@
++// Structural test shim only, no measured production executable links this.
++#include "golx/engines/soup_engine.hpp"
++#include "golx/cuda/soup_cuda.hpp"
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <stdexcept>
++#include <thread>
++using namespace golx;
++namespace {
++const char* env(const char* name){const char*v=std::getenv(name);return v?v:"<unset>";}
++bool eq(const char*a,const char*b){return std::strcmp(a,b)==0;}
++bool in_search=false; int dev_calls=0;
++void mark(const char* e,int n=0){
++  const char* p=std::getenv("GOLX_Q_TRACE");
++  if(p){FILE*f=std::fopen(p,"a");if(!f)std::abort();std::fprintf(f,"%s\t%s\t%s\t%d\t%lld\n",e,env("CUDA_DEVICE_MAX_CONNECTIONS"),env("CUDA_DEVICE_MAX_COPY_CONNECTIONS"),n,(long long)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());std::fclose(f);}
++  if(std::getenv("GOLX_Q_INTERLEAVE"))std::fprintf(stderr,"@qa %s\n",e);
++  if(eq(e,env("GOLX_Q_DELAY")))std::this_thread::sleep_for(std::chrono::milliseconds(150));
++  if(eq(e,env("GOLX_Q_THROW")))throw std::runtime_error(std::string("injected ")+e);
++}
++void exiting(){mark("exit");}
++}
++extern "C" RuleSpec real_parse(const std::string&) asm("__real__ZN4golx10parse_ruleERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
++extern "C" RuleSpec wrap_parse(const std::string&) asm("__wrap__ZN4golx10parse_ruleERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
++extern "C" RuleSpec wrap_parse(const std::string& s){if(!in_search)mark("parse");return real_parse(s);}
++extern "C" void real_compile(CompiledRule*,const RuleSpec&,const CpuFeatures&) asm("__real__ZN4golx12CompiledRuleC1ERKNS_8RuleSpecERKNS_11CpuFeaturesE");
++extern "C" void wrap_compile(CompiledRule*,const RuleSpec&,const CpuFeatures&) asm("__wrap__ZN4golx12CompiledRuleC1ERKNS_8RuleSpecERKNS_11CpuFeaturesE");
++extern "C" void wrap_compile(CompiledRule*x,const RuleSpec&r,const CpuFeatures&c){if(!in_search)mark("compile");real_compile(x,r,c);}
++extern "C" SoupResult real_engine(const SoupConfig&,const RuleSpec&,const CompiledRule&) asm("__real__ZN4golx15run_soup_searchERKNS_10SoupConfigERKNS_8RuleSpecERKNS_12CompiledRuleE");
++extern "C" SoupResult wrap_engine(const SoupConfig&,const RuleSpec&,const CompiledRule&) asm("__wrap__ZN4golx15run_soup_searchERKNS_10SoupConfigERKNS_8RuleSpecERKNS_12CompiledRuleE");
++extern "C" SoupResult wrap_engine(const SoupConfig&c,const RuleSpec&r,const CompiledRule&k){
++ mark("enter");in_search=true;try{auto x=real_engine(c,r,k);in_search=false;mark("leave");return x;}catch(...){in_search=false;mark("unwind");throw;}
++}
++namespace golx::cuda {
++bool is_cuda_available(){if(++dev_calls==1)std::atexit(exiting);mark(dev_calls==1?"first":"again");return !eq(env("GOLX_Q_DEVICE"),"0");}
++bool eval_soups_stage_a_cuda_baseline(const std::array<uint8_t,512>&,const std::vector<SoupSeed>&,int,std::vector<CudaSoupOutcome>&){mark("baseline");return false;}
++bool screen_ash_periods_cuda(const GpuRulePlan&,int,const std::vector<const Pattern2D*>&,std::vector<uint8_t>&){mark("ash");return false;}
++bool eval_soups_pipeline_view_cuda(const GpuRulePlan&,const GpuSoupBatchConfig& cfg,const GpuSoupViewCallback& cb,const GpuSoupHostSeedFn&){
++ mark("pipeline",int(cfg.batch_size));if(eq(env("GOLX_Q_REJECT"),"1"))return false;
++ if(cb){GpuSoupChunkView view{};cb(view);}return true;
++}
++}
+diff --git a/tests/test_soup_cli_preprobe.cpp b/tests/test_soup_cli_preprobe.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test_soup_cli_preprobe.cpp
+@@ -0,0 +1,60 @@
++#include "../src/engines/soup_cli_context.hpp"
++#include "golx/cuda/soup_cuda.hpp"
++#include <cstdio>
++#include <cstdlib>
++#include <iostream>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++using namespace golx;
++static void ck(bool q,const char*m){if(!q)throw std::runtime_error(m);}
++int main(){
++#if defined(__linux__)
++    setenv("CUDA_VISIBLE_DEVICES","",1);
++    unsetenv("GOLX_SOUP_CLI_PREPROBE_TWO_QUEUES");unsetenv("CUDA_DEVICE_MAX_CONNECTIONS");
++    unsetenv("CUDA_DEVICE_MAX_COPY_CONNECTIONS");
++    SoupConfig cfg;cfg.use_gpu=true;cfg.max_gen=25000;cfg.soups=32;cfg.threads=2;cfg.seed="native-queues";
++    const auto req=[&](bool p=false,bool c=true){return detail::soup_cli_queue_requested(cfg,p,c);};
++    ck(!req(),"disabled default");
++    for(const char*v:{"", "0","01","true","2"}){setenv("GOLX_SOUP_CLI_PREPROBE_TWO_QUEUES",v,1);ck(!req(),"nonexact opt-in");}
++    setenv("GOLX_SOUP_CLI_PREPROBE_TWO_QUEUES","1",1);
++    ck(req()&&!req(true)&&!req(false,false),"build and progress");
++    cfg.use_baseline_cuda=true;ck(!req(),"baseline");cfg.use_baseline_cuda=false;cfg.use_gpu=false;ck(!req(),"CPU");cfg.use_gpu=true;
++    cfg.soups=0;ck(!req(),"empty input");cfg.soups=32;cfg.max_gen=0;ck(!req(),"zero limit");cfg.max_gen=25000;
++    for(const char*v:{"","1","2","8","bad"}){
++        setenv("CUDA_DEVICE_MAX_CONNECTIONS",v,1);ck(!req(),"explicit connections bypass");
++        {detail::SoupCliQueueScope q(true);ck(std::string(getenv("CUDA_DEVICE_MAX_CONNECTIONS"))==v,"value preserved");}
++        ck(std::string(getenv("CUDA_DEVICE_MAX_CONNECTIONS"))==v,"lifetime preserved");unsetenv("CUDA_DEVICE_MAX_CONNECTIONS");
++        setenv("CUDA_DEVICE_MAX_COPY_CONNECTIONS",v,1);ck(!req(),"copy connection override bypass");unsetenv("CUDA_DEVICE_MAX_COPY_CONNECTIONS");
++    }
++    try{detail::SoupCliQueueScope s(true);ck(std::string(getenv("CUDA_DEVICE_MAX_CONNECTIONS"))=="2","exact double buffer count");throw 5;}catch(int){}
++    ck(!getenv("CUDA_DEVICE_MAX_CONNECTIONS"),"exception restored");
++    {detail::SoupCliQueueScope q(true);setenv("CUDA_DEVICE_MAX_CONNECTIONS","9",1);q.restore();ck(std::string(getenv("CUDA_DEVICE_MAX_CONNECTIONS"))=="9","foreign update preserved");}unsetenv("CUDA_DEVICE_MAX_CONNECTIONS");
++    {detail::SoupCliQueueScope q(false);ck(!getenv("CUDA_DEVICE_MAX_CONNECTIONS"),"public scope untouched");}
++    const auto spec=parse_rule("B3/S2-i34q");const CompiledRule tl(spec);
++    unsigned plans=0,allowed=0,refused=0;
++    for(const char* rs:{"B3/S23","B36/S23","B3/S2-i34q","B38/S23","B2/S","B0/S23","B3/S23-a","B3a/S12","B2n3/S23","B35/S245","B2e3-jnqr8/S234cijrty"}){
++        const auto r=parse_rule(rs);const CompiledRule c(r);const auto plan=cuda::build_gpu_rule_plan(c);
++        for(uint64_t n:{2ULL,8192ULL,8193ULL,32768ULL,32769ULL,50000ULL})for(int maxgen:{0,1,256,2047,2048,2049,25000}){
++            bool use=detail::soup_cli_only_ordinary_streams(c,maxgen,n);++plans;
++            if(use)++allowed;
++            else ++refused;
++            ck(!use || (!r.lut[0] && maxgen>0 && cuda::detail::only_soup_producer_streams(plan.tier,maxgen) && n>cuda::detail::requested_soup_batch_size(plan.tier,n)),"accepted incompatible device plan");
++            if(plan.tier==cuda::GpuRuleTier::B3S23Fast || cuda::detail::soup_uses_deferred_device_ash(plan.tier,maxgen)) ck(!use,"additional stream or resident permitted");
++        }
++    }
++    ck(detail::soup_cli_only_ordinary_streams(tl,25000,50000)&&!detail::soup_cli_only_ordinary_streams(tl,2048,50000),"actual long/short INT topology");
++    // The public entry may be used in a process that already owns the GPU.
++    // The opt-in is not an engine option and does not install process policy.
++    cfg.soups=7;
++    const auto base=run_soup_search(cfg,spec,tl);
++    ck(base.soups_completed==7 && !getenv("CUDA_DEVICE_MAX_CONNECTIONS"),"embedding changed process settings");
++    {detail::SoupCliQueueScope q(true);const auto other=run_soup_search(cfg,spec,tl);
++     ck(other.census==base.census && other.sample_censuses==base.sample_censuses &&
++        other.total_objects==base.total_objects && std::string(getenv("CUDA_DEVICE_MAX_CONNECTIONS"))=="2",
++        "embedding changed existing owned setting or CPU fallback result");}
++    ck(!getenv("CUDA_DEVICE_MAX_CONNECTIONS"),"restore after normal return");
++    std::printf("SOUP_PREPROBE_QA plans=%u accepted=%u refused=%u slots=%d user_overrides=10 library_clean=yes fallback=exact\n",
++                plans,allowed,refused,cuda::detail::kSoupProducerSlots);
++#endif
++}
