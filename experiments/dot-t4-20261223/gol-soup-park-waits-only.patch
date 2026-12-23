@@ -1,0 +1,212 @@
+diff --git a/src/cuda/soup_cuda.cu b/src/cuda/soup_cuda.cu
+index 5917ebc..094e143 100644
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -12,6 +12,7 @@
+ 
+ #include "golx/common/hashsoup.hpp"
+ #include "gpu_kernels_common.cuh"
++#include "stream_parking.cuh"
+ #include "soup_vertical_life.cuh"
+ #include "soup_tile_wake.hpp"
+ #include "ash_translation.hpp"
+@@ -3080,6 +3081,7 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+ // -----------------------------------------------------------------------------
+ 
+ struct StreamSlot {
++    detail::CudaStreamParking parking;
+     cudaStream_t stream = nullptr;
+     uint64_t* d_init_64 = nullptr;
+     BatchCounters* d_counts = nullptr;
+@@ -3179,6 +3181,7 @@ struct PipelineWorkspace {
+     void destroy() {
+         for (int s = 0; s < 2; ++s) {
+             StreamSlot& sl = slots[s];
++            sl.parking.reset();
+             if (sl.stream) cudaStreamDestroy(sl.stream);
+             if (sl.d_init_64) cudaFree(sl.d_init_64);
+             if (sl.d_counts) cudaFree(sl.d_counts);
+@@ -3942,13 +3945,13 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
+         const uint64_t cur_base = b * max_batch;
+         const uint32_t cur_cnt = static_cast<uint32_t>(std::min<uint64_t>(max_batch, cfg.total_soups - cur_base));
+ 
+-        if (cudaStreamSynchronize(ws.slots[prev_s].stream) != cudaSuccess) return false;
++        if (ws.slots[prev_s].parking.wait(ws.slots[prev_s].stream) != cudaSuccess) return false;
+         if (!issue_payload_d2h(prev_s)) return false;
+ 
+         // Launch next batch on cur_s while prev_s D2H completes & CPU processes prev_s
+         if (!launch_batch(cur_s, cur_base, cur_cnt)) return false;
+ 
+-        if (cudaStreamSynchronize(ws.slots[prev_s].stream) != cudaSuccess) return false;
++        if (ws.slots[prev_s].parking.wait(ws.slots[prev_s].stream) != cudaSuccess) return false;
+         if (on_chunk_view) {
+             on_chunk_view(make_chunk_view(ws.slots[prev_s], prev_base, ws.cap_peeled));
+         }
+@@ -3958,9 +3961,9 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
+     {
+         const int last_s = static_cast<int>((num_batches - 1ULL) & 1ULL);
+         const uint64_t last_base = (num_batches - 1ULL) * max_batch;
+-        if (cudaStreamSynchronize(ws.slots[last_s].stream) != cudaSuccess) return false;
++        if (ws.slots[last_s].parking.wait(ws.slots[last_s].stream) != cudaSuccess) return false;
+         if (!issue_payload_d2h(last_s)) return false;
+-        if (cudaStreamSynchronize(ws.slots[last_s].stream) != cudaSuccess) return false;
++        if (ws.slots[last_s].parking.wait(ws.slots[last_s].stream) != cudaSuccess) return false;
+         if (on_chunk_view) {
+             on_chunk_view(make_chunk_view(ws.slots[last_s], last_base, ws.cap_peeled));
+         }
+@@ -4878,6 +4881,7 @@ __global__ __launch_bounds__(256, 3) void ash_screen_512_kernel(
+ }
+ 
+ struct AshScreenWorkspace {
++    detail::CudaStreamParking parking;
+     std::mutex mtx;
+     bool initialized = false;
+     cudaStream_t stream = nullptr;
+@@ -4906,6 +4910,7 @@ struct AshScreenWorkspace {
+     ~AshScreenWorkspace() { destroy(); }
+ 
+     void destroy() {
++        parking.reset();
+         if (stream) cudaStreamDestroy(stream);
+         if (d_cnt) cudaFree(d_cnt);
+         if (d_s1_rows) cudaFree(d_s1_rows);
+@@ -5182,7 +5187,7 @@ bool screen_ash_periods_cuda(const GpuRulePlan& plan,
+ 
+         if (cudaMemcpyAsync(ws.h_out_patho, ws.d_out_patho, chunk_n * sizeof(uint8_t),
+                             cudaMemcpyDeviceToHost, ws.stream) != cudaSuccess ||
+-            cudaStreamSynchronize(ws.stream) != cudaSuccess) {
++            ws.parking.wait(ws.stream) != cudaSuccess) {
+             return false;
+         }
+         std::memcpy(out_pathological.data() + base, ws.h_out_patho, chunk_n);
+diff --git a/src/cuda/stream_parking.cuh b/src/cuda/stream_parking.cuh
+new file mode 100644
+index 0000000..a7fcfba
+--- /dev/null
++++ b/src/cuda/stream_parking.cuh
+@@ -0,0 +1,24 @@
++#pragma once
++#include <cuda_runtime.h>
++#include <cstdlib>
++#include "stream_parking_core.hpp"
++namespace golx::cuda::detail {
++struct CudaStreamFenceApi {
++    using Event=cudaEvent_t; using Stream=cudaStream_t; using Error=cudaError_t;
++    static constexpr Error success=cudaSuccess;
++    static Error create(Event& e) { return cudaEventCreateWithFlags(&e,cudaEventBlockingSync|cudaEventDisableTiming); }
++    static Error record(Event e,Stream s) { return cudaEventRecord(e,s); }
++    static Error event_sync(Event e) { return cudaEventSynchronize(e); }
++    static Error stream_sync(Stream s) { return cudaStreamSynchronize(s); }
++    static void destroy(Event e) { (void)cudaEventDestroy(e); }
++};
++struct CudaStreamParking : StreamParking<CudaStreamFenceApi> {
++    cudaError_t wait(cudaStream_t stream) {
++        static const bool enabled=[]{
++            const char* v=std::getenv("GOLX_GPU_PARK_WAITS");
++            return v&&v[0]=='1'&&v[1]=='\0';
++        }();
++        return StreamParking<CudaStreamFenceApi>::wait(stream,enabled);
++    }
++};
++} // namespace golx::cuda::detail
+diff --git a/src/cuda/stream_parking_core.hpp b/src/cuda/stream_parking_core.hpp
+new file mode 100644
+index 0000000..fd4ab6e
+--- /dev/null
++++ b/src/cuda/stream_parking_core.hpp
+@@ -0,0 +1,34 @@
++// A completion fence, not a polling loop. The owning, device-local workspace
++// serializes access; reset before release or replacing the owning stream.
++#pragma once
++namespace golx::cuda::detail {
++template<class Api> struct StreamParking {
++    using Event = typename Api::Event;
++    using Stream = typename Api::Stream;
++    using Error = typename Api::Error;
++    Event event{};
++    Error wait(Stream stream, bool park) {
++        if (!park) return Api::stream_sync(stream);
++        auto drain_and_fail = [&](Error first_error) {
++            // An event-management error is not a certificate that the stream
++            // has finished. Drain outstanding DMA before the caller falls back.
++            (void)Api::stream_sync(stream);
++            return first_error;
++        };
++        if (event==Event{}) {
++            Event e{};
++            const auto err=Api::create(e);
++            if (err!=Api::success) return drain_and_fail(err);
++            event=e;
++        }
++        auto err=Api::record(event,stream);
++        if (err!=Api::success) return drain_and_fail(err);
++        err=Api::event_sync(event);
++        if (err!=Api::success) return drain_and_fail(err);
++        return Api::success;
++    }
++    void reset() {
++        if (event!=Event{}) { Api::destroy(event); event=Event{}; }
++    }
++};
++} // namespace golx::cuda::detail
+diff --git a/tests/test_stream_parking.cpp b/tests/test_stream_parking.cpp
+new file mode 100644
+index 0000000..19c5fd7
+--- /dev/null
++++ b/tests/test_stream_parking.cpp
+@@ -0,0 +1,31 @@
++#include "../src/cuda/stream_parking_core.hpp"
++#include <cstdio>
++#include <stdexcept>
++#include <string>
++struct Api {
++    using Error=int;using Event=int;using Stream=int;
++    static constexpr int success=0;
++    inline static int fail=0, last_stream=0, alive=0, next=0;
++    inline static std::string log;
++    static int create(int& e){log+='c';if(fail==1)return 11;e=++next;++alive;return 0;}
++    static int record(int e,int s){log+='r';last_stream=s;return !e || fail==2 ? 12 : 0;}
++    static int event_sync(int e){log+='e';return !e || fail==3 ? 13 : 0;}
++    static int stream_sync(int s){log+='s';last_stream=s;return fail==4?14:0;}
++    static void destroy(int){log+='d';--alive;}
++};
++using Fence=golx::cuda::detail::StreamParking<Api>;
++void check(bool x){if(!x)throw std::runtime_error("stream fence schedule mismatch");}
++int main(){
++    Fence a,b;
++    check(a.wait(21,false)==0 && a.event==0 && Api::log=="s");Api::log.clear();
++    check(a.wait(21,true)==0 && Api::last_stream==21);check(b.wait(22,true)==0 && a.event!=b.event);
++    check(a.wait(21,true)==0 && Api::log=="crecrere" && Api::last_stream==21);Api::log.clear();
++    a.reset();a.reset();b.reset();check(Api::alive==0 && Api::log=="dd");
++    for(int k=1;k<=3;k++){
++        Api::log.clear();Api::fail=k;Fence f;check(f.wait(17,true)==10+k && Api::last_stream==17);
++        check(Api::log==(k==1?"cs":k==2?"crs":"cres"));f.reset();check(Api::alive==0);
++    }
++    Api::fail=4;check(a.wait(29,false)==14 && Api::last_stream==29);Api::fail=0;
++    check(a.wait(3,true)==0&&Api::alive==1);a.reset();check(!Api::alive);
++    std::puts("PASS: per-stream ordering, reuse, reset, and all three asynchronous failure/drain paths");
++}
+diff --git a/tests/test_stream_parking_cuda.cu b/tests/test_stream_parking_cuda.cu
+new file mode 100644
+index 0000000..50c24e9
+--- /dev/null
++++ b/tests/test_stream_parking_cuda.cu
+@@ -0,0 +1,18 @@
++// Standalone real-device oracle: call twice with GOLX_GPU_PARK_WAITS=0 and =1.
++#include "../src/cuda/stream_parking.cuh"
++#include <cstdint>
++#include <cstdio>
++#define TRY(x) do { const auto e=(x); if(e!=cudaSuccess){std::fprintf(stderr,"%s: %s\n",#x,cudaGetErrorString(e));return 1;} } while(0)
++__global__ void paint(uint32_t* p,uint32_t k){const uint32_t i=blockDim.x*blockIdx.x+threadIdx.x;p[i]=((i*2654435761u)^k)+1234567u;}
++int main(){
++    constexpr unsigned n=4096;
++    cudaStream_t s[2];uint32_t *d[2],*h[2];golx::cuda::detail::CudaStreamParking f[2];
++    for(int j=0;j<2;j++){TRY(cudaStreamCreateWithFlags(&s[j],cudaStreamNonBlocking));TRY(cudaMalloc(&d[j],n*4));TRY(cudaHostAlloc(&h[j],n*4,cudaHostAllocDefault));}
++    for(uint32_t round=0;round<91;round++){
++        for(int j=0;j<2;j++){paint<<<n/128,128,0,s[j]>>>(d[j],3*round+j);TRY(cudaGetLastError());TRY(cudaMemcpyAsync(h[j],d[j],n*4,cudaMemcpyDeviceToHost,s[j]));}
++        for(int k=0;k<2;k++){int j=(k+(round&1u))&1;TRY(f[j].wait(s[j]));for(uint32_t i=0;i<n;i++)if(h[j][i]!=(((i*2654435761u)^(3*round+j))+1234567u))return 2;}
++        if(round==38)for(auto& q:f)q.reset();
++    }
++    for(int j=0;j<2;j++){f[j].reset();TRY(cudaStreamDestroy(s[j]));TRY(cudaFree(d[j]));TRY(cudaFreeHost(h[j]));}
++    std::puts("PASS 745472 device writes, 182 ordered async copies across two independent reusable fences");
++}

@@ -1,0 +1,193 @@
+diff --git a/src/engines/gun_checkpoint_negatives.hpp b/src/engines/gun_checkpoint_negatives.hpp
+new file mode 100644
+index 0000000..53475b3
+--- /dev/null
++++ b/src/engines/gun_checkpoint_negatives.hpp
+@@ -0,0 +1,79 @@
++// A match describes the complete post-checkpoint simulation, including
++// *absolute* cell coordinates and every prior population seen by the old
++// settle test. Per search only. This is not the weaker repeated-core cache.
++#pragma once
++#include "golx/cuda/gun_cuda.hpp"
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <string>
++#include <string_view>
++#include <unordered_map>
++#include <unordered_set>
++#include <utility>
++#include <vector>
++namespace golx::detail {
++inline std::string gun_checkpoint_key(const cuda::CudaGunCheckpoint& c,uint32_t initial,int first) {
++    if (!c.valid || first<1 || first>256) return {};
++    // Never read unused future history, padding, or any source-id-dependent data.
++    std::string key;
++    key.reserve(sizeof(c.rows)+(2u+static_cast<unsigned>(first))*sizeof(uint32_t));
++    const uint32_t gen=static_cast<uint32_t>(first);
++    auto add=[&](const void* p,size_t n){key.append(static_cast<const char*>(p),n);};
++    add(&gen,sizeof(gen));add(&initial,sizeof(initial));
++    add(c.population+1,static_cast<size_t>(first)*sizeof(c.population[0]));add(c.rows,sizeof(c.rows));
++    return key;
++}
++template<class H=std::hash<std::string>> struct GunCheckpointNegatives {
++    explicit GunCheckpointNegatives(size_t max_bytes=8u<<20):cap(max_bytes){}
++    bool has(const std::string& k)const{return !k.empty()&&accepted.count(k)!=0;}
++    void remember(const std::string& k){
++        if(k.empty()||k.size()>cap-used||accepted.size()>=4096)return;
++        if(accepted.insert(k).second)used+=k.size();
++    }
++    size_t bytes()const{return used;}
++private:
++    size_t cap,used=0;
++    std::unordered_set<std::string,H> accepted;
++};
++// run() returns {completed, positive_source_ids} for exactly the selected inputs.
++// Valid only when the caller's rule, config, first stage and timing policy are fixed,
++// and no time/solution limit can interrupt the batch. Never invent positive records.
++template<class H,class Pop,class Run>
++void verify_checkpoint_groups(const std::vector<uint64_t>& hits,const std::vector<cuda::CudaGunCheckpoint>& states,
++                             int first,GunCheckpointNegatives<H>& memo,Pop population,Run run){
++    using Check=cuda::CudaGunCheckpoint;
++    // Bound both input subset temporaries and keys; large batches keep the original route.
++    if(hits.empty()||states.size()!=hits.size()||hits.size()>(8u<<20)/sizeof(Check)){
++        if(!hits.empty()) (void)run(hits,states);
++        return;
++    }
++    struct Row {std::string k;size_t owner;};
++    std::vector<Row> g(hits.size());std::vector<size_t> rep,followers;
++    std::unordered_map<std::string_view,size_t> local;
++    rep.reserve(hits.size());followers.reserve(hits.size());local.reserve(hits.size());
++    for(size_t i=0;i<hits.size();i++){
++        g[i].owner=i;
++        if(states[i].valid)g[i].k=gun_checkpoint_key(states[i],population(hits[i]),first);
++        if(g[i].k.empty()){rep.push_back(i);continue;}
++        if(memo.has(g[i].k))continue;
++        // String views reference fixed-size g; its keys are not subsequently changed.
++        const auto [it,inserted]=local.emplace(g[i].k,i);
++        if(inserted)rep.push_back(i);else{g[i].owner=it->second;followers.push_back(i);}
++    }
++    auto subset=[&](const std::vector<size_t>& sel){
++        if(sel.size()==hits.size())return run(hits,states);
++        std::vector<uint64_t> ii;std::vector<Check> cc;ii.reserve(sel.size());cc.reserve(sel.size());
++        for(auto i:sel){ii.push_back(hits[i]);cc.push_back(states[i]);}
++        return run(ii,cc);
++    };
++    if(rep.empty())return;
++    auto verified=subset(rep);
++    const std::unordered_set<uint64_t> positive(verified.second.begin(),verified.second.end());
++    if(verified.first)for(auto i:rep)if(!positive.count(hits[i]))memo.remember(g[i].k);
++    std::vector<size_t> rerun;
++    for(auto i:followers)if(!verified.first || positive.count(hits[g[i].owner]))rerun.push_back(i);
++    if(!rerun.empty())(void)subset(rerun);
++}
++} // namespace golx::detail
+diff --git a/src/engines/gun_engine.cpp b/src/engines/gun_engine.cpp
+index 1795396..06a3458 100644
+--- a/src/engines/gun_engine.cpp
++++ b/src/engines/gun_engine.cpp
+@@ -32,6 +32,7 @@
+ #include "golx/core/bit_sim.hpp"
+ #include "golx/cuda/gpu_rule_plan.hpp"
+ #include "golx/cuda/gun_cuda.hpp"
++#include "gun_checkpoint_negatives.hpp"
+ #include "golx/cuda/soup_cuda.hpp"
+ 
+ namespace golx {
+@@ -1944,6 +1945,13 @@ GunResult run_gun_search(const GunConfig& cfg,
+     std::vector<GunRecord> all_verified;
+     std::unordered_set<std::string> seen_apgcodes;
+     bool stopped_early = false;
++    // All verify calls that mutate this cache are joined before the next verify;
++    // only screening of a different chunk can run concurrently. Never shares
++    // state across searches/rules or deadline-/solution-limited jobs.
++    detail::GunCheckpointNegatives<> checkpoint_negatives;
++    const bool use_checkpoint_negatives = cfg.mode==GunMode::Reaction &&
++        cfg.max_time_sec<=0 && cfg.max_solutions==0 && cfg.max_gen>=64 && cfg.max_period>=64 &&
++        []{const char* v=std::getenv("GOLX_GUN_REACTION_CP_MEMO");return v&&std::string_view(v)=="1";}();
+     bool any_gpu_ran = false;
+     bool any_cpu_ran = false;
+ 
+@@ -1995,7 +2003,7 @@ GunResult run_gun_search(const GunConfig& cfg,
+         const bool use_wide=use_fixed_batch && [] {const char* e=std::getenv("GOLX_GPU_FIXED_WIDE");return e&&std::string_view(e)=="1";}();
+         const int fixed_bound=use_wide?248:120;
+         const int original_device=use_fixed_batch ? cuda::gun_probe_device() : -1;
+-        auto verify = [&](const Indices& hits, bool gpu,
++        auto verify_original = [&](const Indices& hits, bool gpu,
+                           const std::vector<cuda::CudaGunCheckpoint>& state) {
+             if (hits.empty()) return;
+             if (gpu && use_fixed_batch && hits.size()>=8 && original_device>=0 &&
+@@ -2088,6 +2096,26 @@ GunResult run_gun_search(const GunConfig& cfg,
+             if (stop.load(std::memory_order_relaxed)) stopped_early = true;
+         };
+ 
++        auto verify = [&](const Indices& hits,bool gpu,const std::vector<cuda::CudaGunCheckpoint>& cp) {
++            if(!use_checkpoint_negatives || !gpu || cp.size()!=hits.size()){
++                verify_original(hits,gpu,cp);return;
++            }
++            auto pop=[&](uint64_t index){
++                Rows storage;const auto& in=load_rows(index,storage);uint32_t n=0;
++                for(uint64_t v:in)n+=static_cast<uint32_t>(std::popcount(v));
++                return n;
++            };
++            auto run=[&](const Indices& ids,const std::vector<cuda::CudaGunCheckpoint>& states){
++                const size_t old=chunk_recs.size();
++                verify_original(ids,true,states);
++                std::vector<uint64_t> yes;
++                for(size_t j=old;j<chunk_recs.size();j++)yes.push_back(chunk_recs[j].source_index);
++                return std::pair{!stopped_early,std::move(yes)};
++            };
++            // The existing reaction path builds its first exact checkpoint at
++            // generation 64. Invalid/unsupported states still verify individually.
++            detail::verify_checkpoint_groups(hits,cp,64,checkpoint_negatives,pop,run);
++        };
+         bool gpu = try_gpu;
+         size_t screened = 0;
+         if (gpu) {
+diff --git a/tests/test_gun_checkpoint_negatives.cpp b/tests/test_gun_checkpoint_negatives.cpp
+new file mode 100644
+index 0000000..39f3f6a
+--- /dev/null
++++ b/tests/test_gun_checkpoint_negatives.cpp
+@@ -0,0 +1,40 @@
++#include "../src/engines/gun_checkpoint_negatives.hpp"
++#include <cstdio>
++#include <stdexcept>
++#include <random>
++using namespace golx;
++struct Constant {size_t operator()(const std::string&)const{return 0;}};
++void check(bool v){if(!v)throw std::runtime_error("whole checkpoint grouping mismatch");}
++int main(){
++    cuda::CudaGunCheckpoint a{},b{},c{},d{},e{};a.valid=1;a.rows[123][3]=31;for(int g=0;g<=64;g++)a.population[g]=g%5+3;
++    b=a;b.rows[123][3]=62;c=a;c.population[42]++;d=a;d.population[222]=999;e=a;e.valid=0;
++    using detail::gun_checkpoint_key;
++    detail::GunCheckpointNegatives<Constant> prior;auto ka=gun_checkpoint_key(a,5,64);prior.remember(ka);
++    check(prior.has(gun_checkpoint_key(d,5,64))&&!prior.has(gun_checkpoint_key(c,5,64))&&!prior.has(gun_checkpoint_key(b,5,64)));
++    check(!prior.has(gun_checkpoint_key(a,4,64))&&!prior.has(gun_checkpoint_key(a,5,63))&&!prior.has(gun_checkpoint_key(e,5,64)));
++    detail::GunCheckpointNegatives<> small(3);small.remember(ka);check(!small.has(ka)&&!small.bytes());
++    std::mt19937 rng(20261223);for(int pass=0;pass<120;pass++){
++        detail::GunCheckpointNegatives<Constant> memo;std::vector<uint64_t> hits(73);std::vector<cuda::CudaGunCheckpoint> cps(73);
++        std::unordered_map<uint64_t,bool> expected;std::unordered_map<uint64_t,uint32_t> pops;
++        for(size_t i=0;i<hits.size();i++){
++            hits[i]=1000*pass+i;int pick=rng()%6;cps[i]=pick<=1?a:pick==2?b:pick==3?c:pick==4?d:e;
++            pops[hits[i]]=3+(rng()%3);expected[hits[i]]=cps[i].valid&&cps[i].rows[123][3]==62&&pops[hits[i]]!=4;
++        }
++        for(int round=0;round<2;round++){
++            std::vector<uint64_t> got;std::unordered_map<uint64_t,unsigned> calls;
++            auto body=[&](const auto& idx,const auto& states){
++                check(idx.size()==states.size());std::vector<uint64_t> pos;
++                for(size_t j=0;j<idx.size();j++){auto id=idx[j];++calls[id];check(cps[id-1000*pass].valid==states[j].valid);if(expected[id]){pos.push_back(id);got.push_back(id);}}
++                return std::pair{true,pos};
++            };
++            detail::verify_checkpoint_groups(hits,cps,64,memo,[&](uint64_t id){return pops[id];},body);
++            std::sort(got.begin(),got.end());std::vector<uint64_t> oracle;
++            for(auto id:hits){if(expected[id]){oracle.push_back(id);check(calls[id]==1);}if(!cps[id-1000*pass].valid)check(calls[id]==1);}
++            check(got==oracle);
++        }
++    }
++    detail::GunCheckpointNegatives<> incomplete;std::vector<uint64_t> h{11,12,13};std::vector<cuda::CudaGunCheckpoint> cc(3,a);
++    unsigned ran=0;detail::verify_checkpoint_groups(h,cc,64,incomplete,[](uint64_t){return 5u;},[&](auto const& ids,auto const& states){check(ids.size()==states.size());ran+=ids.size();return std::pair{false,std::vector<uint64_t>{}};});
++    check(ran==3&&!incomplete.bytes());
++    std::puts("PASS exact absolute state, relevant history/initial population and phase; 17520 synthetic source comparisons, positives rerun, collision/cap/incomplete guards");
++}
