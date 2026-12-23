@@ -1,0 +1,85 @@
+--- a/src/engines/gun_engine.cpp
++++ b/src/engines/gun_engine.cpp
+@@ -1181,14 +1181,48 @@
+         return false;
+     };
+ 
+-    // A cell that failed containment often rules out many successive phases.
++    // Compile the fixed probe into row masks. An absent row is a useful
++    // early witness, and the surviving rows need one hash lookup per tile
++    // instead of one lookup for every live cell.
+     SparseTileGrid probe(&compiled);
+-    auto contains = [&](const Pattern2D& pattern, size_t& missing, int64_t dx, int64_t dy) {
+-        const auto& anchor = pattern.cells[missing];
+-        if (!probe.get_cell(dx + anchor.first, dy + anchor.second)) return false;
+-        for (size_t i = 0; i < pattern.cells.size(); ++i) {
+-            const auto& [x, y] = pattern.cells[i];
+-            if (!probe.get_cell(dx + x, dy + y)) {
++    struct ProbeRow { int32_t tx, ty; uint32_t row, mask; };
++    auto make_probe_rows = [](const Pattern2D& pattern, int64_t dx, int64_t dy) {
++        std::vector<ProbeRow> rows;
++        rows.reserve(pattern.cells.size());
++        for (const auto& [x0, y0] : pattern.cells) {
++            const int64_t x = dx + x0, y = dy + y0;
++            rows.push_back({static_cast<int32_t>(x >> 5), static_cast<int32_t>(y >> 5),
++                            static_cast<uint32_t>(y) & 31u, 1u << (static_cast<uint32_t>(x) & 31u)});
++        }
++        auto less = [](const ProbeRow& a,const ProbeRow& b) {
++            if (a.tx != b.tx) return a.tx < b.tx;
++            if (a.ty != b.ty) return a.ty < b.ty;
++            return a.row < b.row;
++        };
++        std::sort(rows.begin(),rows.end(),less);
++        size_t n = 0;
++        for (const auto r : rows) {
++            if (n && !less(rows[n-1],r)) rows[n-1].mask |= r.mask;
++            else rows[n++] = r;
++        }
++        rows.resize(n);
++        return rows;
++    };
++    auto contains = [&](const std::vector<ProbeRow>& rows, size_t& missing) {
++        if (rows.empty()) return true;
++        const auto& anchor = rows[missing];
++        const int phase = static_cast<int>(probe.generation() & 1u);
++        const auto& tiles = probe.tiles();
++        const int32_t leading = probe.find_tile_index(anchor.tx,anchor.ty);
++        if (leading < 0 || (tiles[static_cast<uint32_t>(leading)].phase_rows[phase][anchor.row] & anchor.mask) != anchor.mask)
++            return false;
++        int32_t tx = anchor.tx, ty = anchor.ty, idx = leading;
++        for (size_t i = 0; i < rows.size(); ++i) {
++            const auto& r = rows[i];
++            if (r.tx != tx || r.ty != ty) {
++                tx = r.tx; ty = r.ty; idx = probe.find_tile_index(tx,ty);
++            }
++            if (idx < 0 || (tiles[static_cast<uint32_t>(idx)].phase_rows[phase][r.row] & r.mask) != r.mask) {
+                 missing = i;
+                 return false;
+             }
+@@ -1213,6 +1247,8 @@
+         const uint64_t core_pop = probe.population();
+         if (!core_pop) return false;
+         size_t missing = 0, later_missing = 0;
++        const auto core_rows = make_probe_rows(core,0,0);
++        const auto later_rows = later ? make_probe_rows(later->pattern,later->dx,later->dy) : std::vector<ProbeRow>{};
+         CellSet base;
+         std::vector<std::pair<int64_t, int64_t>> halo;
+         unsigned dormant_miss_streak = 0;
+@@ -1223,14 +1259,14 @@
+             if (later) {
+                 const auto size = later->pattern.cells.size();
+                 if (t == delay && pop == size) {
+-                    later->excluded = contains(later->pattern, later_missing, later->dx, later->dy);
++                    later->excluded = contains(later_rows, later_missing);
+                 } else if (later->excluded && t - delay >= min_p && pop > size &&
+-                           contains(later->pattern, later_missing, later->dx, later->dy)) {
++                           contains(later_rows, later_missing)) {
+                     later->excluded = false;
+                 }
+             }
+             if (t > max_p || t < min_p) continue;
+-            const bool possible = pop > core_pop && contains(core, missing, 0, 0);
++            const bool possible = pop > core_pop && contains(core_rows, missing);
+             // With no active tiles the two phase bitmaps cannot change.
+             // If neither consecutive phase can contain a candidate, no
+             // future phase can. A deferred later core is independently

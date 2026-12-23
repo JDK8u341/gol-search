@@ -1,0 +1,199 @@
+diff --git a/src/cuda/soup_cuda.cu b/src/cuda/soup_cuda.cu
+index 8c429a9..c6769cd 100644
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -1048,7 +1048,7 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
+             for (unsigned w = 0; w < 4; ++w) {
+                 changes |= detail::pair_column_wake(dv[w], 1u << w);
+             }
+-            uint32_t grouped = detail::pack_four_column_wake(changes, static_cast<unsigned>(lane));
++            uint32_t grouped = detail::pack_column_wake<4>(changes, static_cast<unsigned>(lane));
+             #pragma unroll
+             for (int delta = 16; delta >= 1; delta >>= 1)
+                 grouped |= __shfl_down_sync(0xffffffffu, grouped, delta);
+@@ -1070,7 +1070,7 @@ __global__ __launch_bounds__(128, 6) void stage_b_128_kernel(const uint64_t* __r
+             __syncthreads();
+ 
+             const uint32_t bflags = s_loop_flags[fslot];
+-            awake_cols = detail::merge_four_column_wake(s_changed_cols[fslot][warp_id],
++            awake_cols = detail::merge_column_wake<4>(s_changed_cols[fslot][warp_id],
+                 warp_id > 0 ? s_changed_cols[fslot][warp_id - 1] : 0u,
+                 warp_id < 3 ? s_changed_cols[fslot][warp_id + 1] : 0u);
+             border_128 = (bflags & 1u) != 0u;
+@@ -1718,6 +1718,7 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+     __shared__ uint4 s_halo[2][16][2];
+     __shared__ uint32_t s_warp_red[8];
+     __shared__ uint32_t s_loop_flags[2];
++    __shared__ uint32_t s_changed_cols[2][8];
+     __shared__ uint32_t s_work_idx;
+     __shared__ uint32_t s_block_flag;
+     __shared__ detail::PeriodHistory history;
+@@ -1765,7 +1766,7 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+         hi = make_uint4(s_plane[row_slot][4], s_plane[row_slot][5], s_plane[row_slot][6], s_plane[row_slot][7]);
+     };
+ 
+-    auto eval_row_256_from_halo = [&](uint4 in_lo, uint4 in_hi, int hslot, uint4& out_lo, uint4& out_hi) {
++    auto eval_row_256_from_halo = [&](uint4 in_lo, uint4 in_hi, int hslot, uint4& out_lo, uint4& out_hi, uint32_t columns) {
+         uint4 rn_lo = make_uint4(
+             __shfl_up_sync(0xFFFFFFFFu, in_lo.x, 1), __shfl_up_sync(0xFFFFFFFFu, in_lo.y, 1),
+             __shfl_up_sync(0xFFFFFFFFu, in_lo.z, 1), __shfl_up_sync(0xFFFFFFFFu, in_lo.w, 1));
+@@ -1787,7 +1788,7 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+             rs_hi = (warp_id < 7) ? s_halo[hslot][(warp_id + 1) * 2 + 0][1] : make_uint4(0u, 0u, 0u, 0u);
+         }
+         if constexpr (Tier == GpuRuleTier::B3S23Fast)
+-            detail::vertical_life256(rn_lo, rn_hi, in_lo, in_hi, rs_lo, rs_hi, out_lo, out_hi);
++            detail::vertical_life256(rn_lo, rn_hi, in_lo, in_hi, rs_lo, rs_hi, out_lo, out_hi, columns);
+         else detail::eval_rule_row256_regs_tier<Tier>(
+             c_soup_plan, s_dyn_regs, 256u, tid,
+             rn_lo, rn_hi, in_lo, in_hi, rs_lo, rs_hi, out_lo, out_hi);
+@@ -1802,7 +1803,8 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+             s_halo[hslot][warp_id * 2 + 1][1] = in_hi;
+         }
+         __syncthreads();
+-        eval_row_256_from_halo(in_lo, in_hi, hslot, out_lo, out_hi);
++        out_lo = out_hi = make_uint4(0u, 0u, 0u, 0u);
++        eval_row_256_from_halo(in_lo, in_hi, hslot, out_lo, out_hi, 255u);
+     };
+ 
+     if (tid < 128u) history.buckets[tid] = 0;
+@@ -1886,12 +1888,12 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+             return !__syncthreads_or(bad);
+         };
+ 
+-        bool wake_pair = true;
++        uint32_t awake_cols = 255u;
+         while (gen + 2 <= limit_gen) {
+-            const bool evolve = wake_pair || steps_since_peel == 0;
++            const uint32_t evolve = steps_since_peel == 0 ? 255u : awake_cols;
+             uint4 p1_new_lo = p1_lo, p1_new_hi = p1_hi;
+             uint4 cur_new_lo = cur_lo, cur_new_hi = cur_hi;
+-            if (evolve) eval_row_256_from_halo(cur_lo, cur_hi, 0, p1_new_lo, p1_new_hi);
++            if (evolve) eval_row_256_from_halo(cur_lo, cur_hi, 0, p1_new_lo, p1_new_hi, evolve);
+             if (lane == 0) {
+                 s_halo[1][warp_id * 2 + 0][0] = p1_new_lo;
+                 s_halo[1][warp_id * 2 + 0][1] = p1_new_hi;
+@@ -1901,7 +1903,7 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+                 s_halo[1][warp_id * 2 + 1][1] = p1_new_hi;
+             }
+             __syncthreads();
+-            if (evolve) eval_row_256_from_halo(p1_new_lo, p1_new_hi, 1, cur_new_lo, cur_new_hi);
++            if (evolve) eval_row_256_from_halo(p1_new_lo, p1_new_hi, 1, cur_new_lo, cur_new_hi, evolve);
+ 
+             const int fslot = (steps_in_b2 >> 1) & 1;
+             gen += 2;
+@@ -1929,7 +1931,22 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+ 
+             uint32_t warp_bits = 0u;
+             if (__any_sync(0xFFFFFFFFu, lane_border)) warp_bits |= 1u;
+-            warp_bits |= pair_change_flags(__ballot_sync(0xFFFFFFFFu, diff2 != 0u), warp_id);
++            if constexpr (Tier == GpuRuleTier::B3S23Fast) {
++                const uint32_t dv[8] = {d_lo_x, cur_new_lo.y ^ cur_lo.y, cur_new_lo.z ^ cur_lo.z,
++                    cur_new_lo.w ^ cur_lo.w, cur_new_hi.x ^ cur_hi.x, cur_new_hi.y ^ cur_hi.y,
++                    cur_new_hi.z ^ cur_hi.z, d_hi_w};
++                uint32_t columns = 0u;
++                #pragma unroll
++                for (unsigned w = 0; w < 8; ++w) columns |= detail::pair_column_wake(dv[w], 1u << w);
++                uint32_t grouped = detail::pack_column_wake<8>(columns, static_cast<unsigned>(lane));
++                #pragma unroll
++                for (int delta = 16; delta >= 1; delta >>= 1)
++                    grouped |= __shfl_down_sync(0xffffffffu, grouped, delta);
++                if (lane == 0) s_changed_cols[fslot][warp_id] = grouped;
++                if (grouped & 255u) warp_bits |= 2u;
++            } else {
++                warp_bits |= pair_change_flags(__ballot_sync(0xFFFFFFFFu, diff2 != 0u), warp_id);
++            }
+             if (__any_sync(0xFFFFFFFFu, both_or != 0u)) warp_bits |= 4u;
+             if (__any_sync(0xFFFFFFFFu, diff_odd != 0u)) warp_bits |= 8u;
+             if (lane == 0) {
+@@ -1945,7 +1962,13 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+             __syncthreads();
+ 
+             const uint32_t bflags = s_loop_flags[fslot];
+-            wake_pair = (bflags & (1u << (5u + warp_id))) != 0u;
++            if constexpr (Tier == GpuRuleTier::B3S23Fast) {
++                awake_cols = detail::merge_column_wake<8>(s_changed_cols[fslot][warp_id],
++                    warp_id > 0 ? s_changed_cols[fslot][warp_id - 1] : 0u,
++                    warp_id < 7 ? s_changed_cols[fslot][warp_id + 1] : 0u);
++            } else {
++                awake_cols = (bflags & (1u << (5u + warp_id))) != 0u ? 255u : 0u;
++            }
+             border_256 = (bflags & 1u) != 0u;
+             p2_eq = (steps_since_peel >= 4) && ((bflags & 2u) == 0u);
+             empty_256 = ((bflags & 4u) == 0u) && !border_256;
+diff --git a/src/cuda/soup_tile_wake.hpp b/src/cuda/soup_tile_wake.hpp
+index cd94a38..dc18606 100644
+--- a/src/cuda/soup_tile_wake.hpp
++++ b/src/cuda/soup_tile_wake.hpp
+@@ -19,16 +19,18 @@ GOLX_SOUP_HD constexpr uint32_t pair_column_wake(uint32_t diff, uint32_t word_bi
+            ((diff & 0xc0000000u) ? word_bit << 1 : 0u);
+ }
+ 
+-// Pack the three four-word strips for the 128x128 kernel's single warp
+-// reduction. OR distributes over both horizontal and vertical expansion.
+-GOLX_SOUP_HD constexpr uint32_t pack_four_column_wake(uint32_t columns, unsigned lane) {
+-    const uint32_t c = columns & 15u;
+-    return c | (lane < 2 ? c << 4 : 0u) | (lane >= 30 ? c << 8 : 0u);
++// Pack the three strips of a register-resident board for one warp OR.
++// OR distributes over both horizontal and vertical expansion.
++template <unsigned Words>
++GOLX_SOUP_HD constexpr uint32_t pack_column_wake(uint32_t columns, unsigned lane) {
++    static_assert(Words > 0 && 3 * Words <= 32);
++    const uint32_t c = columns & ((1u << Words) - 1u);
++    return c | (lane < 2 ? c << Words : 0u) | (lane >= 30 ? c << (2 * Words) : 0u);
+ }
+ 
+-GOLX_SOUP_HD constexpr uint32_t merge_four_column_wake(uint32_t own,
+-                                                      uint32_t north, uint32_t south) {
+-    return (own | (north >> 8) | (south >> 4)) & 15u;
++template <unsigned Words>
++GOLX_SOUP_HD constexpr uint32_t merge_column_wake(uint32_t own, uint32_t north, uint32_t south) {
++    return (own | (north >> (2 * Words)) | (south >> Words)) & ((1u << Words) - 1u);
+ }
+ 
+ }  // namespace golx::cuda::detail
+diff --git a/src/cuda/soup_vertical_life.cuh b/src/cuda/soup_vertical_life.cuh
+index c4883d7..4e2d3e7 100644
+--- a/src/cuda/soup_vertical_life.cuh
++++ b/src/cuda/soup_vertical_life.cuh
+@@ -43,12 +43,12 @@ __device__ __forceinline__ uint2 vertical_life64(uint2 n, uint2 c, uint2 s) {
+ }
+ 
+ __device__ __forceinline__ void vertical_life256(uint4 nl, uint4 nh, uint4 cl, uint4 ch,
+-                                                uint4 sl, uint4 sh, uint4& lo, uint4& hi) {
++                                                uint4 sl, uint4 sh, uint4& lo, uint4& hi, uint32_t columns) {
+     const uint32_t north[8] = {nl.x, nl.y, nl.z, nl.w, nh.x, nh.y, nh.z, nh.w};
+     const uint32_t center[8] = {cl.x, cl.y, cl.z, cl.w, ch.x, ch.y, ch.z, ch.w};
+     const uint32_t south[8] = {sl.x, sl.y, sl.z, sl.w, sh.x, sh.y, sh.z, sh.w};
+-    uint32_t out[8];
+-    vertical_life(north, center, south, out);
++    uint32_t out[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
++    vertical_life_masked(north, center, south, out, columns);
+     lo = make_uint4(out[0], out[1], out[2], out[3]);
+     hi = make_uint4(out[4], out[5], out[6], out[7]);
+ }
+diff --git a/tests/test_soup_tile_wake.cpp b/tests/test_soup_tile_wake.cpp
+index f9cf1ef..f2b4968 100644
+--- a/tests/test_soup_tile_wake.cpp
++++ b/tests/test_soup_tile_wake.cpp
+@@ -23,11 +23,11 @@ bool check() {
+             const uint32_t columns = pair_column_wake(1u << (x % 32), 1u << (x / 32));
+             std::array<uint32_t, Tiles> got{};
+             const int ty = y / 32, lane = y % 32;
+-            if constexpr (Tiles == 4) {
++            if constexpr (Tiles <= 8) {
+                 std::array<uint32_t, Tiles> groups{};
+-                groups[ty] = pack_four_column_wake(columns, lane);
++                groups[ty] = pack_column_wake<Tiles>(columns, lane);
+                 for (int t = 0; t < Tiles; ++t)
+-                    got[t] = merge_four_column_wake(groups[t],
++                    got[t] = merge_column_wake<Tiles>(groups[t],
+                         t ? groups[t - 1] : 0u, t + 1 < Tiles ? groups[t + 1] : 0u);
+             } else {
+                 got[ty] = columns & domain;
+@@ -44,5 +44,5 @@ bool check() {
+ }
+ 
+ int main() {
+-    return (check<4>() && check<16>()) ? 0 : 1;
++    return (check<4>() && check<8>() && check<16>()) ? 0 : 1;
+ }
