@@ -1,0 +1,374 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -149,6 +149,12 @@
+ 
+ enable_testing()
+ 
++if(GOLX_ENABLE_CUDA AND GOLX_CUDA_SOURCES)
++    add_executable(test_gun_c256_wake tests/test_gun_c256_wake.cu)
++    target_include_directories(test_gun_c256_wake PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
++    add_test(NAME test_gun_c256_wake COMMAND test_gun_c256_wake)
++endif()
++
+ set(GOLX_REGISTERED_TESTS)
+ foreach(test_name test_rules test_core_solver test_engines test_cuda_and_gun test_gpu_gun_checkpoints test_deferred_phase_layout)
+     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${test_name}.cpp")
+--- a/src/cuda/gun_cuda.cu
++++ b/src/cuda/gun_cuda.cu
+@@ -1,4 +1,6 @@
+ #include "golx/cuda/gun_cuda.hpp"
++#include "gun_c256_wake.cuh"
++#include <cstdlib>
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -681,7 +683,7 @@
+ //   - Zero false negatives: conservatively passes border_256 or active-at-horizon!
+ // =============================================================================
+ 
+-template <GpuRuleTier Tier, bool Columns = false>
++template <GpuRuleTier Tier, bool Columns = false, bool Wake = false, bool Replay = false>
+ __global__ void gun_stage_c_256_kernel(const uint32_t* __restrict__ d_c_indices,
+                                        const uint4* __restrict__ d_c_rows,
+                                        const int* __restrict__ d_c_gen,
+@@ -689,7 +691,10 @@
+                                        int gpu_horizon,
+                                        int max_period,
+                                        uint8_t* __restrict__ d_hit_flags) {
++    static_assert(!Wake || Tier==GpuRuleTier::B3S23Fast);
++    static_assert(!(Wake && Replay));
+     extern __shared__ uint32_t s_dyn_regs[];
++    __shared__ unsigned s_wake[4];
+     // Consecutive lanes own two rows each. The 18-word spacing spreads
+     // scalar accesses over 16 banks instead of the same two banks.
+     __shared__ uint32_t s_plane[2][258][9];
+@@ -707,6 +712,7 @@
+ 
+     const uint32_t c_idx = blockIdx.x;
+     if (c_idx >= num_c) return;
++    if constexpr (Replay) if(d_hit_flags[d_c_indices[c_idx]]!=254u) return;
+ 
+     const uint32_t tid = threadIdx.x;  // 0..127 -> rows y0 = 2*tid, y1 = 2*tid + 1
+     const uint32_t warp_id = tid >> 5;
+@@ -755,18 +761,25 @@
+     const bool has_ships = (c_gun_ships.num_entries > 0u);
+     (void)max_period;
+ 
++    unsigned awake=255u;
++    bool odd_scratch=false;
+     auto step_pair_256 = [&](int in_buf,
+                              const uint32_t r0[8], const uint32_t r1[8],
+-                             uint32_t o0[8], uint32_t o1[8]) {
++                             uint32_t o0[8], uint32_t o1[8], bool repair) {
+         const uint32_t* rn0 = s_plane[in_buf][y0];
+         const uint32_t* rs1 = s_plane[in_buf][y1 + 2];
+-        detail::eval_rule_row256_tier<Tier, Columns>(c_gun_plan, s_dyn_regs, 128u, tid, rn0, r0, r1, o0);
+-        detail::eval_rule_row256_tier<Tier, Columns>(c_gun_plan, s_dyn_regs, 128u, tid, r0, r1, rs1, o1);
+-        const int out_buf = in_buf ^ 1;
+-        #pragma unroll
+-        for (int w = 0; w < 8; ++w) {
+-            s_plane[out_buf][y0 + 1][w] = o0[w];
+-            s_plane[out_buf][y1 + 1][w] = o1[w];
++        if constexpr (Wake) {
++            detail::gun_phase_wake(awake,repair,rn0,r0,r1,rs1,o0,o1,
++                                   s_plane[in_buf^1][y0+1],s_plane[in_buf^1][y1+1]);
++        } else {
++            detail::eval_rule_row256_tier<Tier, Columns>(c_gun_plan, s_dyn_regs, 128u, tid, rn0, r0, r1, o0);
++            detail::eval_rule_row256_tier<Tier, Columns>(c_gun_plan, s_dyn_regs, 128u, tid, r0, r1, rs1, o1);
++            const int out_buf = in_buf ^ 1;
++            #pragma unroll
++            for (int w = 0; w < 8; ++w) {
++                s_plane[out_buf][y0 + 1][w] = o0[w];
++                s_plane[out_buf][y1 + 1][w] = o1[w];
++            }
+         }
+     };
+ 
+@@ -777,23 +790,26 @@
+             p2_1[w] = cur1[w];
+         }
+ 
+-        step_pair_256(buf, p2_0, p2_1, p1_0, p1_1);
++        step_pair_256(buf, p2_0, p2_1, p1_0, p1_1, odd_scratch);
++        if constexpr(Wake) odd_scratch=false;
+         buf ^= 1;
+         __syncthreads();
+ 
+-        step_pair_256(buf, p1_0, p1_1, cur0, cur1);
++        step_pair_256(buf, p1_0, p1_1, cur0, cur1, false);
+         buf ^= 1;
+         gen += 2;
+ 
+         uint32_t nz = 0u;
+         uint32_t b0_or = 0u, b1_or = 0u;
+-        uint32_t diff = 0u;
++        uint32_t diff = 0u, columns=0u;
+         #pragma unroll
+         for (int w = 0; w < 8; ++w) {
+             nz |= cur0[w] | cur1[w];
+             b0_or |= (cur0[w] | p1_0[w]);
+             b1_or |= (cur1[w] | p1_1[w]);
+-            diff |= (cur0[w] ^ p2_0[w]) | (cur1[w] ^ p2_1[w]);
++            const uint32_t d=(cur0[w]^p2_0[w])|(cur1[w]^p2_1[w]);
++            diff |= d;
++            if constexpr(Wake) columns |= detail::pair_column_wake(d,1u<<w);
+         }
+ 
+         const bool lb =
+@@ -807,7 +823,15 @@
+             ((cur0[1] | cur1[1]) != 0u) || ((cur0[6] | cur1[6]) != 0u) ||
+             (((cur0[7] | cur1[7]) & 0x0FFFFFFFu) != 0u) ||
+             ((y0 >= 4 && y0 <= 63) && nz != 0u) || ((y1 >= 192 && y1 <= 251) && nz != 0u);
++        if constexpr(Wake) {
++            unsigned c=detail::gun_paired_wake(columns,lane);
++            if(lane==0)s_wake[warp_id]=c;
++        }
+         const auto flags = gun_block_flags(nz != 0u, lb, diff != 0u, check_rim && rim_row, s_status);
++        if constexpr(Wake) {
++            awake=detail::merge_column_wake<8>(s_wake[warp_id],
++                   warp_id?s_wake[warp_id-1]:0u,warp_id<3u?s_wake[warp_id+1]:0u);
++        }
+         if (!(flags & 1u)) { rejected = true; break; }
+         if (flags & 2u) { border = true; break; }
+         if (!skip_p2_once && !(flags & 4u)) { rejected = true; break; }
+@@ -815,6 +839,7 @@
+ 
+         if (check_rim) {
+             if (flags & 8u) {
++                if constexpr(Wake) odd_scratch=true;
+                 const int d5_buf = buf ^ 1;
+                 detail::dilate5_row<8>(cur0, s_plane[d5_buf][y0 + 1]);
+                 detail::dilate5_row<8>(cur1, s_plane[d5_buf][y1 + 1]);
+@@ -877,6 +902,14 @@
+                 scan_rim_row(y1, cur1);
+                 __syncthreads();
+ 
++                // The stock atomic collector's cap leaves the chosen subset
++                // unspecified on overflow. Delegate the original (unmodified)
++                // source to native full-board collection; never select another
++                // arbitrary subset under changed warp scheduling.
++                if constexpr(Wake) if(s_nships>8u) {
++                    if(tid==0u)d_hit_flags[orig_idx]=254u;
++                    return;
++                }
+                 const uint32_t nships = (s_nships > 8u) ? 8u : s_nships;
+                 if (nships > 0u) {
+                     for (uint32_t k = 0; k < nships; ++k) {
+@@ -900,6 +933,7 @@
+                         if (s_ship_blocked[k] == 0u) any_peeled = true;
+                     }
+                     if (any_peeled) {
++                        if constexpr(Wake) awake=255u; // discontinuous even-phase edit
+                         #pragma unroll
+                         for (int w = 0; w < 8; ++w) {
+                             cur0[w] = s_plane[buf][y0 + 1][w];
+@@ -1392,9 +1426,26 @@
+ 
+         const uint32_t nc = ws.h_counts[1];
+         if (nc > 0u) {
+-            gun_stage_c_256_kernel<Tier, Columns><<<nc, 128, dyn_bytes, ws.stream>>>(
+-                ws.d_c_indices, ws.d_c_rows, ws.d_c_gen, nc, gpu_horizon, max_period, ws.d_hit_flags);
+-            if (cudaGetLastError() != cudaSuccess) return false;
++            bool launched_wake=false;
++            if constexpr (Tier==GpuRuleTier::B3S23Fast) {
++                const char* e=std::getenv("GOLX_GUN_C256_WAKE");
++                if(e && e[0]=='1' && e[1]=='\0') {
++                    gun_stage_c_256_kernel<Tier,Columns,true><<<nc,128,dyn_bytes,ws.stream>>>(
++                        ws.d_c_indices,ws.d_c_rows,ws.d_c_gen,nc,gpu_horizon,max_period,ws.d_hit_flags);
++                    if(cudaGetLastError()!=cudaSuccess)return false;
++                    // Only a rare >8 rim ambiguity replays. All other entries return
++                    // after the index/reason check with no board initialization/work.
++                    gun_stage_c_256_kernel<Tier,Columns,false,true><<<nc,128,dyn_bytes,ws.stream>>>(
++                        ws.d_c_indices,ws.d_c_rows,ws.d_c_gen,nc,gpu_horizon,max_period,ws.d_hit_flags);
++                    if(cudaGetLastError()!=cudaSuccess)return false;
++                    launched_wake=true;
++                }
++            }
++            if(!launched_wake) {
++                gun_stage_c_256_kernel<Tier, Columns><<<nc, 128, dyn_bytes, ws.stream>>>(
++                    ws.d_c_indices, ws.d_c_rows, ws.d_c_gen, nc, gpu_horizon, max_period, ws.d_hit_flags);
++                if (cudaGetLastError() != cudaSuccess) return false;
++            }
+         }
+     }
+ 
+--- /dev/null
++++ b/src/cuda/gun_c256_wake.cuh
+@@ -0,0 +1,52 @@
++#pragma once
++
++#include "gpu_kernels_common.cuh"
++#include "soup_tile_wake.hpp"
++
++namespace golx::cuda::detail {
++
++// A lane owns two consecutive rows; a warp-word is 64 rows x 32 columns.
++// If two even phases differ on D, both subsequent phase outputs are identical
++// to their previous odd/even phase outside D expanded by two in both axes.
++__device__ __forceinline__ unsigned gun_paired_wake(unsigned cols, unsigned lane) {
++    const unsigned c = cols & 255u;
++    unsigned grouped = c | (lane == 0u ? c << 8 : 0u) |
++                           (lane == 31u ? c << 16 : 0u);
++    #pragma unroll
++    for (int offset = 16; offset; offset >>= 1) {
++        grouped |= __shfl_down_sync(0xffffffffu, grouped, offset);
++    }
++    return grouped; // only the leader consumes the reduction
++}
++
++// Match all nine clamped stencil cells, but compute horizontal counts of the
++// two middle rows just once for the two adjacent output rows. The unrolled
++// word branch is warp-uniform and contains no warp collectives.
++__device__ __forceinline__ void gun_row_counts(const uint32_t r[8], int w, uint32_t& s, uint32_t& c) {
++    const uint32_t left=w?__funnelshift_l(r[w-1],r[w],1):r[w]<<1;
++    const uint32_t right=w<7?__funnelshift_r(r[w],r[w+1],1):r[w]>>1;
++    s=lop3<0x96>(left,r[w],right); c=lop3<0xe8>(left,r[w],right);
++}
++
++__device__ __forceinline__ void gun_phase_wake(unsigned columns, bool repair,
++        const uint32_t n[8], const uint32_t a[8], const uint32_t b[8], const uint32_t s[8],
++        uint32_t oa[8], uint32_t ob[8], uint32_t dest_a[8], uint32_t dest_b[8]) {
++    if (columns) {
++        #pragma unroll
++        for (int w=0;w<8;++w) if (columns&(1u<<w)) {
++            uint32_t ns,nc,as,ac,bs,bc,ss,sc;
++            gun_row_counts(n,w,ns,nc); gun_row_counts(a,w,as,ac);
++            gun_row_counts(b,w,bs,bc); gun_row_counts(s,w,ss,sc);
++            oa[w]=eval_b3s23_from_hshc(a[w],ns,as,bs,nc,ac,bc);
++            ob[w]=eval_b3s23_from_hshc(b[w],as,bs,ss,ac,bc,sc);
++            dest_a[w]=oa[w]; dest_b[w]=ob[w];
++        }
++    }
++    // Rim dilate5 uses the previous odd plane as scratch. Never expose its
++    // stale bits to a waking neighbour, even when our whole warp is asleep.
++    if (repair) {
++        #pragma unroll
++        for (int w=0;w<8;++w) {dest_a[w]=oa[w];dest_b[w]=ob[w];}
++    }
++}
++} // namespace golx::cuda::detail
+--- /dev/null
++++ b/tests/test_gun_c256_wake.cu
+@@ -0,0 +1,122 @@
++#include "../src/cuda/gun_c256_wake.cuh"
++
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <random>
++#include <vector>
++
++namespace d = golx::cuda::detail;
++constexpr unsigned rows=256,words=8, size=rows*words, pairs=40, batch=24;
++using Grid=std::array<uint32_t,size>;
++
++__host__ __device__ constexpr unsigned toggle_x(unsigned id,unsigned t){return (31*id+67*t)&255;}
++__host__ __device__ constexpr unsigned toggle_y(unsigned id,unsigned t){return (63*id+31*t)&255;}
++__host__ __device__ constexpr bool edit(unsigned id,unsigned t){return (id&2)&&t%11==6;}
++__host__ __device__ constexpr bool scratch(unsigned id,unsigned t){return ((id+t)%3)==1;}
++
++static void must(cudaError_t e){if(e!=cudaSuccess){std::fprintf(stderr,"CUDA: %s\n",cudaGetErrorString(e));std::abort();}}
++static void ck(bool b){if(!b)std::abort();}
++
++// Deliberately share only the optimized primitive, not the host CA or the
++// production screening/termination conditions. Read EVERY phase, not just flags.
++__global__ void phase_oracle(const uint32_t* seeds, uint32_t* states, unsigned first,unsigned* stats){
++    const unsigned j=blockIdx.x,id=j+first,tid=threadIdx.x,warp=tid>>5,lane=tid&31,y=2*tid;
++    __shared__ uint32_t plane[2][258][9],changed[4];
++    uint32_t a[8],b[8],oa[8]{},ob[8]{},prev[8],prevb[8]; unsigned awake=255;
++    if(tid<8){for(int z=0;z<2;z++)plane[z][0][tid]=plane[z][257][tid]=0u;}
++    #pragma unroll
++    for(unsigned w=0;w<8;w++){a[w]=seeds[j*size+y*8+w]; b[w]=seeds[j*size+(y+1)*8+w];plane[0][y+1][w]=a[w];plane[0][y+2][w]=b[w];}
++    __syncthreads();
++    bool dirty=false; unsigned asleep=0,errors=0;
++    for(unsigned t=0;t<pairs;t++){
++        asleep+=8u-__popc(awake);
++        #pragma unroll
++        for(unsigned w=0;w<8;w++){prev[w]=a[w];prevb[w]=b[w];}
++        d::gun_phase_wake(awake,dirty,plane[0][y],a,b,plane[0][y+3],oa,ob,
++                          plane[1][y+1],plane[1][y+2]);__syncthreads();
++        d::gun_phase_wake(awake,false,plane[1][y],oa,ob,plane[1][y+3],a,b,
++                          plane[0][y+1],plane[0][y+2]);
++        unsigned columns=0;
++        #pragma unroll
++        for(unsigned w=0;w<8;w++)columns|=d::pair_column_wake((a[w]^prev[w])|(b[w]^prevb[w]),1u<<w);
++        unsigned c=d::gun_paired_wake(columns,lane);if(!lane)changed[warp]=c;
++        __syncthreads();
++        awake=d::merge_column_wake<8>(changed[warp],warp?changed[warp-1]:0,warp<3?changed[warp+1]:0);
++        uint32_t* target=states+(size_t(j)*pairs*2+t*2)*size;
++        #pragma unroll
++        for(unsigned w=0;w<8;w++){
++            errors|=(oa[w]^plane[1][y+1][w])|(ob[w]^plane[1][y+2][w])|
++                    (a[w]^plane[0][y+1][w])|(b[w]^plane[0][y+2][w]);
++            target[y*8+w]=oa[w];target[(y+1)*8+w]=ob[w];
++            target[size+y*8+w]=a[w];target[size+(y+1)*8+w]=b[w];
++        }
++        if(edit(id,t)){             // A discontinuous edit must force full wake.
++            unsigned yy=toggle_y(id,t),xx=toggle_x(id,t);
++            #pragma unroll
++            for(unsigned w=0;w<8;w++)if(w==(xx>>5)){
++                if(yy==y)a[w]^=1u<<(xx&31);if(yy==y+1)b[w]^=1u<<(xx&31);
++                plane[0][y+1][w]=a[w];plane[0][y+2][w]=b[w];
++            }
++            awake=255;
++        }
++        dirty=scratch(id,t);        // The real rim scan trashes the odd plane.
++        if(dirty){
++            #pragma unroll
++            for(unsigned w=0;w<8;w++)plane[1][y+1][w]=plane[1][y+2][w]=0xdeadbeefu;
++        }
++        __syncthreads();
++    }
++    if(lane==0)atomicAdd(stats,asleep);
++    if(errors)atomicOr(stats+1,1u);
++}
++
++// Independent vertical-first bit-sliced, clamped B3/S23 grid, no wake logic.
++static void exact(const Grid& a,Grid& out){
++    for(unsigned y=0;y<256;y++){
++       uint32_t s[10]{},c[10]{};
++       for(unsigned w=0;w<8;w++){const auto up=y?a[(y-1)*8+w]:0u,mid=a[y*8+w],lo=y<255?a[(y+1)*8+w]:0u;
++           s[w+1]=up^mid^lo;c[w+1]=(up&mid)|((up^mid)&lo);}
++       for(unsigned w=1;w<=8;w++){
++           uint32_t l=(s[w]<<1)|(s[w-1]>>31),r=(s[w]>>1)|(s[w+1]<<31);
++           uint32_t lc=(c[w]<<1)|(c[w-1]>>31),rc=(c[w]>>1)|(c[w+1]<<31);
++           uint32_t b0=l^s[w]^r,x=(l&r)|((l^r)&s[w]),b1=lc^c[w]^rc,z=(lc&rc)|((lc^rc)&c[w]);
++           out[y*8+w-1]=(b0&~z&(b1^x))|(~b0&a[y*8+w-1]&((~z&b1&x)|(z&~(b1|x))));
++       }
++    }
++}
++int main(){
++    int n=0;if(cudaGetDeviceCount(&n)!=cudaSuccess||!n){std::puts("SKIP: actual CUDA device required");return 0;}
++    uint32_t *in,*out,*ds;must(cudaMalloc(&in,size_t(batch)*sizeof(Grid)));
++    must(cudaMalloc(&out,size_t(batch)*pairs*2*sizeof(Grid)));must(cudaMalloc(&ds,2*sizeof(uint32_t)));must(cudaMemset(ds,0,2*sizeof(uint32_t)));
++    std::vector<Grid> seeds(batch),result(size_t(batch)*pairs*2);
++    std::mt19937_64 rng(86233011);const unsigned chunks=9;
++    for(unsigned z=0;z<chunks;z++){
++        unsigned first=z*batch;
++        for(unsigned j=0;j<batch;j++){
++            unsigned id=first+j;auto& a=seeds[j];a.fill(0);
++            auto put=[&](unsigned x,unsigned y){if(x<256&&y<256)a[y*8+x/32]|=1u<<(x%32);};
++            for(unsigned k=0;k<id%7+1;k++){
++                unsigned cx=unsigned(rng()%240),cy=unsigned(rng()%240);
++                if(k==0){cx=static_cast<unsigned>(31+32*(id%7));cy=static_cast<unsigned>(63+64*(id%3));}
++                if(id%6==1){put(cx,cy);put(cx+1,cy);put(cx+2,cy);}
++                else if (id%6==2){put(cx+1,cy);put(cx+2,cy+1);put(cx,cy+2);put(cx+1,cy+2);put(cx+2,cy+2);}
++                else if(id%6>=3)for(unsigned u=0;u<73+(id%64);u++)put(cx+rng()%17,cy+rng()%21);
++            }
++            if(id%17==0)for(auto&x:a)x=static_cast<uint32_t>(rng()&rng());
++        }
++        must(cudaMemcpy(in,seeds.data(),size_t(batch)*sizeof(Grid),cudaMemcpyHostToDevice));
++        phase_oracle<<<batch,128>>>(in,out,first,ds);must(cudaGetLastError());
++        must(cudaMemcpy(result.data(),out,result.size()*sizeof(Grid),cudaMemcpyDeviceToHost));
++        for(unsigned j=0;j<batch;j++){
++            auto cur=seeds[j];Grid p1{};unsigned id=first+j;
++            for(unsigned t=0;t<pairs;t++){exact(cur,p1);exact(p1,cur);
++               ck(p1==result[(size_t(j)*pairs+t)*2]);ck(cur==result[(size_t(j)*pairs+t)*2+1]);
++               if(edit(id,t)){unsigned x=toggle_x(id,t),y=toggle_y(id,t);cur[y*8+x/32]^=1u<<(x%32);}
++            }
++        }
++    }
++    uint32_t counts[2];must(cudaMemcpy(counts,ds,sizeof(counts),cudaMemcpyDeviceToHost));ck(counts[0]>50000 && counts[1]==0);
++    std::printf("GPU C256 wake: %u literal whole odd/even phase grids exact, %u sleeping warp-word visits, all shared phase words canonical; seam crossings, edits and scratch covered\n",chunks*batch*pairs*2,counts[0]);cudaFree(ds);cudaFree(in);cudaFree(out);
++}
