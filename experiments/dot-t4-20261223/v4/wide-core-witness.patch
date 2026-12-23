@@ -1,0 +1,204 @@
+--- a/src/cuda/gun_cuda.cu
++++ b/src/cuda/gun_cuda.cu
+@@ -13,6 +13,8 @@
+ 
+ #include "golx/cuda/soup_cuda.hpp"
+ #include "gpu_kernels_common.cuh"
++#include "gun_witness_cone.hpp"
++#include <cstdlib>
+ 
+ namespace golx::cuda {
+ namespace {
+@@ -1112,7 +1114,7 @@
+ // Only promoted cores that were too wide or touched the 128-square border
+ // use this second tier. The 2-cell guard makes every returned negative
+ // independent of the dead padding outside this square.
+-template<GpuRuleTier Tier>
++template<GpuRuleTier Tier,bool Witness=false>
+ __global__ void wide_fixed_probe_kernel(const detail::DeviceRulePlan* plan,
+                                         const CudaWideFixedGunCore* seeds,int lo,int hi,uint8_t* status) {
+     __shared__ uint32_t plane[2][260][9]; // odd stride avoids row bank aliasing
+@@ -1120,6 +1122,14 @@
+     const int y=threadIdx.x, lane=y&31, warp=y>>5, id=blockIdx.x;
+     if(y<8) for (int p=0;p<2;++p)
+         plane[p][0][y]=plane[p][1][y]=plane[p][258][y]=plane[p][259][y]=0u;
++    __shared__ detail::GunErrorRow error_rows[2][258];
++    bool uncertain=false;
++    if constexpr(Witness){
++        for(int ph=0;ph<2;ph++){
++            error_rows[ph][y+1]=detail::GunErrorRow::empty();
++            if(y==0)error_rows[ph][0]=error_rows[ph][257]=detail::GunErrorRow::empty();
++        }
++    }
+     uint32_t core[8],cur[8],mask[8],cols[8],seedpop=0;
+     #pragma unroll
+     for(int w=0;w<8;++w) {cur[w]=core[w]=seeds[id].rows[y][w];plane[0][y+2][w]=core[w];seedpop|=core[w];}
+@@ -1150,6 +1160,35 @@
+         uint32_t f=0;
+         #pragma unroll
+         for(int k=0;k<8;++k)f|=flags[p][k];
++        if constexpr(Witness){
++            if(uncertain || (f&4u)) {
++                uncertain=true;
++                auto row=detail::GunErrorRow::grow(error_rows[p^1][y],error_rows[p^1][y+1],error_rows[p^1][y+2],256);
++                // The nominal two-cell rim is conservative; the inner guard
++                // also covers original edge-contact conventions exactly.
++                if(y<2 || y>=254){
++                    #pragma unroll
++                    for(int w=0;w<8;w++)if(z[w])
++                        row.include(32*w+__ffs(z[w])-1,32*w+31-__clz(z[w]));
++                }else{
++                    if(z[0]&3u)row.include(0,1);
++                    if(z[7]&0xc0000000u)row.include(254,255);
++                }
++                error_rows[p][y+1]=row;
++                bool mismatch=false;
++                #pragma unroll
++                for(int w=0;w<8;w++){
++                    const uint32_t bits=(z[w]^core[w])&mask[w];
++                    if(bits && row.has_exact_difference(32*w+__ffs(bits)-1,32*w+31-__clz(bits)))mismatch=true;
++                }
++                // A certified interior mismatch rules out *only this phase*.
++                // If any allowed phase could match, including an unknown
++                // outside population, keep the original native fallback.
++                const int safe=__syncthreads_or(mismatch);
++                if(t>=lo && !safe){if(!y)status[id]=2;return;}
++                continue;
++            }
++        }
+         if((f&4u)||(t>=lo&&(f&3u)==2u)){if(!y)status[id]=(f&4u)?2u:1u;return;}
+         if(!(f&8u))break;
+     }
+@@ -1540,7 +1579,12 @@
+             if(dp.tier==GpuRuleTier::B3S23Fast)fixed_probe_kernel<GpuRuleTier::B3S23Fast><<<n,128,0,ws.stream>>>(dplan,din,min_p,max_p,ws.d_hit_flags);
+             else fixed_probe_kernel<GpuRuleTier::IntPatch><<<n,128,0,ws.stream>>>(dplan,din,min_p,max_p,ws.d_hit_flags);
+         } else {
+-            if(dp.tier==GpuRuleTier::B3S23Fast)wide_fixed_probe_kernel<GpuRuleTier::B3S23Fast><<<n,256,0,ws.stream>>>(dplan,din,min_p,max_p,ws.d_hit_flags);
++            if(dp.tier==GpuRuleTier::B3S23Fast) {
++                const char* mode=std::getenv("GOLX_GUN_WIDE_WITNESS");
++                if(mode && std::strcmp(mode,"1")==0)
++                    wide_fixed_probe_kernel<GpuRuleTier::B3S23Fast,true><<<n,256,0,ws.stream>>>(dplan,din,min_p,max_p,ws.d_hit_flags);
++                else wide_fixed_probe_kernel<GpuRuleTier::B3S23Fast><<<n,256,0,ws.stream>>>(dplan,din,min_p,max_p,ws.d_hit_flags);
++            }
+             else wide_fixed_probe_kernel<GpuRuleTier::IntPatch><<<n,256,0,ws.stream>>>(dplan,din,min_p,max_p,ws.d_hit_flags);
+         }
+         if(cudaGetLastError()!=cudaSuccess || cudaMemcpyAsync(result.data()+off,ws.d_hit_flags,n,cudaMemcpyDeviceToHost,ws.stream)!=cudaSuccess ||
+--- /dev/null
++++ b/src/cuda/gun_witness_cone.hpp
+@@ -0,0 +1,30 @@
++#pragma once
++#include <cstdint>
++#if defined(__CUDACC__)
++#define GOLX_CONE_HD __host__ __device__ __forceinline__
++#else
++#define GOLX_CONE_HD inline
++#endif
++namespace golx::cuda::detail {
++// A row-wise conservative hull of possible errors between a finite dead-padded
++// board and the infinite, initially identically empty exterior. Any first
++// outside discrepancy needs a finite live seed on the boundary one tick before
++// (B0=0). Later discrepancies travel at most one Moore neighbor per tick.
++// A shortest Chebyshev path between points of the square stays in the square.
++// Thus dilating all prior error hulls and adding the current boundary live seeds
++// over-covers every possible discrepancy, including those that leave and return.
++struct GunErrorRow {
++    int lo,hi;
++    GOLX_CONE_HD static GunErrorRow empty(){return {65535,-65535};}
++    GOLX_CONE_HD void include(int l,int h){if(l<lo)lo=l;if(h>hi)hi=h;}
++    GOLX_CONE_HD static GunErrorRow grow(GunErrorRow a,GunErrorRow b,GunErrorRow c,int width){
++        a.include(b.lo,b.hi);a.include(c.lo,c.hi);
++        if(a.lo<=a.hi){if(a.lo>0)--a.lo;if(a.hi<width-1)++a.hi;}
++        return a;
++    }
++    GOLX_CONE_HD bool has_exact_difference(int first,int last)const {
++        return first<lo || last>hi;
++    }
++};
++}
++#undef GOLX_CONE_HD
+--- /dev/null
++++ b/tests/test_gun_wide_witness.cpp
+@@ -0,0 +1,83 @@
++#include "../src/cuda/gun_witness_cone.hpp"
++#include "golx/core/bit_sim.hpp"
++#include "golx/cuda/gpu_rule_plan.hpp"
++#include "golx/cuda/gun_cuda.hpp"
++#include "golx/cuda/soup_cuda.hpp"
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++#include <cstdint>
++#include <random>
++#include <vector>
++using namespace golx;
++using R=cuda::detail::GunErrorRow;
++static void ck(bool b){if(!b)std::abort();}
++static void step(const std::vector<uint8_t>& a,std::vector<uint8_t>& b,int n,const std::array<uint8_t,512>& lut){
++    for(int y=0;y<n;y++)for(int x=0;x<n;x++){
++        unsigned m=a[y*n+x];for(int i=0;i<9;i++)if(i!=4){
++            int yy=y-1+i/3,xx=x-1+i%3;m=2*m+(xx>=0&&xx<n&&yy>=0&&yy<n?a[yy*n+xx]:0);
++        }b[y*n+x]=lut[m];
++    }
++}
++#if defined(GOLX_HAS_CUDA) && !defined(_WIN32)
++// Literal unbounded counterpart: 0 may be returned only if every allowed
++// phase misses the fixed-seed/clear-halo/extra-population predicate.
++static bool absent(const cuda::CudaWideFixedGunCore& c,const CompiledRule& cr,int lo,int hi){
++    SparseTileGrid g(&cr);std::vector<std::pair<int,int>> cell,halo;
++    for(int y=0;y<256;y++)for(int x=0;x<256;x++)if((c.rows[y][x/32]>>(x%32))&1u){cell.emplace_back(x,y);g.set_cell(x,y,1);}
++    for(auto [x,y]:cell)for(int dy=-2;dy<=2;dy++)for(int dx=-2;dx<=2;dx++){
++        if(!g.get_cell(x+dx,y+dy))halo.emplace_back(x+dx,y+dy);
++    }
++    for(int t=1;t<=hi;t++){
++        g.step();if(t<lo||g.population()<=cell.size())continue;
++        bool f=true;for(auto [x,y]:cell)if(!g.get_cell(x,y)){f=false;break;}
++        if(f){for(auto [x,y]:halo)if(g.get_cell(x,y)){f=false;break;}}
++        if(f)return false;
++    }return true;
++}
++#endif
++int main(){
++    constexpr int n=24,steps=24,pad=steps+2,N=n+pad*2;
++    std::mt19937_64 rng(755101);uint64_t inner=0,disagree=0;
++    auto life=parse_rule("B3/S23"),tlife=parse_rule("B3/S2-i34q");
++    for(int trial=0;trial<170;trial++){
++        auto lut=(trial%3?life:tlife).lut;
++        if(trial%4==0){for(auto& q:lut)q=uint8_t(rng()&1u);lut[0]=0;}
++        std::vector<uint8_t>a(n*n),b(n*n),world(N*N),next(N*N);
++        for(int y=0;y<n;y++)for(int x=0;x<n;x++)if((rng()%100)<(trial%3?12:35))a[y*n+x]=world[(y+pad)*N+x+pad]=1;
++        std::array<R,n+2> u,v;u.fill(R::empty());v=u;
++        for(int t=0;t<=steps;t++){
++            for(int y=0;y<n;y++){
++                R k=t?R::grow(u[y],u[y+1],u[y+2],n):R::empty();
++                for(int x=0;x<n;x++)if((x<2||x>=n-2||y<2||y>=n-2)&&a[y*n+x])k.include(x,x);
++                v[y+1]=k;
++                for(int x=0;x<n;x++){bool equal=a[y*n+x]==world[(y+pad)*N+x+pad];
++                    if(k.has_exact_difference(x,x)){++inner;ck(equal);}
++                    else if(!equal)++disagree;
++                }
++            }u=v;if(t<steps){step(a,b,n,lut);a.swap(b);step(world,next,N,lut);world.swap(next);}
++        }
++    }
++    ck(disagree>500&&inner>10000);
++    std::printf("causal row hull: %llu outside-hull cells exact, %llu real boundary discrepancies safely covered, 170 literal pairs\n",(unsigned long long)inner,(unsigned long long)disagree);
++#if defined(GOLX_HAS_CUDA) && !defined(_WIN32)
++    if(cuda::is_cuda_available()){
++        CompiledRule cr(life);auto plan=cuda::build_gpu_rule_plan(cr);
++        std::vector<cuda::CudaWideFixedGunCore> cases(181);
++        for(size_t i=0;i<cases.size();i++){
++            auto& seed=cases[i];auto put=[&](int x,int y){seed.rows[y][x/32]|=1u<<(x%32);};
++            auto glider=[&](int x,int y){put(x+1,y);put(x+2,y+1);put(x,y+2);put(x+1,y+2);put(x+2,y+2);};
++            glider(int(60+rng()%55),int(40+rng()%50));glider(246,int(20+rng()%170));
++            if(i%4==0)for(int j=0;j<35;j++)put(110+rng()%18,110+rng()%18);
++            if(i%7==0)put(1,100); // pre-existing guard remains conservative
++            if(i%9==0){put(120,150);put(121,150);put(120,151);put(121,151);}
++        }
++        std::vector<uint8_t> off,on;setenv("GOLX_GUN_WIDE_WITNESS","0",1);
++        ck(cuda::possible_wide_gun_core_cuda(plan,cases,4,160,off));setenv("GOLX_GUN_WIDE_WITNESS","1",1);
++        ck(cuda::possible_wide_gun_core_cuda(plan,cases,4,160,on));ck(off.size()==on.size());int gains=0;
++        for(size_t i=0;i<off.size();i++){ck(off[i]==on[i]||(off[i]==2&&on[i]==0));
++            if(on[i]==0)ck(absent(cases[i],cr,4,160));gains+=(off[i]==2&&on[i]==0);}
++        ck(gains>30);std::printf("GPU: %d genuine border fallbacks additionally certified, all negatives unbounded-exact across 181 inputs\n",gains);
++    }
++#endif
++}
