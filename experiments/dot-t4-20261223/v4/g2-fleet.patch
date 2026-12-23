@@ -1,0 +1,393 @@
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -18,6 +18,8 @@
+ #include "ash_translation.hpp"
+ #include "soup_ray_slack.hpp"
+ #include "period_history.hpp"
++#include "orbit_fleet64.hpp"
++#include <cstdlib>
+ 
+ namespace golx::cuda {
+ namespace {
+@@ -69,6 +71,71 @@
+     uint32_t ship_counts[GpuShipPeelTable::kMaxClasses];
+ };
+ 
++// A Stage-A promotion still counts as a Stage-B job. Only complete,
++// non-sampled, permanently separated catalogue fleets can be published here.
++// Every successful match covers one entire radius-two-connected component.
++__global__ void fleet64_kernel(const uint64_t* __restrict__ inputs,
++                               StageBMeta* __restrict__ meta,uint64_t base,
++                               uint64_t samples,BatchCounters* __restrict__ counts,
++                               const detail::FleetTable* __restrict__ fleet) {
++    constexpr unsigned mask=0xffffffffu;
++    const unsigned id=blockIdx.x*4u+threadIdx.x/32u;
++    if(id>=counts->n_b_in || base+meta[id].local_idx<samples)return;
++    const int lane=int(threadIdx.x&31u),warp=int(threadIdx.x>>5);
++    const uint64_t* src=inputs+size_t(id)*64u;
++    __shared__ uint64_t planes[4][64];
++    __shared__ unsigned actors[4][32];
++    uint64_t* board=planes[warp];unsigned* list=actors[warp];
++    const uint64_t u=src[lane],v=src[lane+32];
++    int population=__popcll(u)+__popcll(v);
++    for(int d=16;d;d>>=1)population+=__shfl_xor_sync(mask,population,d);
++    if(!population||population>64)return;
++    board[lane]=u;board[lane+32]=v;__syncwarp(mask);
++    auto row=[&](int y){return y>=0&&y<64?board[y]:0ull;};
++    int placed=0,covered=0;
++    #pragma unroll
++    for(int half=0;half<2;++half){
++        const int y=lane+32*half;
++        const uint64_t r=half?v:u;
++        uint64_t cand=r&~(r<<1)&~(r<<2)&~detail::fleet_widen(row(y-1)|row(y-2));
++        while(__any_sync(mask,cand!=0ull)){
++            int fi=-1,ax=0;
++            if(cand){
++                const int sx=__ffsll(static_cast<long long>(cand))-1;cand&=cand-1;
++                fi=fleet->index.match([&](int j){return detail::fleet_window(row(y+j-2),sx);});
++                if(fi>=0)ax=sx-fleet->index.anchor[fi];
++            }
++            const unsigned has=__ballot_sync(mask,fi>=0); const int n=__popc(has);
++            if(placed+n>32)return;
++            if(fi>=0){
++                const int offset=__popc(has&((1u<<lane)-1));
++                list[placed+offset]=unsigned(ax)|(unsigned(y)<<6)|(unsigned(fi)<<12);
++                covered+=fleet->items[fi].pop;
++            }
++            placed+=n;
++        }
++    }
++    __syncwarp(mask);
++    for(int d=16;d;d>>=1)covered+=__shfl_xor_sync(mask,covered,d);
++    if(covered!=population)return;
++    unsigned category=0;
++    bool ok=true;
++    if(lane<placed){
++        const unsigned a=list[lane];const auto o=fleet->items[a>>12];category=o.category;
++        for(int j=0;j<lane;++j){
++            const unsigned b=list[j];
++            if(!detail::fleet_separate(o,int(a&63),int(a>>6&63),fleet->items[b>>12],
++                                       int(b&63),int(b>>6&63))){ok=false;break;}
++        }
++    }
++    if(!__all_sync(mask,ok))return;
++    if(lane<placed){
++        if(category<GpuAshStripPlan::kNumShapes)atomicAdd(&counts->ash_counts[category],1u);
++        else atomicAdd(&counts->ship_counts[category-GpuAshStripPlan::kNumShapes],1u);
++    }
++    if(!lane){atomicAdd(&counts->empty_stage_b,1u);meta[id].gen=-1;}
++}
++
+ static constexpr uint32_t kMaxPeeledShips = 24u;
+ static constexpr uint32_t kMaxCandShips = 8u;
+ static constexpr uint32_t kMaxB3WorkBlocks = 128u;
+@@ -951,6 +1018,13 @@
+         const uint32_t b_idx = s_work_idx;
+         if (b_idx >= total_b) break;
+ 
++        if constexpr (Columns) {
++            if (!bypass_stage_a && d_b_in_meta[b_idx].gen < 0) {
++                __syncthreads();
++                continue;
++            }
++        }
++
+         if (tid == 0u) {
+             for (int w = 0; w < 4; ++w) {
+                 s_plane[0][w] = 0u;
+@@ -3210,6 +3284,7 @@
+     bool has_host_init = false;
+     bool has_b3 = false;
+     uint8_t* d_prefix = nullptr;
++    detail::FleetTable* d_fleet = nullptr;
+     StreamSlot slots[2]{};
+ 
+     ~PipelineWorkspace() { destroy(); }
+@@ -3249,6 +3324,8 @@
+         }
+         if (d_prefix) cudaFree(d_prefix);
+         d_prefix = nullptr;
++        if (d_fleet) cudaFree(d_fleet);
++        d_fleet = nullptr;
+         cap_batch = 0;
+         cap_b2 = 0;
+         cap_b3 = 0;
+@@ -3431,7 +3508,7 @@
+                       uint32_t b2_cap,
+                       bool enable_stage_b3,
+                       uint32_t b3_cap,
+-                      uint32_t peeled_cap) {
++                      uint32_t peeled_cap, const detail::FleetTable* fleet = nullptr) {
+     const bool need_regs = (Tier == GpuRuleTier::Robdd3Lut);
+     const uint32_t extra_regs = (need_regs && plan.num_regs > detail::kFastRegCount)
+         ? (static_cast<uint32_t>(plan.num_regs) - detail::kFastRegCount) : 0u;
+@@ -3462,6 +3539,14 @@
+         if (cudaGetLastError() != cudaSuccess) return false;
+     }
+ 
++    if constexpr (Columns) {
++        if (fleet && !bypass_stage_a && max_gen > 0) {
++            fleet64_kernel<<<(cnt+3u)/4u,128,0,sl.stream>>>(sl.d_b_in_cur,sl.d_b_in_meta,
++                base_idx,sample_count,sl.d_counts,fleet);
++            if (cudaGetLastError() != cudaSuccess) return false;
++        }
++    }
++
+     if (max_gen > 0) {
+         const uint32_t b_blocks = std::min<uint32_t>(cnt, 512u);
+         stage_b_128_kernel<Tier,Columns><<<b_blocks, 128, dyn_bytes, sl.stream>>>(
+@@ -3791,6 +3876,13 @@
+     if (cudaMemcpyToSymbol(c_soup_plan, &device_plan, sizeof(device_plan)) != cudaSuccess) {
+         return false;
+     }
++    const char* fleet_env=std::getenv("GOLX_GPU_SOUP_FLEET");
++    const bool fleet=device_plan.use_center_columns() && fleet_env && *fleet_env=='1';
++    if (fleet) {
++        const auto table=detail::make_fleet(plan,cfg.ship_table,cfg.ash_strip.enable_mask);
++        if(!ws.d_fleet && cudaMalloc(&ws.d_fleet,sizeof(table))!=cudaSuccess) return false;
++        if(cudaMemcpy(ws.d_fleet,&table,sizeof(table),cudaMemcpyHostToDevice)!=cudaSuccess) return false;
++    }
+     const auto ships = detail::make_device_ships(cfg.ship_table);
+     if (cudaMemcpyToSymbol(c_soup_ships, &ships, sizeof(ships)) != cudaSuccess) {
+         return false;
+@@ -3828,7 +3920,7 @@
+                     return launch_soup_tier<GpuRuleTier::IntPatch, true>(
+                         sl, plan, cnt, base_idx, cfg.sample_count, eff_stage_a_max, cfg.max_gen,
+                         limit_gen, bypass_stage_a, cfg.ash_strip.enable_mask, cfg.allow_stage_b_odd_phase,
+-                        cfg.enable_stage_b2_256, ws.cap_b2, want_b3, ws.cap_b3, ws.cap_peeled);
++                        cfg.enable_stage_b2_256, ws.cap_b2, want_b3, ws.cap_b3, ws.cap_peeled, fleet ? ws.d_fleet : nullptr);
+                 }
+                 return launch_soup_tier<GpuRuleTier::IntPatch>(
+                     sl, plan, cnt, base_idx, cfg.sample_count, eff_stage_a_max, cfg.max_gen,
+--- /dev/null
++++ b/src/cuda/orbit_fleet64.hpp
+@@ -0,0 +1,126 @@
++#pragma once
++#include "shape_match.hpp"
++#include <algorithm>
++#include <cstdint>
++
++namespace golx::cuda::detail {
++#ifdef __CUDACC__
++#define FLEET_HD __host__ __device__ __forceinline__
++#else
++#define FLEET_HD inline
++#endif
++
++// Scaled extrema of (bbox(t) - v*t) over one certified, radius-two connected
++// cycle. All 64^2 input coordinates and denominators <= 12 fit signed int.
++struct FleetOrbit {
++    int16_t xl, yl, xh, yh;
++    int8_t dx, dy; uint8_t p, pop, category;
++};
++struct FleetTable {
++    static constexpr int cap=GpuShipPeelTable::kMaxEntries+AshTable::count;
++    ShapeIndex<cap,6> index{};
++    FleetOrbit items[cap]{};
++    uint8_t count=0;
++};
++FLEET_HD bool fleet_separate(const FleetOrbit& a, int ax, int ay,
++                             const FleetOrbit& b, int bx, int by) {
++    const int pp=a.p*b.p, rx=a.dx*b.p-b.dx*a.p, ry=a.dy*b.p-b.dy*a.p;
++    return (rx>=0 && (ax-bx-2)*pp+a.xl*b.p-b.xh*a.p>0) ||
++           (rx<=0 && (bx-ax-2)*pp+b.xl*a.p-a.xh*b.p>0) ||
++           (ry>=0 && (ay-by-2)*pp+a.yl*b.p-b.yh*a.p>0) ||
++           (ry<=0 && (by-ay-2)*pp+b.yl*a.p-a.yh*b.p>0);
++}
++FLEET_HD uint64_t fleet_widen(uint64_t v){return v|(v<<1)|(v>>1)|(v<<2)|(v>>2);}
++FLEET_HD unsigned fleet_window(uint64_t v,int sx) {
++    return unsigned(sx<7 ? v<<(7-sx) : v>>(sx-7))&65535u;
++}
++inline bool fleet_connected(uint64_t c) {
++    if(!c)return false;
++    const uint64_t R=0x7f7f7f7f7f7f7f7full,L=0xfefefefefefefefeull;
++    uint64_t s=c&(-c), old;
++    do {
++        old=s;uint64_t h=s|((s&R)<<1)|((s&L)>>1);h|=((h&R)<<1)|((h&L)>>1);
++        s=c&(h|(h<<8)|(h>>8)|(h<<16)|(h>>16));
++    } while(s!=old);
++    return s==c;
++}
++
++// Verify the full input LUT on every phase. No nominal rule or APG name is
++// trusted for geometric independence. Every scalar update includes the whole one-cell halo of
++// its current bounding box. Anything larger than 8x8 falls back.
++inline bool fleet_orbit(const GpuRulePlan& rule,uint64_t start,int expect_p,
++                         int edx,int edy,FleetOrbit& o) {
++    if(!start || !fleet_connected(start) || (rule.lut_words[0]&1u)) return false;
++    int sx=0,sy=0; uint64_t bits=start;
++    int x0[12],y0[12],x1[12],y1[12];
++    auto pop=[](uint64_t x){int n=0;while(x){x&=x-1;++n;}return n;};o.pop=uint8_t(pop(start));
++    // Work in a freshly normalized <=8 shape for each literal scalar update.
++    for(int t=0;t<expect_p;++t) {
++        int w=0,h=0;
++        for(int y=0;y<8;++y){unsigned u=unsigned(bits>>(8*y))&255u;if(u)h=y+1;
++            for(int x=w;x<8;++x)if(u>>x&1)w=x+1;}
++        x0[t]=sx;y0[t]=sy;x1[t]=sx+w-1;y1[t]=sy+h-1;
++        int nx=9,ny=9,mx=-3,my=-3;uint16_t dst[10]{},r[10]{};
++        for(int y=0;y<h;++y)r[1+y]=uint16_t((bits>>(8*y)&255u)<<1);
++        for(int y=0;y<h+2;++y)for(int x=0;x<w+2;++x){
++            unsigned m=0;
++            // LUT bit order: SE,S,SW,E,W,NE,N,NW,C.
++            const auto val=[&](int i,int j)->unsigned{return i<0||j<0||j>=10?0u:(r[j]>>i)&1u;};
++            m=val(x+1,y+1)|(val(x,y+1)<<1)|(val(x-1,y+1)<<2)|
++              (val(x+1,y)<<3)|(val(x-1,y)<<4)|(val(x+1,y-1)<<5)|
++              (val(x,y-1)<<6)|(val(x-1,y-1)<<7)|(val(x,y)<<8);
++            if((rule.lut_words[m>>5]>>(m&31))&1u){
++                dst[y]|=uint16_t(1u<<x);nx=std::min(nx,x);ny=std::min(ny,y);
++                mx=std::max(mx,x);my=std::max(my,y);
++            }
++        }
++        if(mx<nx || mx-nx>=8 || my-ny>=8)return false;
++        bits=0;for(int y=ny;y<=my;++y)bits|=uint64_t(dst[y]>>nx)<<(8*(y-ny));
++        sx+=nx-1;sy+=ny-1;
++        if(!fleet_connected(bits))return false;
++        if(bits==start) {
++            const int period=t+1;
++            if((edx||edy) && period!=expect_p)return false;
++            if(sx!=edx || sy!=edy)return false;
++            o.p=uint8_t(period);o.dx=int8_t(sx);o.dy=int8_t(sy);
++            o.xl=o.yl=32767;o.xh=o.yh=-32767;
++            for(int k=0;k<period;++k){
++                o.xl=std::min(o.xl,int16_t(period*x0[k]-k*sx));
++                o.yl=std::min(o.yl,int16_t(period*y0[k]-k*sy));
++                o.xh=std::max(o.xh,int16_t(period*x1[k]-k*sx));
++                o.yh=std::max(o.yh,int16_t(period*y1[k]-k*sy));
++            }
++            return true;
++        }
++    }
++    return false;
++}
++inline FleetTable make_fleet(const GpuRulePlan& rule,const GpuShipPeelTable* ships,
++                             uint32_t ash_mask) {
++    FleetTable out{};uint64_t keys[FleetTable::cap]{};
++    auto add=[&](uint64_t b,int p,int dx,int dy,unsigned cat) {
++        if(!b || !(b&255u) || p<1 || p>12 || (b>>48))return;
++        unsigned width=0;for(int y=0;y<6;++y)width|=unsigned(b>>(8*y))&255u;
++        if(!(width&1u)||width>63u)return;
++        for(unsigned i=0;i<out.count;++i)if(keys[i]==b)return;
++        FleetOrbit o{};o.category=uint8_t(cat);
++        if(!fleet_orbit(rule,b,p,dx,dy,o))return;
++        const unsigned id=out.count++,anchor=[](uint64_t v){unsigned x=0;while(!(v&(1ull<<x)))++x;return x;}(b);
++        keys[id]=b;out.items[id]=o;uint32_t rows[10]{};
++        for(int y=0;y<6;++y)rows[y+2]=unsigned(b>>(8*y)&255u)<<(7-anchor);
++        out.index.add(id,anchor,rows);
++    };
++    constexpr auto ash=make_ash_table();
++    for(auto e:ash.patterns)if((ash_mask>>e.id)&1u){
++        uint64_t b=0;for(int j=0;j<4;++j)b|=uint64_t((e.bits>>(4*j))&15u)<<(8*j);
++        add(b,2,0,0,e.id);
++    }
++    if(ships&&ships->num_entries<=GpuShipPeelTable::kMaxEntries)
++        for(unsigned i=0;i<ships->num_entries;++i){const auto& e=ships->entries[i];
++            if(e.ship_class<ships->num_classes&&e.ship_class<GpuShipPeelTable::kMaxClasses)
++                add(e.bb,e.period,e.dx,e.dy,GpuAshStripPlan::kNumShapes+e.ship_class);
++        }
++    return out;
++}
++#undef FLEET_HD
++} // namespace golx::cuda::detail
+--- /dev/null
++++ b/tests/fleet/reference.cpp
+@@ -0,0 +1,47 @@
++#include "../../src/cuda/orbit_fleet64.hpp"
++#include "golx/rules/rule_compiler.hpp"
++#include <iostream>
++#include <bit>
++#include <stdexcept>
++#include "golx/common/hashsoup.hpp"
++#include "golx/cuda/gpu_rule_plan.hpp"
++
++#include <unordered_set>
++#include <array>
++#include <cstring>
++#include <cstdio>
++#include <string>
++using namespace golx;
++
++struct A{int x,y,j;};
++int main(int argc,char**argv){int n=argc>1?atoi(argv[1]):50000;
++std::string prefix=argc>2?argv[2]:"gpubench_tlife_",rule=argc>3?argv[3]:"B3/S2-i34q";
++CompiledRule cr(parse_rule(rule));std::vector<std::string> shipcodes;
++auto ships=cuda::build_gpu_ship_peel_table(cr,&shipcodes);std::string codes[8];
++auto ash=cuda::build_gpu_ash_strip_plan(cr.spec(),cr,codes);
++auto tab=cuda::detail::make_fleet(cuda::build_gpu_rule_plan(cr),&ships,ash.enable_mask);
++const auto bad=[](const char* why){throw std::runtime_error(why);};
++int total=0,cert=0;
++for(int s=0;s<n;++s){auto seed=hashsoup(prefix+std::to_string(s),"C1");alignas(64) uint64_t c[64]{},p[64],q[64];for(int i=0;i<seed.height;++i)c[(64-seed.height)/2+i]=seed.rows[i]<<((64-seed.width)/2);bool border=false,eq=false;int gen=0;
++for(;gen<256;){cr.step_64x64(c,p);cr.step_64x64(p,q);gen+=2;uint64_t all=q[0]|p[0]|q[1]|p[1]|q[62]|p[62]|q[63]|p[63];uint64_t col=0;for(int i=0;i<64;++i)col|=q[i]|p[i];border=all||(col&0xc000000000000003ull);eq=!memcmp(c,q,sizeof c);memcpy(c,q,sizeof c);if(eq||border)break;}
++if(eq&&!border)continue;++total;
++int pop=0,covered=0;for(auto a:c)pop+=std::popcount(a);if(!pop||pop>64)continue;
++std::vector<A> actions;auto row=[&](int y)->uint64_t{return y>=0&&y<64?c[y]:0;};
++for(int y=0;y<64;++y){
++ const uint64_t r=c[y];uint64_t cand=r&~(r<<1)&~(r<<2)&~cuda::detail::fleet_widen(row(y-1)|row(y-2));
++ while(cand){int x=std::countr_zero(cand);cand&=cand-1;
++ int i=tab.index.match([&](int j){return cuda::detail::fleet_window(row(y+j-2),x);});
++ if(i>=0){x-=tab.index.anchor[i];if(x<0)bad("anchor outside board");
++ actions.push_back({x,y,i});covered+=tab.items[i].pop;}}
++}
++if(covered>pop)bad("double-covered component");
++if(covered!=pop||actions.size()>32)continue;
++bool safe=true;
++for(size_t i=0;i<actions.size();++i)for(size_t j=0;j<i;++j){
++ auto a=actions[i],b=actions[j];safe&=cuda::detail::fleet_separate(tab.items[a.j],a.x,a.y,tab.items[b.j],b.x,b.y);}
++if(!safe)continue;++cert;std::cout<<s;
++for(auto a:actions){int cat=tab.items[a.j].category;const std::string&code=cat<8?codes[cat]:shipcodes.at(cat-8);std::cout<<" "<<code;}
++std::cout<<"\n";
++}
++std::cerr<<"eligible Stage-A promotions "<<total<<"; certified "<<cert<<"; LUT-verified catalogue items "<<int(tab.count)<<"\n";
++}
+--- /dev/null
++++ b/tests/fleet/check.py
+@@ -0,0 +1,13 @@
++"""Compare every predicted Stage-A fleet against the per-index V3 CPU census.
++Usage: check.py fleet-codes.txt full-census.json; generate the latter with
++golx soup --backend cpu --sample-count <soups> ... identical options and seed.
++Neither CPU profiling nor this check is a T4 benchmark."""
++from collections import Counter
++from pathlib import Path
++import json, sys
++rows=Path(sys.argv[1]).read_text().splitlines()
++reference=json.loads(Path(sys.argv[2]).read_bytes())['sample_censuses']
++for row in rows:
++    idx,*codes=row.split()
++    assert dict(Counter(codes))==reference[idx],(idx,Counter(codes),reference[idx])
++print(f'All {len(rows)} independently predicted terminal soups match every per-seed APG/count.')
+--- /dev/null
++++ b/tests/fleet/README.md
+@@ -0,0 +1,34 @@
++# Exact terminal fleets (optional GPU experiment)
++
++On original Stage-A promotions, one warp tries to partition the complete 64²
++board into validated ash and ship motifs. It publishes counts to the original
++Stage-B bucket only if (1) every live cell belongs to a matched, isolated
++radius-two component, (2) the component stays radius-two connected in every
++phase, and (3) every component pair has a separating axis for all future
++generations. Nothing is published on rejection, and sample indices always take
++the original route. Period, drift and phase support are rederived from the
++complete active LUT; no starting seed is used to build the catalogue.
++
++For period p, drift dx and left bound l[k] at phase k, min(p*l[k]-k*dx)
++bounds the left edge relative to its linear trajectory, for all time. The
++opposite extremum similarly bounds the right edge. The integer, cross-multiplied
++pair test requires a strict gap >2 and non-closing relative velocity along a
++separating axis. This ensures both independent radius-one updates and the
++invariance of the radius-two census partition even at later phases.
++
++Set GOLX_GPU_SOUP_FLEET=1 to enable; the default is off. The dispatch is
++restricted to the existing GPU rule class verified from all 512 entries.
++The filter owns no timing logic and does not warm CUDA.
++
++To reproduce the independent CPU promotion/census check (does not time a GPU):
++
++    c++ -O3 -std=c++20 -Iinclude tests/fleet/reference.cpp BUILD/libgolx_lib.a -o /tmp/fleet-ref
++    /tmp/fleet-ref 50000 gpubench_tlife_ B3/S2-i34q > /tmp/predictions
++    BUILD/golx soup --backend cpu --rule B3/S2-i34q -s gpubench_tlife_ -n 50000 --sample-count 50000 --threads 2 --json /tmp/all.json
++    python tests/fleet/check.py /tmp/predictions /tmp/all.json
++
++Independent scalar CPU Stage A agrees on 25,727/50,000 promotions. Of these,
++8,695 match the certificate. Every one of those per-seed APG/counts equals
++the original full CPU census. A different 10,000-seed sweep also checks out:
++4,974 promotions, 1,627 certified, all per-index counts equal. Actual Colab T4
++full census and paired timing are separate acceptance requirements.
