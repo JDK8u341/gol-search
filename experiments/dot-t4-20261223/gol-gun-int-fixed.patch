@@ -1,0 +1,20 @@
+diff --git a/src/engines/gun_engine.cpp b/src/engines/gun_engine.cpp
+--- a/src/engines/gun_engine.cpp
++++ b/src/engines/gun_engine.cpp
+@@ -1993,9 +1993,15 @@
+             for (int t = 1; t < nthreads; ++t) threads.emplace_back(work, t);
+             work(0);
+         };
++        // The finite-region certificate itself dispatches from the complete
++        // rule table, returns Unknown at a touched boundary, and never emits
++        // a record. As for Life, only an exact negative can skip a probe.
++        const auto int_fixed = std::getenv("GOLX_GPU_INT_FIXED");
++        const bool use_fixed_int = rule.kind == RuleKind::IsotropicINT &&
++                                   int_fixed && std::string_view(int_fixed) == "1";
+         const bool use_fixed_batch=try_gpu && cfg.max_time_sec<=0 &&
+             !desktop::enabled.load(std::memory_order_relaxed) &&
+-            gpu_plan.tier==cuda::GpuRuleTier::B3S23Fast &&
++            (gpu_plan.tier==cuda::GpuRuleTier::B3S23Fast || use_fixed_int) &&
+             [] { const char* e=std::getenv("GOLX_GPU_FIXED_PROBE");return e && std::string_view(e)=="1"; }();
+         const bool use_wide=use_fixed_batch && [] {const char* e=std::getenv("GOLX_GPU_FIXED_WIDE");return e&&std::string_view(e)=="1";}();
+         const int fixed_bound=use_wide?248:120;
