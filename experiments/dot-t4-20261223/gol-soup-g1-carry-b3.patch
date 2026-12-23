@@ -1,0 +1,436 @@
+diff --git a/src/cuda/soup_cuda.cu b/src/cuda/soup_cuda.cu
+index c6769cd..7a2ccb0 100644
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -14,6 +14,7 @@
+ #include "gpu_kernels_common.cuh"
+ #include "soup_vertical_life.cuh"
+ #include "soup_tile_wake.hpp"
++#include "soup_glider_ray.hpp"
+ #include "period_history.hpp"
+ 
+ namespace golx::cuda {
+@@ -43,6 +44,12 @@ struct alignas(8) StageBMeta {
+     int32_t gen;
+ };
+ 
++struct alignas(16) B3Meta {
++    uint32_t local_idx;
++    int32_t gen;
++    uint32_t peeled_off, peeled_cnt;
++};
++
+ struct alignas(16) BatchCounters {
+     uint32_t empty_stage_a;
+     uint32_t empty_maxgen_a;
+@@ -1710,7 +1717,7 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+                                     uint4* __restrict__ d_b2_payload,
+                                     uint4* __restrict__ d_b3_in_cur,
+                                     uint4* __restrict__ d_b3_in_prev,
+-                                    StageBMeta* __restrict__ d_b3_in_meta,
++                                    B3Meta* __restrict__ d_b3_in_meta,
+                                     GpuExportedShip* __restrict__ d_peeled_out,
+                                     uint32_t peeled_cap) {
+     extern __shared__ uint32_t s_dyn_regs[];
+@@ -2342,8 +2349,11 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+             allow_odd_phase && d_peeled_out != nullptr) {
+             if (tid == 0u) {
+                 bool all_gliders = true;
++                bool track_512 = !is_sample && (Tier == GpuRuleTier::B3S23Fast);
+                 for (uint32_t pi = 0u; pi < s_npeeled; ++pi) {
+                     const PeeledSoupShip& ps = s_peeled[pi];
++                    track_512 = track_512 && ps.w == 3 && ps.h == 3 &&
++                        (ps.dx == -1 || ps.dx == 1) && (ps.dy == -1 || ps.dy == 1);
+                     if (ps.period != 4u || ps.dx == 0 || ps.dy == 0) {
+                         all_gliders = false;
+                         break;
+@@ -2359,13 +2369,14 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+                         }
+                         s_peeled_off = poff;
+                         s_peeled_cnt = s_npeeled;
+-                        s_block_flag = 1u;
++                        s_block_flag = track_512 ? 2u : 1u;
+                     }
+                 }
+             }
+         }
+         __syncthreads();
+         const bool exported_peeled = (s_block_flag != 0u);
++        const bool can_carry_512 = (s_block_flag == 2u);
+ 
+         // If ships were peeled AND the soup did NOT cleanly finish (and wasn't exported cleanly),
+         // fall back cleanly to CPU using exact unpeeled Stage-A snapshot! Zero approximation!
+@@ -2412,12 +2423,13 @@ __global__ __launch_bounds__(256, 3) void stage_b2_256_kernel(const uint64_t* __
+ 
+         // Promote clean border_256 overflow to Stage B3 (512x512) if enabled and capacity permits!
+         if (!stabilized_clean && !maxgen_clean && enable_stage_b3 && border_256 &&
+-            s_npeeled == 0u && s_peel_aborted == 0u && gen < max_gen) {
++            (s_npeeled == 0u || (can_carry_512 && gen < limit_gen)) &&
++            s_peel_aborted == 0u && gen < max_gen) {
+             if (tid == 0u) {
+                 const uint32_t slot3 = atomicAdd(&d_counts->n_b3_in, 1u);
+                 s_item_slot = slot3;
+                 if (slot3 < b3_cap) {
+-                    d_b3_in_meta[slot3] = StageBMeta{soup_local_idx, gen};
++                    d_b3_in_meta[slot3] = B3Meta{soup_local_idx, gen, s_peeled_off, s_peeled_cnt};
+                 }
+             }
+             __syncthreads();
+@@ -2616,7 +2628,10 @@ static_assert(sizeof(StreamPlane512) == 514 * 16 * sizeof(uint32_t));
+ template <GpuRuleTier Tier>
+ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __restrict__ d_b3_in_cur,
+                                     const uint4* __restrict__ d_b3_in_prev,
+-                                    const StageBMeta* __restrict__ d_b3_in_meta,
++                                    const B3Meta* __restrict__ d_b3_in_meta,
++                                    const GpuExportedShip* __restrict__ d_ships,
++                                    GpuSoupCompactHeader* __restrict__ d_b2_headers,
++                                    uint4* __restrict__ d_b2_payload,
+                                     uint32_t* __restrict__ d_b3_work,
+                                     uint32_t b3_cap,
+                                     uint64_t base_soup_idx,
+@@ -2630,6 +2645,7 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+                                     uint4* __restrict__ d_b3_payload) {
+     extern __shared__ uint32_t s_dyn_regs[];
+     __shared__ uint32_t s_warp_red[4];
++    __shared__ PeeledSoupShip s_track[kMaxPeeledShips];
+     __shared__ uint32_t s_tile_wake[16], s_tile_changed[16];
+     __shared__ uint32_t s_tile_up[16], s_tile_down[16];
+     __shared__ uint32_t s_work_idx;
+@@ -2672,7 +2688,12 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+             planes[1][513][tid] = 0u;
+         }
+ 
+-        const StageBMeta meta = d_b3_in_meta[b3_idx];
++        const B3Meta meta = d_b3_in_meta[b3_idx];
++        const bool tracked = Tier == GpuRuleTier::B3S23Fast && meta.peeled_cnt != 0u;
++        if (tracked && tid < meta.peeled_cnt) {
++            const auto q = d_ships[meta.peeled_off + tid];
++            s_track[tid] = PeeledSoupShip{q.x0, q.y0, q.dx, q.dy, 3, 3, q.period, q.ship_class, q.gen_peeled};
++        }
+         const uint32_t soup_local_idx = meta.local_idx;
+         int gen = meta.gen;
+ 
+@@ -2744,6 +2765,15 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+         // detection. A changed word wakes its neighbours only when its
+         // changed bits or lanes touch the corresponding two-cell strip.
+         uint32_t live_tiles[4]{};
++        // A certified glider moves monotonically outwards. The quadrant
++        // at a window's *start* forbids a superset of its later positions.
++        // Check every newly written live bit of BOTH phases against it.
++        // A sleeping tile retains two already-checked phases; the new
++        // window's forbidden set only shrinks. A violation does not mean
++        // the glider collided: decline the speculative 512 continuation.
++        detail::RayRow512 ray_rows[4];
++        bool ray_failed = false;
++        int next_ray_window = gen;
+         auto step_awake_tiles = [&](auto even_tag, int input, int output,
+                                     uint32_t& diff, uint32_t& both_or, bool& border) {
+             constexpr bool even = decltype(even_tag)::value;
+@@ -2770,6 +2800,7 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+                             __funnelshift_r(c, cr, 1), __funnelshift_l(cl, c, 1),
+                             __funnelshift_r(n, nr, 1), n, __funnelshift_l(nl, n, 1), c);
+                     }
++                    if (tracked && ray_rows[dr].intersects(w, nv)) ray_failed = true;
+                     const uint32_t dv = nv ^ dst[w];
+                     dst[w] = nv;
+                     diff |= dv;
+@@ -2799,6 +2830,18 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+         };
+ 
+         while (gen + 2 <= limit_gen) {
++            if (tracked && gen >= next_ray_window) {
++                #pragma unroll
++                for (int dr = 0; dr < 4; ++dr) {
++                    detail::RayRow512 bounds;
++                    for (uint32_t k = 0; k < meta.peeled_cnt; ++k) {
++                        const auto& g = s_track[k];
++                        bounds.add(y_lane + 32 * dr, g.x0, g.y0, g.dx, g.dy, g.gen_peeled, gen);
++                    }
++                    ray_rows[dr] = bounds;
++                }
++                next_ray_window = gen + 16;
++            }
+             uint32_t diff_odd = 0u, diff2 = 0u, both_or = 0u;
+             bool lane_border = false;
+ 
+@@ -2813,6 +2856,7 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+             if (__any_sync(0xFFFFFFFFu, diff2 != 0u)) warp_bits |= 2u;
+             if (__any_sync(0xFFFFFFFFu, both_or != 0u)) warp_bits |= 4u;
+             if (__any_sync(0xFFFFFFFFu, diff_odd != 0u)) warp_bits |= 8u;
++            if (tracked && __any_sync(0xFFFFFFFFu, ray_failed)) warp_bits |= 16u;
+             if (lane == 0) s_warp_red[warp_id] = warp_bits;
+             __syncthreads();
+             if (tid < 16u) {
+@@ -2826,10 +2870,12 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+             __syncthreads();
+ 
+             const uint32_t bflags = s_block_flag;
++            ray_failed = (bflags & 16u) != 0u;
++            if (ray_failed) break;
+             border_512 = (bflags & 1u) != 0u;
+-            p2_eq = (bflags & 2u) == 0u;
++            p2_eq = (bflags & 2u) == 0u && (!tracked || gen - meta.gen >= 4);
+             empty_512 = ((bflags & 4u) == 0u) && !border_512;
+-            odd_phase = p2_eq && !border_512 && allow_odd_phase && (gen >= 4) && ((bflags & 8u) == 0u);
++            odd_phase = p2_eq && !border_512 && !tracked && allow_odd_phase && (gen >= 4) && ((bflags & 8u) == 0u);
+ 
+             if (border_512 || p2_eq || empty_512) break;
+ 
+@@ -2900,8 +2946,29 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+             }
+         }
+ 
+-        // Odd max_gen final single-gen step
+-        if (!border_512 && !p2_eq && !empty_512 && !hash_periodic &&
++        if (ray_failed) {
++            // Recovery uses the two immutable 256-square handoff phases
++            // and the ORIGINAL 256-coordinate tracks, not the unchecked
++            // 512 state. No counts have been emitted for this item.
++            if (tid == 0) {
++                s_item_slot = atomicAdd(&d_counts->n_b2_items, 1u);
++                s_payload_off = atomicAdd(&d_counts->n_b2_u256, 512u);
++                d_b2_headers[s_item_slot] = GpuSoupCompactHeader{
++                    soup_local_idx, GPU_SOUP_PROMOTE_CPU_256, meta.gen, 0, 255,
++                    s_payload_off, meta.peeled_off, meta.peeled_cnt};
++            }
++            __syncthreads();
++            for (int i = tid; i < 512; i += 128) {
++                d_b2_payload[static_cast<size_t>(s_payload_off) * 2u + i] = src_c[i];
++                d_b2_payload[static_cast<size_t>(s_payload_off + 256u) * 2u + i] = src_p[i];
++            }
++            __syncthreads();
++            continue;
++        }
++
++        // If an unpaired final generation with tracks is needed, return
++        // both validated phases for the existing exact host continuation.
++        if (!tracked && !border_512 && !p2_eq && !empty_512 && !hash_periodic &&
+             limit_gen == max_gen && (limit_gen - gen) == 1) {
+             uint32_t dummy_diff = 0u, cur_or = 0u;
+             bool lane_border = false;
+@@ -2915,6 +2982,9 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+ 
+         const bool stabilized_clean = (p2_eq || empty_512 || hash_periodic) && !border_512;
+         const bool maxgen_clean = (gen >= max_gen) && !border_512;
++        if (tracked && (stabilized_clean || maxgen_clean) && tid < meta.peeled_cnt) {
++            atomicAdd(&d_counts->ship_counts[s_track[tid].ship_class], 1u);
++        }
+ 
+         if (empty_512 && (stabilized_clean || maxgen_clean)) {
+             if (!is_sample) {
+@@ -3037,7 +3107,8 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+             s_item_slot = atomicAdd(&d_counts->n_b3_items, 1u);
+             s_payload_off = (nrows > 0u) ? atomicAdd(&d_counts->n_b3_u512, nrows * mult) : 0u;
+             d_b3_headers[s_item_slot] = GpuSoupCompactHeader{
+-                soup_local_idx, out_flags, gen, mn, mx, s_payload_off};
++                soup_local_idx, out_flags, gen, mn, mx, s_payload_off,
++                need_prev ? meta.peeled_off : 0u, need_prev ? meta.peeled_cnt : 0u};
+         }
+         __syncthreads();
+ 
+@@ -3091,7 +3162,7 @@ struct StreamSlot {
+ 
+     uint4* d_b3_in_cur = nullptr;
+     uint4* d_b3_in_prev = nullptr;
+-    StageBMeta* d_b3_in_meta = nullptr;
++    B3Meta* d_b3_in_meta = nullptr;
+     uint32_t* d_b3_work = nullptr;
+     GpuSoupCompactHeader* d_b3_headers = nullptr;
+     uint4* d_b3_payload = nullptr;
+@@ -3218,7 +3289,7 @@ struct PipelineWorkspace {
+             StreamSlot& sl = slots[s];
+             if (cudaMalloc(&sl.d_b3_in_cur, n512_in * sizeof(uint4)) != cudaSuccess) return false;
+             if (cudaMalloc(&sl.d_b3_in_prev, n512_in * sizeof(uint4)) != cudaSuccess) return false;
+-            if (cudaMalloc(&sl.d_b3_in_meta, alloc_b3 * sizeof(StageBMeta)) != cudaSuccess) return false;
++            if (cudaMalloc(&sl.d_b3_in_meta, alloc_b3 * sizeof(B3Meta)) != cudaSuccess) return false;
+             if (cudaMalloc(&sl.d_b3_work, n512_work * sizeof(uint32_t)) != cudaSuccess) return false;
+             if (cudaMalloc(&sl.d_b3_headers, alloc_b3 * sizeof(GpuSoupCompactHeader)) != cudaSuccess) return false;
+             if (cudaMalloc(&sl.d_b3_payload, n512_u4 * sizeof(uint4)) != cudaSuccess) return false;
+@@ -3443,7 +3514,7 @@ bool launch_soup_tier(StreamSlot& sl,
+                 const uint32_t b3_blocks = std::min<uint32_t>(b3_cap, kMaxB3WorkBlocks);
+                 stage_b3_512_kernel<Tier><<<b3_blocks, 128, dyn_bytes, sl.stream>>>(
+                     sl.d_b3_in_cur, sl.d_b3_in_prev, sl.d_b3_in_meta,
+-                    sl.d_b3_work, b3_cap,
++                    sl.d_peeled_out, sl.d_b2_headers, sl.d_b2_payload, sl.d_b3_work, b3_cap,
+                     base_idx, sample_count, max_gen, limit_gen, ash_enable_mask, allow_odd_phase,
+                     sl.d_counts, sl.d_b3_headers, sl.d_b3_payload);
+                 if (cudaGetLastError() != cudaSuccess) return false;
+diff --git a/src/cuda/soup_glider_ray.hpp b/src/cuda/soup_glider_ray.hpp
+new file mode 100644
+index 0000000..74f1415
+--- /dev/null
++++ b/src/cuda/soup_glider_ray.hpp
+@@ -0,0 +1,49 @@
++#pragma once
++
++#include <cstdint>
++
++#if defined(__CUDACC__)
++#define GOLX_RAY_HD __host__ __device__ __forceinline__
++#else
++#define GOLX_RAY_HD inline
++#endif
++
++namespace golx::cuda::detail {
++
++// Union of all forward exclusion quadrants on one row. Only a left
++// prefix and a right suffix can be forbidden. Off-board tracks need no
++// special treatment. The input 256-square was centered in the 512 board.
++struct RayRow512 {
++    int left_last = -1;
++    int right_first = 512;
++
++    GOLX_RAY_HD void add(int y, int x0, int y0, int dx, int dy,
++                         int peeled_gen, int start_gen) {
++        constexpr int kMargin = 10;
++        const int periods = (start_gen - peeled_gen) / 4;
++        const int x = 128 + x0 + periods * dx;
++        const int y_anchor = 128 + y0 + periods * dy;
++        // The certified class is the 3x3 diagonal period-four Life glider.
++        if (dy > 0 ? y <= y_anchor - kMargin : y >= y_anchor + 2 + kMargin) return;
++        if (dx > 0) {
++            const int first = x - (kMargin - 1);
++            if (first < right_first) right_first = first;
++        } else {
++            const int last = x + 2 + (kMargin - 1);
++            if (last > left_last) left_last = last;
++        }
++    }
++
++    GOLX_RAY_HD bool intersects(int word, uint32_t bits) const {
++        if (!bits) return false;
++        const int x = 32 * word;
++        if (left_last >= x && (left_last >= x + 31 ||
++            (bits << (31 - (left_last - x))) != 0u)) return true;
++        return right_first <= x + 31 && (right_first <= x ||
++            (bits >> (right_first - x)) != 0u);
++    }
++};
++
++}  // namespace golx::cuda::detail
++
++#undef GOLX_RAY_HD
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index 73af6a7..7d9b960 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -5623,7 +5623,7 @@ struct WorkerContext {
+ 
+     void attach_gpu_peeled_gliders_24(FastSparseGrid24& g,
+                                       const cuda::GpuSoupChunkView& view,
+-                                      const cuda::GpuSoupCompactHeader& h) {
++                                      const cuda::GpuSoupCompactHeader& h, int coordinate_shift = 0) {
+         if (h.peeled_cnt == 0u || !view.peeled_ships ||
+             h.peeled_off + h.peeled_cnt > view.n_peeled_ships) {
+             return;
+@@ -5632,7 +5632,8 @@ struct WorkerContext {
+         for (uint32_t i = 0u; i < h.peeled_cnt; ++i) {
+             const cuda::GpuExportedShip& es = view.peeled_ships[h.peeled_off + i];
+             g.peeled_gliders.push_back(PeeledGlider{
+-                static_cast<int64_t>(es.x0), static_cast<int64_t>(es.y0),
++                static_cast<int64_t>(es.x0) + coordinate_shift,
++                static_cast<int64_t>(es.y0) + coordinate_shift,
+                 es.dx, es.dy, es.gen_peeled, 0u, 0u});
+         }
+     }
+@@ -7048,6 +7049,7 @@ struct WorkerContext {
+                         if (use_tile24) {
+ #if defined(__GNUC__) || defined(__clang__)
+                             stage_b_grid24.load_512x512(src_cur, src_prev, h.min_y, h.max_y, h.gen, soup_idx);
++                            attach_gpu_peeled_gliders_24(stage_b_grid24, view, h, 128);
+                             run_stage_b_grid24();
+ #endif
+                         } else {
+diff --git a/tests/test_soup_glider_ray.cpp b/tests/test_soup_glider_ray.cpp
+new file mode 100644
+index 0000000..60d322b
+--- /dev/null
++++ b/tests/test_soup_glider_ray.cpp
+@@ -0,0 +1,87 @@
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <random>
++#include <set>
++#include <utility>
++#include <vector>
++
++#include "../src/cuda/soup_glider_ray.hpp"
++
++using golx::cuda::detail::RayRow512;
++struct Track { int x, y, dx, dy, gen; };
++
++// Scalar inequality check, independently of compressed row intervals/words.
++bool forbidden(int x, int y, const Track& g, int gen) {
++    const int cycles = (gen - g.gen) / 4;
++    const int px = 128 + g.x + g.dx * cycles, py = 128 + g.y + g.dy * cycles;
++    return (g.dx > 0 ? x > px - 10 : x < px + 12) &&
++           (g.dy > 0 ? y > py - 10 : y < py + 12);
++}
++
++int main() {
++    std::mt19937 rng(2367);
++    for (int i = 0; i < 55; ++i) {
++        const int gen = 66 + rng() % 7000;
++        std::vector<Track> ships;
++        for (int k = 0, n = i % 11; k < n; ++k) {
++            ships.push_back({int(rng() % 256), int(rng() % 256), rng() & 1 ? 1 : -1,
++                             rng() & 1 ? 1 : -1, gen - int(rng() % 1200)});
++        }
++        for (int y = 0; y < 512; ++y) {
++            RayRow512 row;
++            for (const auto& g : ships) row.add(y, g.x, g.y, g.dx, g.dy, g.gen, gen);
++            for (int w = 0; w < 16; ++w) {
++                uint32_t truth = 0;
++                for (int k = 0; k < 32; ++k) {
++                    const int x = 32 * w + k;
++                    bool bad = false;
++                    for (const auto& g : ships) bad |= forbidden(x, y, g, gen);
++                    truth |= uint32_t(bad) << k;
++                    if (row.intersects(w, 1u << k) != bad) return 1;
++                }
++                const uint32_t data = rng();
++                if (row.intersects(w, data) != ((data & truth) != 0)) return 2;
++                if (row.intersects(w, 0)) return 3;
++            }
++        }
++    }
++
++    // Evolve a real Life glider, its three later phases, and all four
++    // headings. Every possible one-generation interaction (radius two
++    // about a glider cell) remains inside the window-start exclusion.
++    using XY = std::pair<int, int>;
++    auto step = [](const std::set<XY>& s) {
++        std::set<XY> n;
++        for (auto [x, y] : s) for (int j=-1;j<=1;++j) for (int i=-1;i<=1;++i) {
++            const int a=x+i,b=y+j;
++            int count=0;
++            for(int v=-1;v<=1;++v) for(int u=-1;u<=1;++u)
++                if(u||v) count += s.count({a+u,b+v});
++            if(count==3||(count==2&&s.count({a,b}))) n.emplace(a,b);
++        }
++        return n;
++    };
++    for(int dx : {-1,1}) for(int dy : {-1,1}) {
++        std::set<XY> base;
++        for (auto [x,y] : std::array<XY,5>{{{1,0},{2,1},{0,2},{1,2},{2,2}}})
++            base.emplace(230+(dx>0?x:2-x),270+(dy>0?y:2-y));
++        for (int phase=0;phase<4;++phase) {
++            int x0=512,y0=512;
++            for(auto [x,y]:base) {x0=std::min(x0,x);y0=std::min(y0,y);}
++            std::set<XY> sim=base;
++            for (int t=0;t<71;++t) {
++                // An arbitrary even handoff phase and a long certificate window.
++                const int window=(t/16)*16;
++                for(auto [x,y]:sim) for(int v=-2;v<=2;++v) {
++                    RayRow512 bounds;
++                    bounds.add(y+v,x0-128,y0-128,dx,dy,0,window);
++                    for(int u=-2;u<=2;++u) if (!bounds.intersects((x+u)/32,1u<<((x+u)%32))) return 4;
++                }
++                sim=step(sim);
++            }
++            base=step(base);
++        }
++    }
++    std::puts("glider exclusion: all headings, phases, and randomly combined quadrants match");
++}
