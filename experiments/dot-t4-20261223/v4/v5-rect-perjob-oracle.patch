@@ -1,0 +1,77 @@
+diff --git a/tests/resident24_batch/check_onchip.py b/tests/resident24_batch/check_onchip.py
+index 0293a31..2b155b0 100644
+--- a/tests/resident24_batch/check_onchip.py
++++ b/tests/resident24_batch/check_onchip.py
+@@ -32,6 +32,16 @@ if '--rect' in sys.argv and not compile_only:
+     matches=re.findall(r'^GOLX_RECT_ORACLE dense_waves=(\d+) epochs=(\d+) capacity=(\d+) guard=(\d+) endpoints=(\d+) cross=(\d+) submitted=(\d+) first_positive=(\d+)$',result,re.M)
+     if not matches:raise RuntimeError('missing live CUDA counter observations')
+     dense,epochs,capacity,guard,checked,cross,submitted,_=map(int,matches[-1])
++    import hashlib
++    records=re.findall(r'^GOLX_RECT_JOB (\d+ \d+ \d+ \d+ \d+)$',result,re.M)
++    jobs=[tuple(map(int,line.split())) for line in records]
++    reuse=sum(lim>1 and ep>0 and hit>ep for lim,hit,ep,geo,g in jobs)
++    # Per-job records only count endpoints passing all native checks. No test
++    # reads an arbitrary memory adder or attributes another CTA's work to it.
++    if (len(jobs)!=checked or not reuse or any(sum(j[k+1] for j in jobs)!=v for k,v in enumerate((dense,epochs,capacity,guard)))):
++        raise RuntimeError('no verified positive per-CTA multi-use witness or counter total mismatch')
++    signature=hashlib.sha256(('\n'.join(records)+'\n').encode()).hexdigest()
++    print(f'GOLX_RECT_JOB_SUMMARY exact_jobs={len(jobs)} reuse_witnesses={reuse} sequence_sha256={signature}',flush=True)
+     native=sum(map(int,re.findall(r'GOLX_R24_DEVICE waves_checked=(\d+)',result)))
+     print(f'GOLX_RECT_ORACLE dense_waves={dense} epochs={epochs} capacity={capacity} guard={guard} endpoints={checked} cross={cross} submitted={submitted}',flush=True)
+     if not (dense>0 and epochs>0 and checked>0 and checked==native and cross>0 and submitted>checked):
+diff --git a/tests/resident24_batch/device_rect_compare.cu b/tests/resident24_batch/device_rect_compare.cu
+index 62bc935..ef44bb1 100644
+--- a/tests/resident24_batch/device_rect_compare.cu
++++ b/tests/resident24_batch/device_rect_compare.cu
+@@ -10,7 +10,7 @@ namespace r24 {
+ __global__ void rect_advance_bounds(State<cap>*s,Work*w,int n,const int*lim,int*done,unsigned long long*counts){
+  int i=blockIdx.x;if(i>=n)return;__shared__ OracleExec ex;__shared__ OraclePause pause;
+  if(!threadIdx.x){ex.c=Control{};ex.c.limit=ex.c.check=ex.c.force=INT_MAX;ex.ntracks=0;}
+- __syncthreads();onchip_span<false,false,true>(s[i],ex,lim[i],&pause,w+i,false,counts);
++ __syncthreads();onchip_span<false,false,true>(s[i],ex,lim[i],&pause,w+i,false,counts+4*i);
+  if(!threadIdx.x)done[i]=pause.rounds;
+ }
+ }
+@@ -32,14 +32,18 @@ extern "C" int compare_wave_batch(const r24::State<r24::cap>* inputs,const r24::
+     static Bench b;
+     if(n<1||n>16)return -1;
+     auto check=[&](cudaError_t err,const char* what){if(err!=cudaSuccess){std::fprintf(stderr,"%s: %s\n",what,cudaGetErrorString(err));std::abort();}};
+-    if(!b.dev){check(cudaMalloc(&b.dev,16*sizeof(R)),"states");check(cudaMalloc(&b.work,16*sizeof(r24::Work)),"scratch");check(cudaMalloc(&b.done,16*sizeof(int)),"rounds");check(cudaMalloc(&b.lim,16*sizeof(int)),"bounds");check(cudaMalloc(&b.rc,4*sizeof(unsigned long long)),"counts");check(cudaMemset(b.rc,0,4*sizeof(unsigned long long)),"count zero");}
++    if(!b.dev){check(cudaMalloc(&b.dev,16*sizeof(R)),"states");check(cudaMalloc(&b.work,16*sizeof(r24::Work)),"scratch");check(cudaMalloc(&b.done,16*sizeof(int)),"rounds");check(cudaMalloc(&b.lim,16*sizeof(int)),"bounds");check(cudaMalloc(&b.rc,16*4*sizeof(unsigned long long)),"per-job counts");}
+     int limits[16];
+     for(int i=0;i<n;i++){int k=i;while(k>0&&i-k<7&&compatible(expected[k-1],inputs[k]))--k;
+         b.input[i]=inputs[k];limits[i]=i-k+1;}
+     check(cudaMemcpy(b.dev,b.input.data(),n*sizeof(R),cudaMemcpyHostToDevice),"H2D");
+     check(cudaMemcpy(b.lim,limits,n*sizeof(int),cudaMemcpyHostToDevice),"window limits");
++    check(cudaMemset(b.rc,0,n*4*sizeof(unsigned long long)),"reset per-job counters");
+     r24::rect_advance_bounds<<<n,128>>>(b.dev,b.work,n,b.lim,b.done,b.rc);check(cudaGetLastError(),"advance");
+     check(cudaMemcpy(b.host.data(),b.dev,n*sizeof(R),cudaMemcpyDeviceToHost),"D2H");int counts[16];check(cudaMemcpy(counts,b.done,n*sizeof(int),cudaMemcpyDeviceToHost),"rounds read");
++    unsigned long long job[16][4]{};
++    check(cudaMemcpy(job,b.rc,n*sizeof(job[0]),cudaMemcpyDeviceToHost),"live per-CTA dense counters");
++    const bool had_dense=b.observed[0]!=0;
+     int accepted=0;
+     for(int i=0;i<n;++i){auto&a=expected[i];auto&g=b.host[i];auto fail=[&](int t,const char* name){std::fprintf(stderr,"GPU wave i=%d tid=%d mismatched %s\n",i,t,name);std::abort();};
+         if(g.overflow){++*capacity;continue;}
+@@ -51,13 +55,18 @@ extern "C" int compare_wave_batch(const r24::State<r24::cap>* inputs,const r24::
+             if(std::memcmp(u.row,v.row,sizeof(u.row)))fail(j,"32 current+halo rows");
+             if(std::memcmp(u.prev,v.prev,sizeof(u.prev)))fail(j,"24 previous core rows");
+         }++accepted;
++        // Only record physical work AFTER this CTA passed the complete native
++        // endpoint comparison. hits > epochs proves repeated successful use
++        // of at least one epoch in exactly this CTA (pigeonhole principle).
++        if(job[i][0]>unsigned(limits[i])||job[i][1]>unsigned(limits[i])||
++           (job[i][0]&&!job[i][1]))std::abort();
++        std::fprintf(stderr,"GOLX_RECT_JOB %d %llu %llu %llu %llu\n",limits[i],
++                     job[i][0],job[i][1],job[i][2],job[i][3]);
++        for(int k=0;k<4;k++)b.observed[k]+=job[i][k];
+     }
+     // Synchronous after this batch's verified D2H data; fail on any CUDA error.
+     // This executable is correctness-only, never used for a benchmark timing.
+-    unsigned long long live[4];
+-    check(cudaMemcpy(live,b.rc,sizeof(live),cudaMemcpyDeviceToHost),"live dense counters");
+-    const bool first_positive=!b.observed[0]&&live[0];
+-    for(int k=0;k<4;++k){if(live[k]<b.observed[k])std::abort();b.observed[k]=live[k];}
++    const auto*live=b.observed;const bool first_positive=!had_dense&&live[0];
+     b.endpoints+=accepted;++b.batches;for(int i=0;i<n;++i){b.cross+=limits[i]>1;b.submitted+=limits[i];}
+     if(live[0]>b.submitted || live[1]>b.submitted)std::abort();
+     // Print every successful batch, making the final endpoint count independent
