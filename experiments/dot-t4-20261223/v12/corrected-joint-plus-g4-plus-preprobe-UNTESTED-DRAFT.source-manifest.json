@@ -1,0 +1,153 @@
+{
+  "base": {
+    "canonical_non_experiment_git_tree": "448b103080708eb4c8a51e084c08cb390b6cfeee",
+    "commit": "56d0150cce44cc727a0abcfe21a5131dd5bbab51"
+  },
+  "complete_patch": {
+    "after_file_count": 178,
+    "applied_and_reversed_all_source_files_modes_match": true,
+    "bytes": 190472,
+    "canonical_mode_blob_content_map_sha256": "6126a425cef7f12efaa78509e4456b1bd6176d26af615b6c38d889debb699279",
+    "file": "corrected-joint-plus-g4-plus-preprobe-UNTESTED-DRAFT.patch",
+    "git_blob_sha1": "4e6e0140c530b9648852ec0dbf22fac22cf70353",
+    "sha256": "2c982b7a93ab6f955108cb350b750f3d96d5f2b05e89c65e65163dedca981143",
+    "source_files_or_modes_changed": 41,
+    "source_git_tree": "e1764d76b50fa830cad3bd2372410426c3ee5eb6"
+  },
+  "incremental_or_independent_construction": {
+    "V10_patch_sha256": "b53694a52e1ac263fc2c890710f6906e6317f745f931e2cdccbb33bb9d1b2986",
+    "V11_draft_archive_commit": "395400e66d14cb8edad1fba13a984f54bb0f3125",
+    "V11_non_experiment_git_tree": "d41cc8d3a804a238d684136d881ff6af24d12639",
+    "V11_patch_sha256": "a4eeecc5078f910b93a21e901135b8c17d0a71927ba8e9f4a8ce14ebf6ae5006",
+    "accepted_G4_constituent": "486dfd722bbdbdf7015b06a5ce8368b339902d7a",
+    "add_verbatim_V10_patch_commit": "386bfb9765161762b922b942d1122b1abafaf888",
+    "alternative_route": "Exact V10 + fa9742fd B3 joint + aa1520be sole ash correctness correction; both forward orders and both reverse projections match every tracked source byte and executable mode.",
+    "corrected_reference_for_separate_benchmark": "43ba3424e6068da274bbb5109c30456d09a62c42 plus unchanged aa1520be patch 1f088574683dbd652eb95704af0b5acda3ae3624fb25f4ae93f7f3e4ba3ad335",
+    "incremental_changes_vs_V11": {
+      "docs/SOUP_CLI_PREPROBE_TWO_QUEUES.md": [
+        "100644",
+        "c7a4001512a4b6dacb9b24ef4f878c056a8b23a7",
+        "2e587019b7147bea5e024a3c7e966d74bd72e97b92e87b07140154e6bd0d1f2f"
+      ],
+      "scripts/check-soup-cli-preprobe.py": [
+        "100644",
+        "c2fba193b03baf70818fa611580cfa8ede70f4e0",
+        "8000e1c57cd7316b88c7b879d3024ae59c9d33588439a100d36f25b9950227f9"
+      ],
+      "src/cli/main.cpp": [
+        "100644",
+        "fa68e1800d2992066949624a4a7b1fa0790f6bfa",
+        "40846bf91071f491245ab1bc59a821c173a1737602dbf9df782a4c323482b8cc"
+      ],
+      "src/cuda/soup_cuda.cu": [
+        "100644",
+        "051bb5c4d789d52a3c55ed612e7e754b50545fa4",
+        "eab4fbce198928d94d927639584e8a060ea392e3cf20c3c8c45e36caebd876d7"
+      ],
+      "src/cuda/soup_pipeline_topology.hpp": [
+        "100644",
+        "9b90372880a57ea8926bff48a8bb4c917d52a2e1",
+        "fb77a3fd5bb31dc42ee2af15c5661e7d300ac232173faab87b90e566c188373d"
+      ],
+      "src/engines/gun_cli_context.hpp": [
+        "100644",
+        "623cde56895225c99b398033bebc1561252f43f5",
+        "89d0fe0aede907797b1f56d10ce5a44414087dfe0a9cf219aa815b8130841ced"
+      ],
+      "src/engines/soup_cli_context.hpp": [
+        "100644",
+        "3f479639fd39bf18f502652fd09051e34e3a673c",
+        "ea38b5046bf19bb00c96cda9adfd2e0dac762f0c853e082ae7badd024fc46b3f"
+      ],
+      "src/engines/soup_engine.cpp": [
+        "100644",
+        "a436e7be1f9201f9f62eb86baf9ca3c988310eeb",
+        "76f34eb9e4a664621f9ed8772bddcb81e4a1795b168b3f6afaff53c3d514cec8"
+      ],
+      "src/engines/standalone_cuda_connections.hpp": [
+        "100644",
+        "9247e5cff83ad4d9cc25260eef6a1221bebee3e5",
+        "fb767d9d4581254da53e198aeb8c43b98c61cf1eb0236ccdff6160e04c73595c"
+      ],
+      "tests/support/soup_cli_preprobe_audit.cpp": [
+        "100644",
+        "5b4ffd6d1a7a1a8420d5677ceb78d486dbb8b2d4",
+        "8b34dae8b10c0e879bb9be0b1e3950a118bf26db5b218f3a4aecceee725ac809"
+      ],
+      "tests/test_soup_cli_preprobe.cpp": [
+        "100644",
+        "179eea8f46e05c23188990c800818b7c3104a317",
+        "3ce4628824a9a4574650f53eed5c590ea3ca2bced7f7576e7aabbfd6a73b2705"
+      ]
+    },
+    "proof_trees": {
+      "reverse_joint_and_fix": "599972b17dffd89f91a5cedb1ec64cf5d819fac0",
+      "reverse_v10": "d41cc8d3a804a238d684136d881ff6af24d12639",
+      "v10_plus_exact_joint_plus_exact_correction": "e1764d76b50fa830cad3bd2372410426c3ee5eb6",
+      "v11_plus_exact_v10": "e1764d76b50fa830cad3bd2372410426c3ee5eb6"
+    }
+  },
+  "local_controls": {
+    "G1_mixed": "22 cases and four native references; all 373 indexed source events/metadata both modes, including source-ordered commit and genuine rollback/cap paths; all 22 candidate and V11 per-source wave maps AND census match exactly. 20 deterministic cases all counters match. In the two parallel-worker stress runs the allocation of 235670 waves between CPU64 host and device, submission count and slot reuse vary with interleaving; per-source outcomes, conservation, 256-origin counters and all other fields a strict match. CPU mock, not GPU.",
+    "cli": "55 matched soup preflight/timer/error/override cases and 5 deliberate delay boundaries (not a speed test); G4 command controls: 30 per executable CPU and real SM75 no-device; process-local command policy only; engine clock/availability calls unchanged",
+    "corrected_native_ash": "true contact 15 vs 14, primed and unprimed near reject / far accept, 71162 procedural stable result in both cache histories",
+    "cuda_arch": "sm_75, nvcc12.8.93, GOLX_EXPERIMENTAL_RESIDENT24=ON, host has no device",
+    "kernel_phase_bytes_by_translation_unit": {
+      "catalyst_cuda.cu.o": {
+        "kernel_name_bytes_sha256": "e3285de9e8e75f8c710c00b14a0e2a8f37ce407159fe6cec447f99154936c3f9",
+        "kernels": 1,
+        "sass_bytes": 37376,
+        "whole_fatbin_equal": false
+      },
+      "gun_cuda.cu.o": {
+        "kernel_name_bytes_sha256": "4f87ebc5b2b8e9e5ea8bf09d7f7c1e954a9d0995f7a82c8e7c28bda56cec97b4",
+        "kernels": 26,
+        "sass_bytes": 1595264,
+        "whole_fatbin_equal": false
+      },
+      "resident24/pool24.cu.o": {
+        "kernel_name_bytes_sha256": "8232fc2e8a5b2c7b8645b27d1402b0374fc88eb7a160b04f916ee2ddcc9d1059",
+        "kernels": 7,
+        "sass_bytes": 371328,
+        "whole_fatbin_equal": true
+      },
+      "resident24/producer_prefix.cu.o": {
+        "kernel_name_bytes_sha256": "a665c2e2fac63b61bd8dbd6c26f44222ec5cd86048508d1a6f997ed55a8c6cc4",
+        "kernels": 1,
+        "sass_bytes": 153216,
+        "whole_fatbin_equal": true
+      },
+      "soup_cuda.cu.o": {
+        "kernel_name_bytes_sha256": "d1b97cc4b0accdd6a1d78530f04451d68dd51635e91bc2aff14d52904899c89d",
+        "kernels": 49,
+        "sass_bytes": 3030144,
+        "whole_fatbin_equal": false
+      },
+      "soup_cuda_baseline.cu.o": {
+        "kernel_name_bytes_sha256": "67db3d701fe777477a60f66e51aff0344a37cd0a4a64f126d41fa7061b3a2dd9",
+        "kernels": 1,
+        "sass_bytes": 12544,
+        "whole_fatbin_equal": false
+      }
+    },
+    "no_device_probes": "2 actual G2 cudaGetDeviceCount calls with no device (CLI before t0 and later engine during t0/t1). V11 leaves unset and selected V12 uses 2 until after public return; both restore original values. Actual G1/G3 extra stream topology and complete chronological G1 mixed rollback require physical T4 recheck.",
+    "real_CUDA_no_device_observer_jobs_v11_v12": {
+      "V11": 12,
+      "V12": 12
+    },
+    "release_ctest": {
+      "cpu": "23/23",
+      "sm75": "23/23, no physical device"
+    },
+    "same_SM75_kernels_as_V11": 85,
+    "six_original_CPU_workloads_vs_V11": "normalized output exact for all six; no CPU timings are presented as a GPU score",
+    "source_only_observer": {
+      "V11_V12_local_repin_sha256": "0a3b9bd838ffe3b643c90b34d60ab5916802ba149faaec6462eb9d61e7d1a732",
+      "change": "Three source SHA-256 pins per side and two source labels only; no modification of observer acceptance logic or scored implementation.",
+      "upstream_commit": "5a67296f8cff68a0bb9504edeff2a38b6bc79431",
+      "upstream_file": "experiments/dot-t4-20261223/v6/g2-preprobe-device-witness.py"
+    }
+  },
+  "physical_gate_not_yet_evidence": "On one genuine Colab T4 rebuild independent corrected old43, V11 and new V12 with identical toolchain/flags. First run S48 native, G1 mixed first-event/phase/rollback checks and original+alternate all indexed/census/complete original vectors. Check G2 clock and stream count/override (first pre-t0, with additional producer call inside; no warmup). Compare cold engine AND whole-process wall on balanced independent matched pairs; retain negative controls and all six results. No modified original or automatic deployment.",
+  "status": "UNTESTED-DRAFT for physical integrated V12; local exactness checks only; standalone constituent speedups must not be combined."
+}
