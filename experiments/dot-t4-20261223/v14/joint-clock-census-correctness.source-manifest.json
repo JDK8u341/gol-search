@@ -1,0 +1,96 @@
+{
+  "apply_after": "the same motion-envelope plus narrow stationary P3+still corrections on both sides",
+  "changed_paths": [
+    "docs/JOINT_CLOCK_CENSUS.md",
+    "scripts/check-joint-clock-native.py",
+    "src/engines/soup_engine.cpp",
+    "src/engines/soup_joint_clock.hpp",
+    "src/engines/soup_p3_companions.hpp",
+    "tests/joint-clock/native_routes.inc",
+    "tests/test_joint_clock.cpp"
+  ],
+  "new": {
+    "docs/JOINT_CLOCK_CENSUS.md": "9172dd2ffdc5a8bb0ca7048f3976d28e9abde9fa4842520297e07f9726df0647",
+    "scripts/check-joint-clock-native.py": "c1d2f339951a6d38f6e00215a9df0486e0b280b5282dce2b72d27714c7e980cd",
+    "src/engines/soup_joint_clock.hpp": "421703629532983dc8749ee221910e7a50aff72ce01d0039e296f00d4af70b5a",
+    "tests/joint-clock/native_routes.inc": "9961d7c26d3d39806a29ff19c2813ad8039b88038100604d281b1632f157adec",
+    "tests/test_joint_clock.cpp": "b295201d664f1f56c476009b81d5920a1b5d3de74fd81d4b2747b190841c4be5"
+  },
+  "patch_bytes": 30565,
+  "patch_sha256": "3c9e10324a4f0c01b225db591aacc3fd943ed99de23dd751cc1a9b46ace8a47e",
+  "projections": {
+    "old43": {
+      "changed_old_new_sha256": {
+        "src/engines/soup_engine.cpp": [
+          "9cf4a8a1bb0828efbbfea31d85d3c3c6d4ac0697cb49841aeaee8b56340f6031",
+          "b79df653f5830f7e5ff4384d5313fd033aa5022a6a7dbc55224a3b32e76f4df4"
+        ],
+        "src/engines/soup_p3_companions.hpp": [
+          "3b5d621d8a239516a090ae055002beb82282f5662568caaf8c3428bf60d6addd",
+          "6a80a2a4c4f002f9f5d06f2101f049d947955dfd553896c1ec2c8eb4ff19ca79"
+        ]
+      },
+      "forward_reverse_exact_bytes_and_execute_bits": true,
+      "new_files": 73,
+      "new_tree": "d1fc68da4342f30e86ead408799b5f1123556bf4",
+      "parent_files": 68,
+      "parent_tree": "9a84fade3969c6efc04478e22719bf3910e93c4c",
+      "unchanged_existing_files": 66
+    },
+    "v12": {
+      "changed_old_new_sha256": {
+        "src/engines/soup_engine.cpp": [
+          "dcd6ba311d7663e01bea9a2c76d0ed4c3ddb34cb7faa088d468ab8e164f95898",
+          "a96ab69f1e6f65d4e418cedaa1acd1fde8344bd89d254e7ea27cd03f9161000b"
+        ],
+        "src/engines/soup_p3_companions.hpp": [
+          "3b5d621d8a239516a090ae055002beb82282f5662568caaf8c3428bf60d6addd",
+          "6a80a2a4c4f002f9f5d06f2101f049d947955dfd553896c1ec2c8eb4ff19ca79"
+        ]
+      },
+      "forward_reverse_exact_bytes_and_execute_bits": true,
+      "new_files": 188,
+      "new_tree": "899fa024daef7c79fed77d6e13fbd617ba9de538",
+      "parent_files": 183,
+      "parent_tree": "beac743ebf1ee125af8efc5b8a1782af11e8dfd9",
+      "unchanged_existing_files": 181
+    },
+    "v6a": {
+      "changed_old_new_sha256": {
+        "src/engines/soup_engine.cpp": [
+          "27c8cbdf0603245dcf69297374c63237e6ee49495eb6bfafeba744dc11296970",
+          "46521f6cf198a267a2e2d297299af2585507427be813d8d5f3a6853561ea2a5b"
+        ],
+        "src/engines/soup_p3_companions.hpp": [
+          "3b5d621d8a239516a090ae055002beb82282f5662568caaf8c3428bf60d6addd",
+          "6a80a2a4c4f002f9f5d06f2101f049d947955dfd553896c1ec2c8eb4ff19ca79"
+        ]
+      },
+      "forward_reverse_exact_bytes_and_execute_bits": true,
+      "new_files": 157,
+      "new_tree": "4e282af925241e8b145a61573147b755068cb371",
+      "parent_files": 152,
+      "parent_tree": "2448ba999cd736c2211f9b97b3c788f98835a89e",
+      "unchanged_existing_files": 150
+    },
+    "v9": {
+      "changed_old_new_sha256": {
+        "src/engines/soup_engine.cpp": [
+          "5da380ea1e0919d07808d9b4e73b9823f70771e36e38cf8c762cf4b281816d9a",
+          "0bcf73e83053c9c24cd487424f9bfec7f35f552b0d694b848afbb1d5f62b6ee3"
+        ],
+        "src/engines/soup_p3_companions.hpp": [
+          "3b5d621d8a239516a090ae055002beb82282f5662568caaf8c3428bf60d6addd",
+          "6a80a2a4c4f002f9f5d06f2101f049d947955dfd553896c1ec2c8eb4ff19ca79"
+        ]
+      },
+      "forward_reverse_exact_bytes_and_execute_bits": true,
+      "new_files": 178,
+      "new_tree": "ba5c8fbf855a6af07b4cbff3da8f7ae9dfd3d4cf",
+      "parent_files": 173,
+      "parent_tree": "dc5837ce55c2475840be060343fb36dbc370d786",
+      "unchanged_existing_files": 171
+    }
+  },
+  "type": "UNSCORED common third correctness correction; not target proof or source integration"
+}

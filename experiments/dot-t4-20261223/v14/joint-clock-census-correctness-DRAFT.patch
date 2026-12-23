@@ -1,0 +1,511 @@
+diff --git a/docs/JOINT_CLOCK_CENSUS.md b/docs/JOINT_CLOCK_CENSUS.md
+new file mode 100644
+index 0000000..58a96db
+--- /dev/null
++++ b/docs/JOINT_CLOCK_CENSUS.md
+@@ -0,0 +1,98 @@
++# One combination of independent stationary clocks, or one object?
++
++A soup can reach Stage C at different legitimate generations. Two independent
++oscillators can lie within the extraction radius (Chebyshev distance 2) in
++one phase and outside it in another. Encoding the first observation as a
++single stationary object and the second as two objects makes the census
++depend on which bounded GPU tier filled first, even when all evolved cells,
++the CPU first-stop gate and the spaceship ledger are right.
++
++This patch adds a **bounded, conservative census convention** for a stationary
++object whose period is the least common multiple of strictly shorter actor
++periods. It preserves the earlier stationary period-three-plus-still correction
++and the ash-motion envelope correction. Apply *the same three corrections* to
++both benchmark sides; this is not bit-compatible with the historical census.
++
++## What is proved at first interning of a code
++
++1. Only stationary oscillator spellings with primitive period at most 64 and
++   at least two distinct prime divisors qualify. No prime power is the least
++   common multiple of its own proper divisors. The vacuum must be quiescent.
++   Decode at most 512 characters, 60 by 60 cells initially and at most 512 live
++   cells. The exact unshifted whole board must return for the first time at the
++   stated period and stay strictly inside a 64 by 64 frame. In a radius-one
++   rule that prevents any birth from being lost outside the frame.
++2. A cheap *necessary* test can reject an orbit before finding its islands.
++   Every live space-time bit belonging to an anchored actor of proper period
++   d repeats at every shift by P/q for some prime q dividing P/d. Intersect
++   occupied masks at those shifts, then take their union over primes. A missed
++   live bit disproves the hypothesis; complete coverage does **not** prove it.
++3. Extract the same radius-two islands in **every** whole phase. At least one
++   phase must be joined and another separated, with at most 32 islands. In a
++   phase with the largest number, hypothesize each entire island as one actor.
++   Evolve every actor independently for the entire period. At each tick each
++   must be nonempty, pairwise disjoint, and their union must equal the literal
++   whole board. In **every** separated whole phase their full coordinate masks,
++   not just their count or encodings, must equal the native islands up to
++   permutation. An alternative partial grouping or fragmented actor is a
++   rejection. Consequently a success represents the same complete trajectories
++   from any separated start: one cannot select a favorable phase or partition.
++4. Each actor must return at its original absolute coordinates. Its first return
++   must strictly divide the parent period; the LCM of *all* actual first returns
++   must equal the parent period. Encode under the exact rule and its allowed
++   symmetry subgroup. Recursively intern child codes, counting multiplicity,
++   including any previously proved period-three-plus-still companions. Every
++   joint-clock recursion has decreasing period. The earlier P3 correction is
++   separately bounded on its own smaller independent pieces.
++
++Both reference and candidate use their public scalar exact 64-row transition
++for these checks, including the historical CPU revision that lacks the newer
++single-board SIMD interface. There is no precomputed catalogue, seed dispatch,
++benchmark-specific mask, warm run, cutoff or GPU kernel change.
++
++## Limits and examples
++
++An over-budget pattern, nonstationary orbit, partial phase partition, active
++interaction or otherwise unproved hypothesis keeps its original code. This is
++**not** a replacement for a general pseudo-oscillator taxonomy. In particular,
++ordinary still lifes, P2, other prime powers and objects without this particular
++mixed-clock proof keep their existing conventions. Unrelated legacy grouping
++can still differ between odd and even observational phases: do not infer a
++universal whole-world phase-invariance theorem.
++
++Two public C1 Life holdout soups illustrate the problem. In the generator
++with prefix `gpubench_b3s23_v12_all_indices_unseen_`, soup 94684 reached
++the native owner at width 128, generation 540, or width 256, generation 796;
++the first native finish was 572 or 828. A blinker and a period-three pulsar
++were counted together in one phase. Both now predict 24 complete objects.
++For soup 78710, the distinct period-two actor has 12 cells rather than 3.
++Width 128 at generation 398 and width 256 at generation 730 led to first
++finishes at 2510 and 2506. The independent count at both actual even exits is
++83. Its unrelated odd-phase P2 convention is deliberately not changed.
++
++The unit test also contains a true Hensel-rule six-cycle in which both apparent
++actors return at 2 and 3 and their supports remain disjoint; at two intermediate
++ticks their union nevertheless disagrees with the whole by one cell. It must
++remain a single oscillator. Another test refuses an otherwise independent triple
++whose native extraction sometimes groups two of its three actors together.
++
++## Local checks
++
++Build normally and run CTest. The `test_joint_clock` target verifies the coupled
++and ambiguous negatives, three genuine independent clocks, all legal D8 phase
++presentations, bounds, and both procedural Life examples by literal evolution.
++For end-to-end native owner checks after a CPU build:
++
++```
++python3 scripts/check-joint-clock-native.py build
++python3 scripts/check-periodic-parts-native.py build
++python3 scripts/check-ash-motion-native.py build --procedural
++```
++
++The new helper regenerates both full phases at all four public handoffs, checks
++the original first finish and peeled ledger unchanged, and independently pins the
++**complete** public per-soup multiplicity maps, not only total counts. These
++native tests do not establish a CUDA speed result. A GPU comparison must also
++check genuine capacity-admission paths, all indexed original and held-out maps
++against their corresponding corrected references, and the existing rollback,
++queue and per-seed tests, before any timing claim.
+diff --git a/scripts/check-joint-clock-native.py b/scripts/check-joint-clock-native.py
+new file mode 100644
+index 0000000..461ce6e
+--- /dev/null
++++ b/scripts/check-joint-clock-native.py
+@@ -0,0 +1,46 @@
++#!/usr/bin/env python3
++"""Generate public unseen G1 states, checking both genuine width routes against independent per-soup maps.
++
++Usage: python3 scripts/check-joint-clock-native.py /path/to/cpu-build
++Patches only a temporary test translation unit; nothing is added to the measured executable.
++"""
++import argparse
++import hashlib
++import json
++import os
++from pathlib import Path
++import subprocess
++from tempfile import TemporaryDirectory
++
++p=argparse.ArgumentParser(description=__doc__)
++p.add_argument('build',type=Path)
++p.add_argument('--cxx',default=os.getenv('CXX','c++'))
++a=p.parse_args()
++r=Path(__file__).resolve().parents[1]; lib=a.build.resolve()/'libgolx_lib.a'
++if not lib.is_file():p.error('CPU-only golx_lib build missing')
++# These hashes bind the full independently evolved and classified public
++# per-soup maps, not the repository's historical, phase-dependent outputs.
++truth={94684:'1e1e80884c5cbb87e3223b916158523c6e5420913fa459a9f089faca4e06470d',
++       78710:'c849aaa9d1b9b8a4003317d6e0e221fa5e5b20e113c67337404e6974cbbcfd7a'}
++with TemporaryDirectory() as td:
++    t=Path(td);src=t/'check.cpp';exe=t/'check'
++    code=(r/'src/engines/soup_engine.cpp').read_text()
++    tag='    void finish_stage_b_grid24(FastSparseGrid24& g, bool already_extracted = false) {'
++    if code.count(tag)!=1:raise RuntimeError('native finish locator changed')
++    code=code.replace(tag,tag+' ++clock_finished;clock_at=g.total_gen();clock_peeled=int(g.peeled_gliders.size());')
++    src.write_text('#include <set>\n#include <map>\nstatic thread_local int clock_finished,clock_at,clock_peeled;\n'
++        +code+'\n#include "'+str(r/'tests/joint-clock/native_routes.inc')+'"\n')
++    subprocess.run([a.cxx,'-O1','-std=c++20','-pthread','-I'+str(r/'include'),'-I'+str(r/'src/engines'),
++                    str(src),str(lib),'-o',str(exe)],check=True)
++    out=subprocess.run([str(exe)],capture_output=True,text=True,check=True)
++    seen=set()
++    for line in out.stdout.splitlines():
++        fields=line.split()
++        if len(fields)<7 or fields[0]!='R' or (len(fields)-7)%2:raise RuntimeError('native route record invalid')
++        sid,width,g,stop,peeled,total=map(int,fields[1:7]); key=(sid,width)
++        h={k:int(v)for k,v in zip(fields[7::2],fields[8::2])}
++        if key in seen or sid not in truth or sum(h.values())!=total:raise RuntimeError('invalid source totals')
++        digest=hashlib.sha256(json.dumps(h,sort_keys=True,separators=(',',':')).encode()).hexdigest()
++        if digest!=truth[sid]:raise RuntimeError('full native per-soup census differs from independent literal digest')
++        seen.add(key);print('CLOCK_NATIVE',sid,width,g,stop,'peeled',peeled,'objects',total,'full_per_soup',digest)
++    if seen!={(s,n)for s in truth for n in (128,256)}:raise RuntimeError('native route did not execute')
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index d44ea34..45f5114 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -29,5 +29,5 @@
+ #include "golx/core/apgcode.hpp"
+ #include "golx/core/bit_sim.hpp"
+-#include "soup_p3_companions.hpp"
++#include "soup_joint_clock.hpp"
+ #include "golx/cuda/gpu_rule_plan.hpp"
+ #include "golx/cuda/soup_cuda.hpp"
+@@ -3247,8 +3247,12 @@ struct WorkerContext {
+         id_counts.push_back(0);
+         code_to_id.emplace(code, id);
+-        if (code.starts_with("xp3_")) {
+-            // Compute on the new canonical orbit before recursively interning;
+-            // neither observed phase nor prior cache insert order selects it.
+-            const auto parts = soup_p3_companions::p3_with_still_companions(code,compiled);
++        const bool p3 = code.starts_with("xp3_");
++        const int joint_period = p3 ? 0 : soup_joint_clock::candidate_period(code);
++        if (p3 || joint_period) {
++            // Existing stationary P3+still convention is intentionally separate.
++            // Strict-proper joint children have smaller period and keep their
++            // own existing census convention when recursively interned.
++            const auto parts = p3 ? soup_p3_companions::p3_with_still_companions(code,compiled)
++                                  : soup_joint_clock::split(code,joint_period,compiled);
+             if (!parts.empty()) {
+                 std::vector<uint32_t> leaves;
+diff --git a/src/engines/soup_joint_clock.hpp b/src/engines/soup_joint_clock.hpp
+new file mode 100644
+index 0000000..1922262
+--- /dev/null
++++ b/src/engines/soup_joint_clock.hpp
+@@ -0,0 +1,117 @@
++#pragma once
++
++#include "soup_p3_companions.hpp"
++
++#include <numeric>
++
++namespace golx::soup_joint_clock {
++using soup_p3_companions::Board;
++using Parts = std::vector<Board>;
++inline constexpr int period_limit=64;
++inline constexpr int actor_limit=32;
++
++// A prime power cannot be the LCM of strictly smaller divisors of itself.
++// Check before decoding/extending any board. Reject malformed or oversized keys.
++inline int candidate_period(std::string_view key) {
++    if(key.size()<5 || key.size()>512 || !key.starts_with("xp") || key[2]<'1'||key[2]>'9')return 0;
++    int p=0;size_t i=2;
++    for(;i<key.size() && key[i]>='0'&&key[i]<='9';++i){
++        p=10*p+key[i]-'0';if(p>period_limit)return 0;
++    }
++    if(i==key.size()||key[i]!='_'||p<6)return 0;
++    int n=p, distinct=0;
++    for(int f=2;f<=n;++f)if(n%f==0){
++        ++distinct;do n/=f;while(n%f==0);
++    }
++    return distinct>=2?p:0;
++}
++
++// A live bit attributable to an anchored actor with period d|P, d<P, must
++// recur at every translate by some maximal proper divisor P/q, q prime.
++// At each (t,x,y), allow *any* such divisor, independently of the next bit.
++// A miss proves no decomposition; a pass proves nothing about interactions.
++inline bool proper_period_coverage(const Parts& orbit) {
++    const int p=static_cast<int>(orbit.size());if(p<2||p>period_limit)return false;
++    int n=p;std::array<int,8> stride{};int k=0;
++    for(int q=2;q<=n;++q)if(n%q==0){
++        stride[k++]=p/q;do n/=q;while(n%q==0);
++    }
++    for(int y=0;y<64;++y){
++        std::array<uint64_t,period_limit> cover{};
++        for(int a=0;a<k;++a){
++            int h=stride[a];
++            for(int j=0;j<h;++j){
++                uint64_t live=orbit[j][y];
++                for(int t=j+h;live && t<p;t+=h)live &= orbit[t][y];
++                if(live)for(int t=j;t<p;t+=h)cover[t]|=live;
++            }
++        }
++        for(int t=0;t<p;++t)if(cover[t]!=orbit[t][y])return false;
++    }
++    return true;
++}
++
++// Only the repository's actual radius-two extraction islands may nominate
++// actors. Choose a phase with most islands. If ANY other disconnected phase
++// has a partial grouping, a fragmented actor, or a different assignment, the
++// old code remains opaque. Artificial binary subset unions aren't proposals.
++inline std::vector<std::string> split(std::string_view key,int p,const CompiledRule& cr) {
++    namespace prior=soup_p3_companions;
++    if(p<6 || p>period_limit || !key.starts_with("xp") || cr.spec().lut[0])return {};
++    Board first{},cur{},next{};int actual=0;
++    if(!prior::decode(key,first,actual,p)||actual!=p)return {};
++    Parts orbit;orbit.reserve(p);cur=first;
++    for(int t=0;t<p;++t){
++        if(!prior::interior(cur)||prior::population(cur)>prior::max_population||(t&&cur==first))return {};
++        orbit.push_back(cur);cr.step_64x64_scalar(cur.data(),next.data());cur=next;
++    }
++    if(cur!=first||!proper_period_coverage(orbit))return {};
++    std::vector<Parts> extraction(p);int chosen=-1,max_count=0;bool has_join=false;
++    for(int t=0;t<p;++t){
++        extraction[t]=prior::islands(orbit[t]);int count=static_cast<int>(extraction[t].size());
++        if(count<1 || count>actor_limit)return {};
++        if(count==1){has_join=true;continue;}
++        std::sort(extraction[t].begin(),extraction[t].end());
++        if(count>max_count){chosen=t;max_count=count;}
++    }
++    if(!has_join||chosen<0)return {};
++    const auto& initial=extraction[chosen];
++    Parts actors=initial;std::vector<int> period(actors.size(),0);std::vector<Board> sorted;
++    for(int j=1;j<=p;++j){
++        int t=(chosen+j)%p;Board together{};
++        for(size_t i=0;i<actors.size();++i){
++            cr.step_64x64_scalar(actors[i].data(),next.data());
++            if(!prior::population(next))return {};
++            for(int y=0;y<64;++y){
++                if(together[y]&next[y])return {};
++                together[y]|=next[y];
++            }
++            actors[i]=next;
++            if(!period[i] && next==initial[i])period[i]=j;
++        }
++        if(together!=orbit[t])return {};
++        // Inputs to every successful tick are subsets of a strictly interior
++        // whole plane. No outside birth can be missed for a radius-one rule
++        // with quiescent vacuum. No phase, including the old odd one, is skipped.
++        if(extraction[t].size()>1){
++            if(extraction[t].size()!=actors.size())return {};
++            sorted=actors;std::sort(sorted.begin(),sorted.end());
++            if(sorted!=extraction[t])return {};
++        }
++    }
++    if(actors!=initial)return {};
++    int common=1;
++    for(int q:period){
++        if(q<1 || q>=p || p%q!=0)return {};
++        common=std::lcm(common,q); // each q divides p <= 64
++    }
++    if(common!=p || encode_apgcode(prior::pattern(first),cr,p)!=key)return {};
++    std::vector<std::string> result;result.reserve(actors.size());
++    for(size_t i=0;i<actors.size();++i){
++        auto name=encode_apgcode(prior::pattern(initial[i]),cr,period[i]);
++        if(!(period[i]==1 ? name.starts_with("xs") : name.starts_with("xp"+std::to_string(period[i])+"_")))return {};
++        result.push_back(std::move(name));
++    }
++    std::sort(result.begin(),result.end());return result;
++}
++} // namespace golx::soup_joint_clock
+diff --git a/src/engines/soup_p3_companions.hpp b/src/engines/soup_p3_companions.hpp
+index d71721f..2422486 100644
+--- a/src/engines/soup_p3_companions.hpp
++++ b/src/engines/soup_p3_companions.hpp
+@@ -37,6 +37,6 @@ inline int digit(char c) {
+ // The input must decode to a nonempty compact board with a live-cell guard
+ // margin. Exceeding any bound retains the original single-object code.
+-inline bool decode(std::string_view s, Board& board, int& period) {
+-    if (s.size() < 5 || s.size() > 512 || !(s.starts_with("xp3_") || s.starts_with("xs"))) return false;
++inline bool decode(std::string_view s, Board& board, int& period, int required_osc_period=max_period) {
++    if (s.size() < 5 || s.size() > 512 || !(s.starts_with("xp") || s.starts_with("xs"))) return false;
+     const bool fixed=s[1]=='s';
+     size_t i = 2;
+@@ -45,7 +45,7 @@ inline bool decode(std::string_view s, Board& board, int& period) {
+     while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+         p = p * 10 + s[i++] - '0';
+-        if (p > (fixed?max_population:max_period)) return false;
++        if (p > (fixed?max_population:required_osc_period)) return false;
+     }
+-    if ((!fixed && p != 3) || i >= s.size() || s[i++] != '_') return false;
++    if ((!fixed && p != required_osc_period) || i >= s.size() || s[i++] != '_') return false;
+     int x = 0, y = 0, w = 0, h = 0, population = 0;
+     Board tmp{};
+diff --git a/tests/joint-clock/native_routes.inc b/tests/joint-clock/native_routes.inc
+new file mode 100644
+index 0000000..809c1a5
+--- /dev/null
++++ b/tests/joint-clock/native_routes.inc
+@@ -0,0 +1,48 @@
++// Direct native owner integration test only: procedural inputs regenerated from the
++// public generator, not a captured CUDA buffer. Two legitimate tier cutoffs per soup.
++namespace golx {
++using ClockCells=std::set<std::pair<int,int>>;
++ClockCells clock_next(const ClockCells& w) {
++    std::map<std::pair<int,int>,int> n;
++    for(auto [x,y]:w)for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx)if(dx||dy)++n[{x+dx,y+dy}];
++    ClockCells q;for(auto&[p,c]:n)if(c==3||(c==2&&w.contains(p)))q.insert(p);return q;
++}
++bool clock_routes(unsigned ix,const std::array<int,2>& start,const std::array<int,2>& finish,int peeled,int objects) {
++    const std::string prefix="gpubench_b3s23_v12_all_indices_unseen_";
++    auto s=hashsoup(prefix+std::to_string(ix),"C1");ClockCells even,odd;
++    for(int y=0;y<s.height;++y)for(int x=0;x<s.width;++x)if((s.rows[y]>>x)&1)even.emplace(x,y);
++    odd=even;auto rule=parse_rule("B3/S23");CompiledRule cr(rule);
++    auto rows=[](const ClockCells& w,int n){
++        std::vector<uint64_t> out(n*n/64);
++        for(auto[x,y]:w){x+=(n-16)/2;y+=(n-16)/2;
++            if(x<0||x>=n||y<0||y>=n)throw std::logic_error("regenerated handoff outside finite frame");
++            out[y*(n/64)+x/64]|=1ULL<<(x%64);}
++        return out;
++    };
++    using H=std::map<std::string,uint64_t>;H prior_result;
++    for(int g=0;g<=start[1];++g){
++        for(int j=0;j<2;++j)if(g==start[j]){
++            int n=j?256:128;auto e=rows(even,n),o=rows(odd,n);
++            SoupConfig cfg;cfg.threads=1;cfg.soups=100000;cfg.max_gen=25000;cfg.sample_count=100000;cfg.seed=prefix;
++            WorkerContext w(cfg,rule,cr,cr.cpu(),100000);auto& grid=w.stage_b_grid24;
++            if(n==128)grid.load_128x128(e.data(),o.data(),g,ix);
++            else grid.load_256x256(e.data(),o.data(),0,n-1,g,ix);
++            clock_finished=0;clock_peeled=-1;clock_at=-1;
++            w.run_stage_b_grid24();H total,sample;unsigned count=0;
++            for(size_t i=0;i<w.id_counts.size();++i)if(w.id_counts[i]){total[w.id_to_code[i]]+=w.id_counts[i];count+=w.id_counts[i];}
++            for(auto[id,nr]:w.sample_local_counts[ix])sample[w.id_to_code[id]]+=nr;
++            if(grid.in_use || clock_finished!=1 || clock_at!=finish[j] || clock_peeled!=peeled
++                    || count!=unsigned(objects) || total!=sample || (j && total!=prior_result))return false;
++            prior_result=total;
++            std::printf("R %u %d %d %d %d %u",ix,n,g,clock_at,clock_peeled,count);
++            for(auto&[k,v]:total)std::printf(" %s %llu",k.c_str(),(unsigned long long)v);std::puts("");
++        }
++        if(g<start[1]){odd=even;even=clock_next(even);}
++    }
++    return true;
++}
++}
++int main(){
++    return golx::clock_routes(94684,{540,796},{572,828},3,24)
++        && golx::clock_routes(78710,{398,730},{2510,2506},8,83) ? 0:1;
++}
+diff --git a/tests/test_joint_clock.cpp b/tests/test_joint_clock.cpp
+new file mode 100644
+index 0000000..508eee8
+--- /dev/null
++++ b/tests/test_joint_clock.cpp
+@@ -0,0 +1,121 @@
++#include "../src/engines/soup_joint_clock.hpp"
++#include "golx/common/hashsoup.hpp"
++
++#include <cstdio>
++#include <map>
++#include <set>
++#include <stdexcept>
++
++namespace {
++using namespace golx;namespace j=soup_joint_clock;namespace a=soup_p3_companions;
++using Cell=std::pair<int,int>;using Cells=std::set<Cell>;using Names=std::vector<std::string>;
++void need(bool b,const char* what){if(!b)throw std::runtime_error(what);}
++Cells tick(const Cells&w){std::map<Cell,int> counts;for(auto[x,y]:w)for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx)if(dx||dy)++counts[{x+dx,y+dy}];Cells out;for(const auto&[xy,n]:counts)if(n==3||(n==2&&w.count(xy)))out.insert(xy);return out;}
++Cells plus(Cells p,const Cells&q){p.insert(q.begin(),q.end());return p;}
++Cells line(int x,int y){return {{x,y},{x+1,y},{x+2,y}};}
++int n_islands(Cells p){
++ int cnt=0;while(!p.empty()){++cnt;Cells q{*p.begin()};p.erase(p.begin());
++ while(!q.empty()){auto[x,y]=*q.begin();q.erase(q.begin());for(int dy=-2;dy<=2;++dy)for(int dx=-2;dx<=2;++dx){
++ auto it=p.find({x+dx,y+dy});if(it!=p.end()){q.insert(*it);p.erase(it);}}}}
++ return cnt;
++}
++std::string name(const Cells&s,const CompiledRule& cr,int p){
++ Pattern2D x;int x0=100000000,y0=x0;for(auto [i,j]:s){x0=std::min(x0,i);y0=std::min(y0,j);}
++ for(auto[i,j]:s){x.cells.push_back({i-x0,j-y0});x.width=std::max(x.width,1+i-x0);x.height=std::max(x.height,1+j-y0);}
++ return encode_apgcode(x,cr,p);
++}
++Cells read(const a::Board& b){auto p=a::pattern(b);return Cells(p.cells.begin(),p.cells.end());}
++void synthetic(const CompiledRule&cr){
++ Cells core;for(int i: {2,3,4,8,9,10})for(int k:{0,5,7,12}){core.emplace(i,k);core.emplace(k,i);}
++ for(bool complex:{false,true}){
++  Cells b=line(-5,1),c=line(-5,complex?5:7);
++  std::vector<Cells> actors={core,b,c},start=actors;Cells initial=plus(plus(core,b),c),w=initial;
++  std::vector<int> partition_sizes;auto key=name(w,cr,6);
++  for(int t=0;t<6;++t){Cells joint;size_t pop=0;
++   for(const auto& part:actors){joint=plus(joint,part);pop+=part.size();}
++   need(joint==w&&joint.size()==pop,"synthetic three actors are pointwise independent");partition_sizes.push_back(n_islands(w));
++   if(t)need(w!=initial,"synthetic full primitive period is 6");
++   for(int rot=0;rot<8;++rot){Cells r;for(auto[x,y]:w){if(rot&4)std::swap(x,y);if(rot&1)x=-x;if(rot&2)y=-y;r.emplace(x+131,y-58);}
++    auto encoded=name(r,cr,6);need(encoded==key,"all phases and allowed orientations share canonical input");
++    auto pieces=j::split(encoded,j::candidate_period(encoded),cr);
++    if(complex)need(pieces.empty(),"ambiguous partial raw extraction must remain opaque");
++    else {Names expect={name(core,cr,3),name(b,cr,2),name(c,cr,2)};std::sort(expect.begin(),expect.end());need(pieces==expect,"two P2 and one P3 parts must remain separate");}
++   }
++   for(auto&part:actors)part=tick(part);w=tick(w);
++  }
++  need(actors==start&&w==initial,"synthetic whole and every actor close anchored at six");
++  need(partition_sizes==(complex?std::vector<int>{3,2,3,2,1,2}:std::vector<int>{3,3,3,3,1,3}),"original extraction presentations span exactly the expected sets");
++ }
++ // A necessary cover is only a rejection test. P4 and P6 can occupy one
++ // coordinate at different parities on a 12-cycle without both actors being
++ // coprime. A filter based on single-cell primitive period would reject this.
++ j::Parts traj(12);for(int t=0;t<12;++t)if(t%4==0||t%6==1)traj[t][14]|=1ULL<<13;
++ need(j::proper_period_coverage(traj),"proper anchored periods may share a coordinate at disjoint times");
++ traj[2][14]|=1ULL<<29;need(!j::proper_period_coverage(traj),"a singleton spacetime spike cannot be covered by a proper-period actor");
++ for(const auto& k:{"xp2_7","xp3_7","xp4_7","xp5_7","xp8_7","xp9_7","xp16_7","xp25_7","xp64_7","xp66_7","xp06_7","xq6_7","xs6_7"})
++  need(j::candidate_period(k)==0,"noncandidate and prime powers must retain old naming");
++ need(j::candidate_period("xp6_7")==6&&j::candidate_period("xp12_7")==12&&j::candidate_period("xp30_7")==30,"eligible mixed-prime guard");
++ need(j::split("xp6_7",6,cr).empty(),"nonprimitive / mislabeled P6 does not qualify");
++ CompiledRule vacuum(parse_rule("B0/S"));need(j::split("xp6_7",6,vacuum).empty(),"nonquiescent vacuum must remain opaque");
++ std::puts("JOINT_CLOCK_SYNTH two_P2_one_P3=48 ambiguous_partial_partition_refused=48 prime_power_exclusions=12 support_filter_collision_parity=exact");
++}
++// Positive endpoint and proper period tests alone are not sufficient. This
++// genuine quiescent Hensel oscillator and both of its apparent actors close;
++// one cell in intermediate phases interacts and disproves the purported cut.
++Cells rule_tick(const Cells& now,const CompiledRule& cr) {
++ static constexpr int dx[]={0,-1,0,1,-1,1,-1,0,1},dy[]={0,-1,-1,-1,0,0,1,1,1};
++ Cells frontier,result;for(auto[x,y]:now)for(int j=-1;j<=1;++j)for(int i=-1;i<=1;++i)frontier.emplace(x+i,y+j);
++ for(auto[x,y]:frontier){unsigned mask=0;for(int i=0;i<9;++i)mask=(mask<<1)|now.count({x+dx[i],y+dy[i]});if(cr.spec().lut[mask])result.emplace(x,y);}
++ return result;
++}
++void intermediate_negative(){
++ CompiledRule c(parse_rule("B2e3-jnq8/S2-k34cijrty"));
++ const char* drawing[]={"...##.....","....#.##..","...#..#...","...##.##..",".....#....","..........","##......##","##.####.##","...#..#...","...####...","..........","...##.....","...##....."};
++ Cells initial=line(0,-2);for(int y=0;y<13;++y)for(int x=0;x<10;++x)if(drawing[y][x]=='#')initial.emplace(x,y);
++ Cells r=initial,u{*r.begin()},q=u;r.erase(r.begin());while(!q.empty()){auto[x,y]=*q.begin();q.erase(q.begin());
++ for(int j=-2;j<=2;++j)for(int i=-2;i<=2;++i)if(r.erase({x+i,y+j})){u.emplace(x+i,y+j);q.emplace(x+i,y+j);}}
++ Cells left=u,right=r,whole=initial;int pl=0,pr=0;std::vector<int> deltas,rim;
++ auto label=name(initial,c,6);
++ for(int t=0;t<=6;++t){
++  auto z=plus(left,right);need(z.size()==left.size()+right.size(),"putative actors stay disjoint");int diff=0;
++  for(auto xy:z)if(!whole.count(xy))++diff;for(auto xy:whole)if(!z.count(xy))++diff;
++  deltas.push_back(diff);rim.push_back(n_islands(whole));
++  if(t){if(!pl&&left==u)pl=t;if(!pr&&right==r)pr=t;need((whole==initial)==(t==6),"true coupled LCM6 return");}
++  if(t<6){for(int rot=0;rot<8;++rot){Cells rr;for(auto[x,y]:whole){if(rot&4)std::swap(x,y);if(rot&1)x=-x;if(rot&2)y=-y;rr.emplace(x+132,y-71);}
++     auto n=name(rr,c,6);need(n==label&&j::split(n,j::candidate_period(n),c).empty(),"every orientation of genuine coupled orbit must stay opaque");}
++    whole=rule_tick(whole,c);left=rule_tick(left,c);right=rule_tick(right,c);}
++ }
++ need(left==u&&right==r&&std::min(pl,pr)==2&&std::max(pl,pr)==3,"both proper actors genuinely recur at LCM 6");
++ need(rim==std::vector<int>{2,1,1,2,1,1,2}&&deltas==std::vector<int>{0,0,1,0,0,1,0},"intermediate one-cell interactions exclude deterministic split");
++ std::puts("JOINT_CLOCK_INTERACTION correct_individual_returns=2,3 whole_return=6 middle_union_mismatch_ticks=2,5 phase_D8_refusals=48");
++}
++
++// Independently regenerate the two public holdout worlds. No captured board or
++// answer table is used. Find, at the known settled local phase, the structure
++// that actually changes from one extracted P6 to separate P2 and P3 codes.
++void procedural(const CompiledRule&cr,unsigned idx,int phase,int expected_p2_pop){
++ auto h=hashsoup("gpubench_b3s23_v12_all_indices_unseen_"+std::to_string(idx),"C1");Cells w;
++ for(int y=0;y<h.height;++y)for(int x=0;x<h.width;++x)if(h.rows[y]&(uint64_t(1)<<x))w.emplace(x,y);
++ for(int t=0;t<phase;++t)w=tick(w);
++ Cells rem=w;int admitted=0;
++ while(!rem.empty()){Cells comp{*rem.begin()},q=comp;rem.erase(rem.begin());
++  while(!q.empty()){auto[x,y]=*q.begin();q.erase(q.begin());for(int dy=-2;dy<=2;++dy)for(int dx=-2;dx<=2;++dx){
++   auto it=rem.find({x+dx,y+dy});if(it!=rem.end()){q.insert(*it);comp.insert(*it);rem.erase(it);}
++  }}
++  Cells z=comp;std::vector<Cells> real={z};for(int t=0;t<6;++t){z=tick(z);real.push_back(z);}
++  if(z!=comp||real[1]==z||real[2]==z||real[3]==z)continue;
++  auto key=name(comp,cr,6);auto factors=j::split(key,j::candidate_period(key),cr);if(factors.empty())continue;
++  bool witness=false;for(int t=0;t<6;++t){if(n_islands(real[t])!=2)continue;Cells seed=real[t],fst{*seed.begin()},work=fst;seed.erase(seed.begin());
++   while(!work.empty()){auto[x,y]=*work.begin();work.erase(work.begin());for(int dy=-2;dy<=2;++dy)for(int dx=-2;dx<=2;++dx){auto it=seed.find({x+dx,y+dy});if(it!=seed.end()){fst.insert(*it);work.insert(*it);seed.erase(it);}}}
++   Cells aa=fst,bb=seed;int pa=0,pb=0;bool exact=true;for(int k=1;k<=6;++k){aa=tick(aa);bb=tick(bb);auto u=plus(aa,bb);exact &= u.size()==aa.size()+bb.size()&&u==real[(t+k)%6];if(!pa&&aa==fst)pa=k;if(!pb&&bb==seed)pb=k;}
++   if(pa==3&&pb==2){std::swap(pa,pb);std::swap(fst,seed);}
++   if(!exact||pa!=2||pb!=3||int(fst.size())!=expected_p2_pop)continue;
++   Names expected={name(fst,cr,2),name(seed,cr,3)};std::sort(expected.begin(),expected.end());witness=factors==expected;break;
++  }
++  if(witness)++admitted;
++ }
++ need(admitted==1,"public held-out world must contain the distinct physically certified P2/P3 pair");
++ std::printf("JOINT_CLOCK_PROCEDURAL ordinal=%u initial_join_generation=%d p2_population=%d strict_pointwise_minimal_2_3_closure=exact\n",idx,phase,expected_p2_pop);
++}
++}
++int main(){try{CompiledRule cr(parse_rule("B3/S23"));synthetic(cr);intermediate_negative();procedural(cr,94684,552,3);procedural(cr,78710,2064,12);}catch(std::exception&e){std::fprintf(stderr,"JOINT_CLOCK_FAIL %s\n",e.what());return 1;}return 0;}
