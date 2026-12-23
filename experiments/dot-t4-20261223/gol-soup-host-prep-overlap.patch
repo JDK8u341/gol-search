@@ -1,0 +1,179 @@
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index 73af6a7..9df7751 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -11,6 +11,7 @@
+ #include <condition_variable>
+ #include <cstdint>
+ #include <cstring>
++#include <future>
+ #include <limits>
+ #include <mutex>
+ #include <stdexcept>
+@@ -3180,6 +3181,15 @@ struct WorkerContext {
+     uint64_t actual_samples = 0;
+     std::vector<std::vector<std::pair<uint32_t, uint64_t>>> sample_local_counts;
+ 
++    static bool tile24_supported(const RuleSpec& r, const CpuFeatures& cf) {
++#if defined(__GNUC__) || defined(__clang__)
++        return r.kind == RuleKind::B3S23 && cf.avx2;
++#else
++        (void)r; (void)cf;
++        return false;
++#endif
++    }
++
+     WorkerContext(const SoupConfig& c,
+                   const RuleSpec& r,
+                   const CompiledRule& cr,
+@@ -3192,11 +3202,10 @@ struct WorkerContext {
+ #if defined(__GNUC__) || defined(__clang__)
+           use_avx512(r.kind == RuleKind::B3S23 && cf.avx512f && cf.avx512bw &&
+                      cf.avx512dq && cf.avx512vl && cf.avx2),
+-          use_tile24(use_avx512 || (r.kind == RuleKind::B3S23 && cf.avx2)),
+ #else
+           use_avx512(false),
+-          use_tile24(false),
+ #endif
++          use_tile24(tile24_supported(r, cf)),
+           parsed_sym(parse_soup_sym(c.symmetry)),
+           ash_cache(32768),
+           bb_cache(4096),
+@@ -7231,27 +7240,42 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+         const bool use_gpu_ash_screen =
+             (plan.tier == cuda::GpuRuleTier::Robdd3Lut) ||
+             (plan.tier != cuda::GpuRuleTier::B3S23Fast && cfg.max_gen <= 2048);
+-        std::vector<std::unique_ptr<WorkerContext>> workers;
+-        workers.reserve(static_cast<size_t>(n_threads));
+-        for (int t = 0; t < n_threads; ++t) {
+-            workers.push_back(std::make_unique<WorkerContext>(cfg, rule, compiled, cpu, actual_samples));
+-            workers.back()->defer_unknown_ash = use_gpu_ash_screen;
+-        }
+-        bcfg.allow_stage_b_odd_phase = workers[0]->use_tile24;
+-
++        // For multiple workers, resident worker 1 does the exact same CPU-only
++        // setup while the calling thread opens the CUDA context and launches
++        // its first batch. Both are inside the original engine clock. No extra
++        // thread or background CUDA context is created.
++        std::vector<std::unique_ptr<WorkerContext>> workers(static_cast<size_t>(n_threads));
+         uint32_t ash_code_ids[cuda::GpuAshStripPlan::kNumShapes];
+-        for (int s = 0; s < cuda::GpuAshStripPlan::kNumShapes; ++s) {
+-            if ((ash_plan.enable_mask & (1u << s)) != 0u && !ash_shape_codes[s].empty()) {
+-                ash_code_ids[s] = workers[0]->intern_code(ash_shape_codes[s]);
+-            } else {
+-                ash_code_ids[s] = UINT32_MAX;
+-            }
+-        }
+         std::vector<uint32_t> ship_code_ids(ship_class_codes.size(), UINT32_MAX);
+-        for (size_t k = 0; k < ship_class_codes.size(); ++k) {
+-            if (!ship_class_codes[k].empty()) {
+-                ship_code_ids[k] = workers[0]->intern_code(ship_class_codes[k]);
++        bcfg.allow_stage_b_odd_phase = WorkerContext::tile24_supported(rule, cpu);
++        std::promise<void> worker_setup;
++        const std::shared_future<void> workers_ready = worker_setup.get_future().share();
++        auto prepare_workers = [&] {
++            try {
++                for (int t = 0; t < n_threads; ++t) {
++                    workers[t] = std::make_unique<WorkerContext>(cfg, rule, compiled, cpu, actual_samples);
++                    workers[t]->defer_unknown_ash = use_gpu_ash_screen;
++                }
++                for (int s = 0; s < cuda::GpuAshStripPlan::kNumShapes; ++s) {
++                    if ((ash_plan.enable_mask & (1u << s)) != 0u && !ash_shape_codes[s].empty()) {
++                        ash_code_ids[s] = workers[0]->intern_code(ash_shape_codes[s]);
++                    } else {
++                        ash_code_ids[s] = UINT32_MAX;
++                    }
++                }
++                for (size_t k = 0; k < ship_class_codes.size(); ++k) {
++                    if (!ship_class_codes[k].empty()) {
++                        ship_code_ids[k] = workers[0]->intern_code(ship_class_codes[k]);
++                    }
++                }
++                worker_setup.set_value();
++            } catch (...) {
++                worker_setup.set_exception(std::current_exception());
+             }
++        };
++        if (n_threads == 1) {
++            prepare_workers();
++            workers_ready.get();
+         }
+ 
+         std::mutex mtx;
+@@ -7267,28 +7291,40 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+ 
+         if (n_threads > 1) {
+             pool.reserve(static_cast<size_t>(n_threads - 1));
+-            for (int t = 1; t < n_threads; ++t) {
+-                pool.emplace_back([&, t]() {
+-                    uint64_t my_epoch = 0;
+-                    WorkerContext& ctx = *workers[static_cast<size_t>(t)];
+-                    while (true) {
+-                        std::unique_lock<std::mutex> lk(mtx);
+-                        cv_work.wait(lk, [&]() { return stop || epoch != my_epoch; });
+-                        if (stop) break;
+-                        my_epoch = epoch;
+-                        const auto* view_ptr = cur_view;
+-                        lk.unlock();
+-
+-                        if (view_ptr) {
+-                            ctx.process_gpu_view(*view_ptr, next_item, order.empty() ? nullptr : order.data());
+-                        }
++            try {
++                for (int t = 1; t < n_threads; ++t) {
++                    pool.emplace_back([&, t]() {
++                        if (t == 1) prepare_workers();
++                        try { workers_ready.get(); } catch (...) { return; }
++                        uint64_t my_epoch = 0;
++                        WorkerContext& ctx = *workers[static_cast<size_t>(t)];
++                        while (true) {
++                            std::unique_lock<std::mutex> lk(mtx);
++                            cv_work.wait(lk, [&]() { return stop || epoch != my_epoch; });
++                            if (stop) break;
++                            my_epoch = epoch;
++                            const auto* view_ptr = cur_view;
++                            lk.unlock();
++
++                            if (view_ptr) {
++                                ctx.process_gpu_view(*view_ptr, next_item, order.empty() ? nullptr : order.data());
++                            }
+ 
+-                        lk.lock();
+-                        if (--active_workers == 0) {
+-                            cv_done.notify_one();
++                            lk.lock();
++                            if (--active_workers == 0) {
++                                cv_done.notify_one();
++                            }
+                         }
+-                    }
+-                });
++                    });
++                }
++            } catch (...) {
++                {
++                    std::lock_guard<std::mutex> lk(mtx);
++                    stop = true;
++                    cv_work.notify_all();
++                }
++                for (auto& th : pool) if (th.joinable()) th.join();
++                throw;
+             }
+         }
+ 
+@@ -7413,6 +7449,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+         };
+         try {
+             auto on_view = [&](const cuda::GpuSoupChunkView& view) {
++                workers_ready.get(); // all contexts, code IDs and caches are published
+                 workers[0]->stage_a_stabilized += view.empty_stage_a;
+                 workers[0]->stage_b_promoted += view.empty_stage_b;
+                 for (int s = 0; s < cuda::GpuAshStripPlan::kNumShapes; ++s) {
+@@ -7493,6 +7530,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+             throw;
+         }
+         stop_pool();
++        workers_ready.get(); // also propagate initialization failure without a GPU callback
+ 
+         if (gpu_ok) {
+             for (const auto& wptr : workers) {
