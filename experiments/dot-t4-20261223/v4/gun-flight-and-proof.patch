@@ -1,0 +1,506 @@
+--- a/src/engines/gun_engine.cpp
++++ b/src/engines/gun_engine.cpp
+@@ -1,5 +1,6 @@
+ #include "golx/progress.hpp"
+ #include "gun_compact_motion.hpp"
++#include "gun_flight.hpp"
+ #include "golx/engines/gun_engine.hpp"
+ 
+ #include <algorithm>
+@@ -464,7 +465,7 @@
+                              GunRecord& out_record,
+                              int expected_period,
+                              int max_period,
+-                             bool require_k1_bbox_clearance) {
++                             bool require_k1_bbox_clearance, bool* strict_on_success=nullptr) {
+     if (rule.lut[0] != 0) {
+         throw std::invalid_argument("verify_gun_pattern does not support B0 rules (lut[0] == 1)");
+     }
+@@ -637,6 +638,7 @@
+         ships.reserve(comps.size());
+ 
+         bool all_ships_ok = true;
++        bool all_ships_clear_k1 = true;
+         for (const auto& comp : comps) {
+             PureShipInfo si = detect_pure_spaceship(comp.pattern, comp.min_x, comp.min_y, compiled, 1024);
+             if (!si.valid) {
+@@ -649,6 +651,7 @@
+                                                 c0.min_x, c0.max_x, c0.min_y, c0.max_y,
+                                                 si.dx, si.dy);
+             if (!clears_k1) {
++                all_ships_clear_k1 = false;
+                 if (require_k1_bbox_clearance) {
+                     all_ships_ok = false;
+                     break;
+@@ -815,6 +818,7 @@
+         out_record.source_index = 0;
+         out_record.verified = true;
+         out_record.backend = "cpu";
++        if (strict_on_success) *strict_on_success=all_ships_clear_k1;
+         return true;
+     }
+ 
+@@ -1126,11 +1130,17 @@
+ 
+     const bool use_compact_motion = rule.kind==RuleKind::B3S23 &&
+         [] {const char* e=std::getenv("GOLX_GUN_COMPACT_MOTION");return e&&std::string_view(e)=="1";}();
++    const bool use_flight = cfg.max_time_sec <= 0 && rule.kind==RuleKind::B3S23 &&
++        []{const char* e=std::getenv("GOLX_GUN_FLIGHT");return e&&std::string_view(e)=="1";}();
++    const bool use_mixed = use_flight && [] {const char* e=std::getenv("GOLX_GUN_FLIGHT_MIXED");return e&&std::string_view(e)=="1";}();
++    detail::FlightPlan flight;
++    auto flight_cache=[]() -> detail::FlightCache& {thread_local detail::FlightCache c;return c;};
+     auto strip_outward_ships = [&](const SparseTileGrid& grid, Pattern2D& out_core,
+                                    int64_t& out_ox, int64_t& out_oy,
+                                    bool& had_ships) -> bool {
+         had_ships = false;
+         std::vector<MooreComponent> comps = extract_moore_components(grid);
++        if(use_flight && &grid==&sim)flight.load(comps,flight_cache());
+         if (comps.size() < 2) return false;
+ 
+         struct CompTag {
+@@ -1153,7 +1163,9 @@
+                 if (it != motions.end()) {
+                     ct.si = it->second;
+                 } else {
+-                    if(!use_compact_motion || !detail::compact_motion(pattern,compiled,32,ct.si.dx,ct.si.dy)) {
++                    const auto* known=(key&&use_flight)?&flight_cache()(key):nullptr;
++                    if(known&&known->period) {ct.si={known->dx,known->dy};}
++                    else if(!use_compact_motion || !detail::compact_motion(pattern,compiled,32,ct.si.dx,ct.si.dy)) {
+                         const auto ship = detect_pure_spaceship(pattern, ct.mc.min_x, ct.mc.min_y, compiled, 32);
+                         if (ship.valid) ct.si={ship.dx,ship.dy};
+                     }
+@@ -1232,7 +1244,13 @@
+     };
+ 
+     // Strip causally disconnected inert bystander components from a verified gun core
+-    auto peel_inert_bystanders = [&](Pattern2D& core_pat, int pg) {
++    // Fixed period, same rule, identical normalized core: the relaxed
++    // proof has executed every strict test except the immediate ray predicate.
++    // Record that one predicate alongside the accepted full proof. No cached
++    // result is used when phase-zero stripping changed the input set.
++    struct PeelProof { GunRecord rec; bool strict=false; };
++    const bool reuse_proof=[] { const char* e=std::getenv("GOLX_GUN_PEELED_PROOF");return e && std::string_view(e)=="1"; }();
++    auto peel_inert_bystanders = [&](Pattern2D& core_pat, int pg, PeelProof* proof) {
+         std::vector<MooreComponent> comps = extract_moore_components(core_pat);
+         if (comps.size() <= 1) return;
+ 
+@@ -1272,14 +1290,17 @@
+             trimmed.cells.emplace_back(x - minx, y - miny);
+         }
+         GunRecord test_rec;
+-        if (verify_gun_with_options(trimmed, rule, compiled, test_rec, pg, pg, false)) {
++        if (verify_gun_with_options(trimmed, rule, compiled, test_rec, pg, pg, false,
++                                    proof ? &proof->strict : nullptr)) {
+             core_pat = std::move(trimmed);
++            if(proof) proof->rec=std::move(test_rec);
+         }
+     };
+ 
+     // Phase selection: try advancing up to 4*Pg cycles (and 0..Pg-1 intra-cycle phases) so S_1 clears C_0 bbox
+     auto try_phase_adjust_and_verify = [&](Pattern2D cand_core, int pg, int settle_g) -> bool {
+-        peel_inert_bystanders(cand_core, pg);
++        PeelProof proof;
++        peel_inert_bystanders(cand_core, pg, reuse_proof?&proof:nullptr);
+ 
+         // First try strict k1 bbox clearance across up to Pg phases (including phase 0)
+         SparseTileGrid pgrid(&compiled);
+@@ -1294,7 +1315,9 @@
+                 cur_core = pgrid.to_pattern();
+             }
+             GunRecord rec;
+-            if (verify_gun_with_options(cur_core, rule, compiled, rec, pg, pg, true)) {
++            bool known = ph==0 && proof.rec.verified && !had_ships;
++            if (known ? proof.strict : verify_gun_with_options(cur_core, rule, compiled, rec, pg, pg, true)) {
++                if(known) rec=std::move(proof.rec);
+                 rec.settle_gen = settle_g + ph;
+                 rec.source_index = source_index;
+                 rec.backend = backend_name;
+@@ -1317,7 +1340,9 @@
+                 }
+             }
+             GunRecord rec;
+-            if (verify_gun_with_options(cand_core, rule, compiled, rec, pg, pg, false)) {
++            const bool known = cycle==0 && proof.rec.verified;
++            if (known || verify_gun_with_options(cand_core, rule, compiled, rec, pg, pg, false)) {
++                if(known) rec=std::move(proof.rec);
+                 rec.settle_gen = settle_g + cycle * pg;
+                 rec.source_index = source_index;
+                 rec.backend = backend_name;
+@@ -1440,7 +1465,24 @@
+         return false;
+     };
+ 
++    auto advance_flight=[&](int end,bool settling) {
++        const int span=end-cur_g;
++        if(!use_flight || span<=0)return true;
++        if(!flight.prove(span)){
++            if(!use_mixed){flight.reset();return true;}
++            return flight.advance_mixed(sim,span,[&](uint64_t pop){
++                pop_hist.push_back(pop);++cur_g;
++                return !(settling && (cur_g&63)==0 && cur_g<end && is_pop_settled());
++            });
++        }
++        for(int i=1;i<=span;i++){
++            pop_hist.push_back(flight.population(i));++cur_g;
++            if(settling && (cur_g&63)==0 && cur_g<end && is_pop_settled())return false;
++        }
++        flight.store(sim,span);return true;
++    };
+     for (int cp : checkpoints) {
++        if(!advance_flight(cp,true))co_return false;
+         while (cur_g < cp) {
+             sim.step(1);
+             ++cur_g;
+@@ -1475,7 +1517,9 @@
+         if (!defer_probe && !(co_yield base_core) && probe_core(base_core, first_gen)) co_return true;
+ 
+         if (has_later) {
+-            for (int i = 0; i < delay; ++i) {
++            const int later_g=cur_g+delay;
++            advance_flight(later_g,false);
++            while(cur_g<later_g) {
+                 sim.step();
+                 ++cur_g;
+                 const uint64_t p = sim.population();
+--- /dev/null
++++ b/src/engines/gun_flight.hpp
+@@ -0,0 +1,213 @@
++#pragma once
++#include "golx/core/bit_sim.hpp"
++#include <algorithm>
++#include <array>
++#include <limits>
++#include <cstdint>
++#include <bit>
++#include <vector>
++namespace golx::detail {
++// Prove a finite spacetime factorization of the full world at a checkpoint.
++// Each factor is an exactly periodic (possibly translating) component. All
++// eight-neighbor radius-one neighborhoods of distinct factors are proved
++// disjoint at every source step of a proposed jump.
++struct FlightPhase {
++    uint64_t bits=0;
++    int8_t x=0,y=0,w=0,h=0,pop=0;
++};
++struct FlightOrbit {
++    std::array<FlightPhase,4> phase{};
++    int8_t period=0,dx=0,dy=0;
++};
++inline FlightOrbit find_flight_orbit(uint64_t shape) {
++    FlightOrbit o;
++    if(!shape)return o;
++    uint16_t r[2][18]{};
++    // 4 generations of padding on every side. Even an outermost live
++    // cell after the fourth step is exact; no further step ever reads it.
++    for(int y=0;y<8;y++)r[0][y+5]=uint16_t((shape>>(8*y))&255u)<<4;
++    for(int t=0;t<=4;t++){
++        auto* cur=r[t&1];uint16_t all=0;int y0=16,y1=-1;
++        for(int y=0;y<16;y++)if(cur[1+y]){all|=cur[1+y];y0=std::min(y0,y);y1=y;}
++        if(!all)return {};
++        int x0=std::countr_zero(all),x1=15-std::countl_zero(all);
++        if(x1-x0>=8||y1-y0>=8)return {};
++        uint64_t bits=0;
++        for(int y=y0;y<=y1;y++)bits|=uint64_t(cur[y+1]>>x0)<<(8*(y-y0));
++        if(t>0&&bits==shape){
++            o.period=int8_t(t);o.dx=int8_t(x0-4);o.dy=int8_t(y0-4);return o;
++        }
++        if(t==4)break;
++        o.phase[t]={bits,int8_t(x0-4),int8_t(y0-4),int8_t(x1-x0+1),int8_t(y1-y0+1),int8_t(std::popcount(bits))};
++        auto* dst=r[(t+1)&1];
++        for(int y=1;y<=16;y++){
++            uint16_t a=cur[y-1],b=cur[y],c=cur[y+1];
++            auto h=[](uint16_t v){return uint16_t(v^(v<<1)^(v>>1));};
++            auto k=[](uint16_t v){return uint16_t((v&(v<<1))|((v>>1)&(v^(v<<1))));};
++            auto ah=h(a),bh=h(b),ch=h(c),ak=k(a),bk=k(b),ck=k(c);
++            uint16_t b0=ah^bh^ch,b1=(ah&bh)|(ch&(ah^bh)),b2=ak^bk^ck,b4=(ak&bk)|(ck&(ak^bk));
++            dst[y]=(b0&(b1^b2)&~b4)|(~b0&b&((b1&b2&~b4)|(~b1&~b2&b4)));
++        }
++    }
++    return {};
++}
++struct FlightCache {
++    struct Entry{uint64_t bits=0; FlightOrbit orbit;};
++    std::vector<Entry> slots;
++    FlightCache():slots(4096){}
++    const FlightOrbit& operator()(uint64_t bits) {
++        uint64_t h=bits^(bits>>31);h*=0x9e3779b97f4a7c15ULL;
++        auto& e=slots[h>>52];
++        if(e.bits!=bits){e.bits=bits;e.orbit=find_flight_orbit(bits);}
++        return e.orbit;
++    }
++    static uint64_t shape(const Pattern2D& p){
++        if(p.width>8||p.height>8||p.cells.empty())return 0;
++        uint64_t key=0;
++        for(auto[x,y]:p.cells)key|=1ULL<<(8*y+x);
++        return key;
++    }
++};
++class FlightPlan {
++    struct Obj {int64_t x,y;FlightOrbit o;};
++    std::vector<Obj> obs;
++    std::vector<Obj> movers;
++    bool complete=false;
++    struct Box {int64_t x0,y0,x1,y1;};
++    std::vector<Box> boxes;
++    static Box bbox(const Obj& z,int t){
++        int q=t/z.o.period;auto& f=z.o.phase[t%z.o.period];
++        int64_t x=z.x+int64_t(q)*z.o.dx+f.x,y=z.y+int64_t(q)*z.o.dy+f.y;
++        return {x,y,x+f.w-1,y+f.h-1};
++    }
++    static bool disjoint(Box a,Box b){
++        return a.x1+2<b.x0||b.x1+2<a.x0||a.y1+2<b.y0||b.y1+2<a.y0;
++    }
++    static Box path(const Obj& z,int horizon){
++        Box out=bbox(z,0);
++        for(int ph=0;ph<z.o.period&&ph<horizon;ph++){
++            int last=ph+((horizon-1-ph)/z.o.period)*z.o.period;
++            Box a=bbox(z,ph),b=bbox(z,last);
++            out.x0=std::min({out.x0,a.x0,b.x0});out.y0=std::min({out.y0,a.y0,b.y0});
++            out.x1=std::max({out.x1,a.x1,b.x1});out.y1=std::max({out.y1,a.y1,b.y1});
++        }
++        return out;
++    }
++    // Near misses with interleaved boxes: prove actual distance >2 by
++    // testing relative placements at each cycle. If at fixed phases the
++    // relative displacement is constant, one complete common period suffices.
++    static bool separated(const Obj& a,const Obj& b,int horizon){
++        int period=a.o.period*b.o.period; // common multiple, not necessarily smallest
++        int n=horizon;
++        if(a.o.dx*b.o.period==b.o.dx*a.o.period && a.o.dy*b.o.period==b.o.dy*a.o.period)n=std::min(n,period);
++        if(n>96)return false; // decline expensive/uncertain geometry, never guess
++        for(int t=0;t<n;t++){
++            Box aa=bbox(a,t),bb=bbox(b,t);
++            if(disjoint(aa,bb))continue;
++            auto bitsa=a.o.phase[t%a.o.period].bits, bitsb=b.o.phase[t%b.o.period].bits;
++            for(uint64_t v=bitsa;v;v&=v-1) {
++                int ac=std::countr_zero(v);auto x=aa.x0+(ac&7),y=aa.y0+(ac>>3);
++                int x0=int(std::max<int64_t>(0,x-bb.x0-2)),x1=int(std::min<int64_t>(7,x-bb.x0+2));
++                int y0=int(std::max<int64_t>(0,y-bb.y0-2)),y1=int(std::min<int64_t>(7,y-bb.y0+2));
++                if(x0>x1||y0>y1)continue;
++                uint64_t mask=((1u<<(x1-x0+1))-1u)<<x0;
++                for(int r=y0;r<=y1;r++)if((bitsb>>(8*r))&mask)return false;
++            }
++        }
++        return true;
++    }
++    std::array<uint64_t,12> phase_pop{};
++public:
++    void load(const std::vector<MooreComponent>& cs,FlightCache& cache) {
++        obs.clear();movers.clear();complete=false;
++        if(cs.empty()||cs.size()>128)return;
++        complete=true;
++        for(const auto& c:cs) {
++            auto bits=FlightCache::shape(c.pattern);
++            if(!bits){complete=false;continue;}
++            const auto& orb=cache(bits);if(!orb.period){complete=false;continue;}
++            obs.push_back({c.min_x,c.min_y,orb});
++            if(orb.dx||orb.dy)movers.push_back(obs.back());
++        }
++    }
++    bool prove(int horizon) {
++        if(!complete||obs.empty()||horizon<1)return false;
++        boxes.clear();for(auto& z:obs)boxes.push_back(path(z,horizon));
++        for(size_t i=0;i<obs.size();i++)for(size_t j=0;j<i;j++)if(!disjoint(boxes[i],boxes[j])&&!separated(obs[i],obs[j],horizon))return false;
++        phase_pop={};
++        for(const auto& z:obs)for(int i=0;i<12;i++)phase_pop[i]+=z.o.phase[i%z.o.period].pop;
++        return true;
++    }
++    uint64_t population(int t)const{return phase_pop[t%12];}
++    void store(SparseTileGrid& dst,int t) {
++        dst.clear();
++        for(auto& a:obs){auto bb=bbox(a,t);auto v=a.o.phase[t%a.o.period].bits;
++            for(;v;v&=v-1){int b=std::countr_zero(v);dst.set_cell(bb.x0+(b&7),bb.y0+(b>>3),true);}
++        }
++        reset();
++    }
++    void reset(){movers.clear();obs.clear();complete=false;}
++    static void paint(SparseTileGrid& grid,const Obj& z,int t,bool on) {
++        Box b=bbox(z,t);uint64_t bits=z.o.phase[t%z.o.period].bits;
++        while(bits){int i=std::countr_zero(bits);bits&=bits-1;grid.set_cell(b.x0+(i&7),b.y0+(i>>3),on);}
++    }
++    static bool occupied(const SparseTileGrid& grid,Box b) {
++        int phase=int(grid.generation()&1);
++        const auto& ts=grid.tiles();
++        for(int64_t ty=b.y0>>5;ty<=b.y1>>5;ty++)for(int64_t tx=b.x0>>5;tx<=b.x1>>5;tx++){
++            auto i=grid.find_tile_index(int32_t(tx),int32_t(ty));
++            if(i<0||!ts[i].phase_pop[phase])continue;
++            int x0=int(std::max<int64_t>(0,b.x0-32*tx)),x1=int(std::min<int64_t>(31,b.x1-32*tx));
++            int y0=int(std::max<int64_t>(0,b.y0-32*ty)),y1=int(std::min<int64_t>(31,b.y1-32*ty));
++            uint32_t mask=(~0u<<x0)&(~0u>>(31-x1));const uint32_t* r=ts[i].phase_rows[phase];
++            for(int y=y0;y<=y1;y++)if(r[y]&mask)return true;
++        }
++        return false;
++    }
++    // Return native-only work to the caller when no positive certificate is possible.
++    // If some sources are independent for the entire interval, evolve those
++    // analytically alongside the unchanged native residual. Cone checks use
++    // the native state on entry to each subinterval; a reintroduced source can
++    // now interact and must itself be included in all subsequent cone tests.
++    template<class Observe>
++    bool advance_mixed(SparseTileGrid& sim,int n,Observe observe) {
++        if(movers.empty()||n<8){reset();return true;}
++        auto& a=movers;
++        // Pairwise possible contacts are left in the native residual from t=0.
++        std::vector<uint8_t> retain(a.size());
++        boxes.clear();for(auto& z:a)boxes.push_back(path(z,n));
++        for(size_t i=0;i<a.size();i++)for(size_t j=0;j<i;j++)
++            if(!disjoint(boxes[i],boxes[j])&&!separated(a[i],a[j],n))retain[i]=retain[j]=1;
++        size_t m=0;for(size_t i=0;i<a.size();i++)if(!retain[i])a[m++]=a[i];a.resize(m);
++        if(a.empty()){reset();return true;}
++        for(const auto& z:a)paint(sim,z,0,false);
++        for(int t=0;t<n&&!a.empty();) {
++            const int h=std::min(12,n-t);
++            // For i in [0,h), all nonanalytical source cells are inside the
++            // current residual's Chebyshev-i dilation (rule has B0=0).
++            // The larger box below also excludes two cells of Moore separation.
++            bool again;
++            do{
++                again=false;
++                for(size_t i=0;i<a.size();) {
++                    Box b=bbox(a[i],t);
++                    for(int j=1;j<h;j++){Box q=bbox(a[i],t+j);
++                        b.x0=std::min(b.x0,q.x0);b.y0=std::min(b.y0,q.y0);
++                        b.x1=std::max(b.x1,q.x1);b.y1=std::max(b.y1,q.y1);}
++                    const int pad=h+1;b.x0-=pad;b.y0-=pad;b.x1+=pad;b.y1+=pad;
++                    if(occupied(sim,b)){
++                        paint(sim,a[i],t,true);a[i]=a.back();a.pop_back();again=true;
++                    }else ++i;
++                }
++            }while(again&&!a.empty());
++            if(a.empty())break; // caller continues exact ordinary native world
++            std::array<uint64_t,12> extra{};
++            for(auto& z:a)for(int j=0;j<h;j++)extra[j]+=z.o.phase[(t+j+1)%z.o.period].pop;
++            for(int j=0;j<h;j++){sim.step();if(!observe(sim.population()+extra[j])){reset();return false;}}
++            t+=h;
++            if(t==n)for(const auto& z:a)paint(sim,z,t,true);
++        }
++        reset();return true;
++    }
++};
++}
+--- /dev/null
++++ b/tests/test_gun_periodic_flight.cpp
+@@ -0,0 +1,33 @@
++#include "../src/engines/gun_flight.hpp"
++#include <cstdlib>
++#include <cstdio>
++#include <random>
++using namespace golx;
++using namespace golx::detail;
++static void ck(bool ok){if(!ok)std::abort();}
++int main(){
++    auto spec=parse_rule("B3/S23");CompiledRule rule(spec);std::mt19937_64 rng(716132);
++    FlightCache cache;
++    const char* forms[]={"**/**","***",".*/..*/***","**./*.*/.*.","***..../....***/..**...","*","**","*.*.*.*/.*.*.*./*.*.*.*"};
++    size_t accepted=0,states=0,declined=0;
++    for(int i=0;i<2200;i++) {
++        SparseTileGrid a(&rule),b(&rule);
++        for(int j=0;j<1+i%9;j++){
++            auto form=forms[rng()%std::size(forms)];
++            if(i%5<2)form=forms[rng()%3];
++            int ox=int(rng()%(i%7==0?8u:70u))-35,oy=int(rng()%(i%7==0?8u:70u))-35;
++            int x=0,y=0,orient=int(rng()%8);
++            for(char v:std::string_view(form)){if(v=='/'){x=0;++y;continue;}
++              if(v=='*'){int p=x,q=y;if(orient&1)std::swap(p,q);if(orient&2)p=-p;if(orient&4)q=-q;a.set_cell(ox+p,oy+q,true);}++x;}
++        }
++        a.step(rng()%4);
++        FlightPlan plan;plan.load(extract_moore_components(a),cache);
++        const int n=1+rng()%106;
++        if(!plan.prove(n)){++declined;continue;}
++        ++accepted;
++        for(int k=1;k<=n;k++){a.step();ck(plan.population(k)==a.population());++states;}
++        plan.store(b,n);int64_t x,y,u,v;
++        auto p=a.to_pattern(&x,&y),q=b.to_pattern(&u,&v);ck(x==u&&y==v&&p.cells==q.cells);
++    }
++    ck(accepted>250&&declined>50);std::printf("flight: %zu certificates, %zu source trajectories, %zu conservative declines, positions exact\n",accepted,states,declined);
++}
+--- /dev/null
++++ b/tests/test_gun_residual_flight.cpp
+@@ -0,0 +1,26 @@
++#include "../src/engines/gun_flight.hpp"
++#include <cstdlib>
++#include <cstdio>
++#include <random>
++using namespace golx;using namespace golx::detail;
++static void ck(bool ok){if(!ok)std::abort();}
++int main(){auto spec=parse_rule("B3/S23");CompiledRule rule(spec);std::mt19937_64 rng(116132);FlightCache cache;
++const char* forms[]={"**/**","***",".*/..*/***","**./*.*/.*.","***..../....***/..**...","*","**","*.*.*.*/.*.*.*./*.*.*.*"};
++size_t ticks=0,partial=0,full=0;
++for(int i=0;i<1900;i++){SparseTileGrid a(&rule),b(&rule);int k=2+rng()%8;
++for(int j=0;j<k;j++){
++ const char* f=forms[(j? rng()%8 : 2)];
++ int ox=int(rng()%(i%5==0?15u:150u))-75,oy=int(rng()%(i%5==0?15u:150u))-75;
++ int x=0,y=0,o=int(rng()%8);
++ for(char c:std::string_view(f)){if(c=='/'){x=0;y++;continue;}if(c=='*'){int xx=x,yy=y;if(o&1)std::swap(xx,yy);if(o&2)xx=-xx;if(o&4)yy=-yy;a.set_cell(ox+xx,oy+yy,1);b.set_cell(ox+xx,oy+yy,1);}x++;}
++}
++int phase=rng()%4;a.step(phase);b.step(phase);
++FlightPlan fp;fp.load(extract_moore_components(b),cache);const int n=8+rng()%120;
++int done=0;ck(fp.advance_mixed(b,n,[&](uint64_t p){a.step();++done;ck(p==a.population());return true;}));
++ticks+=done;if(done&&done<n)partial++;if(done==n)full++;
++int64_t ax=0,ay=0,bx=0,by=0;auto A=a.to_pattern(&ax,&ay),B=b.to_pattern(&bx,&by);ck(A.cells==B.cells&&ax==bx&&ay==by);
++for(int j=done;j<n;j++){a.step();b.step();ck(a.population()==b.population());}
++A=a.to_pattern(&ax,&ay);B=b.to_pattern(&bx,&by);ck(A.cells==B.cells&&ax==bx&&ay==by);
++}
++ck(ticks>10000&&partial>5&&full>100);std::printf("mixed: %zu analytic/native tick observations, %zu early fallbacks, %zu complete intervals, 1900 source + terminal boards exact\n",ticks,partial,full);
++}
+--- /dev/null
++++ b/scripts/experiments/t4_gun_phase_replay.cpp
+@@ -0,0 +1,58 @@
++#include "gun_engine.cpp"
++#include <iostream>
++#include <fstream>
++using namespace golx;
++int main(int argc,char**av){
++    if(argc<3)return 1;
++    int bench=std::atoi(av[1]),mode=std::atoi(av[2]);
++    GunConfig cfg;cfg.seed=bench==4?"m5_int_gun_":"gpubench_b3s23_gun_";cfg.symmetry=bench==4?"D2_+1":"C1";
++    auto spec=parse_rule(bench==4?"B3/S2-i34q":"B3/S23"); CompiledRule cr(spec);
++    cfg.max_gen=2048;cfg.max_period=256;cfg.screen_gen=512;cfg.max_solutions=0;
++    std::vector<unsigned> ids;
++    if(argc>=4){std::ifstream f(av[3],std::ios::binary);char x;unsigned i=0;while(f.get(x)){if(x)ids.push_back(i);++i;}}
++    else for(unsigned i=0;i<96;i++)ids.push_back(13+i*151);
++    if(!ids.size()){std::cerr<<"no ids\n";return 2;}
++    std::vector<std::array<uint64_t,64>> rows(ids.size());
++    for(size_t i=0;i<ids.size();i++)center_seed_to_64x64(hashsoup(cfg.seed+std::to_string(ids[i]),cfg.symmetry),rows[i]);
++
++    std::vector<cuda::CudaGunCheckpoint> snaps(ids.size());
++    const int first=256; unsigned valid=0;
++    bool cp=argc>4;
++    if(cp){
++      std::ifstream fi(av[4],std::ios::binary);
++      if(!fi || !fi.read(reinterpret_cast<char*>(snaps.data()),snaps.size()*sizeof(snaps[0]))){
++        for(size_t i=0;i<ids.size();i++){
++          auto& c=snaps[i]; SparseTileGrid g(&cr);g.load_64x64(rows[i].data());
++          c.valid=1; c.population[0]=g.population();
++          for(int j=1;j<=first;++j){g.step(); c.population[j]=g.population();
++            int64_t ax=0,bx=0,ay=0,by=0;
++            if(c.valid&&g.bounding_box(ax,ay,bx,by) && (ax < -94 || ay < -94 || bx > 157 || by > 157)) c.valid=0; }
++          if(c.valid){
++            int64_t ox=0,oy=0;auto p=g.to_pattern(&ox,&oy);
++            for(auto [x,y]:p.cells){ const int ax=x+ox+96, ay=y+oy+96; c.rows[ay][ax>>5]|=1u<<(ax&31); }
++          }
++        }
++        std::ofstream f(av[4],std::ios::binary);f.write(reinterpret_cast<const char*>(snaps.data()),snaps.size()*sizeof(snaps[0]));
++      }
++      for(auto& q:snaps)valid+=q.valid;
++    }
++    MotionCache motions;
++    auto start=std::chrono::steady_clock::now(); double ct0=double(std::clock())/CLOCKS_PER_SEC;
++    uint64_t digest=0;unsigned susp=0,guns=0;
++    for(size_t i=0;i<ids.size();i++){
++        GunRecord rec; auto task=make_gun_probe(rows[i],ids[i],cfg,spec,cr,"cpu",start,motions,rec,cp?&snaps[i]:nullptr);
++        while(!task.done()){
++            task.resume(); if(!task.done()){const auto& pat=*task.h.promise().query;
++                uint64_t h=0;for(auto[x,y]:pat.cells)h+=splitmix64((uint64_t(uint32_t(x))<<32)|uint32_t(y));
++                digest=splitmix64(digest^h^uint64_t(pat.width*8191+pat.height));++susp;
++                task.h.promise().skip=(mode==1); // common external decision for exact compares; 0 uses native full probe
++            }
++        }
++        if(task.result()){++guns;digest+=rec.gun_period+rec.core_pop*5;
++          std::cout<<ids[i]<<" "<<rec.type<<" "<<rec.rule<<" "<<rec.apgcode<<" "<<rec.gun_period<<" "<<rec.emission_period<<" "
++             <<rec.ship_period<<" "<<rec.ship_dx<<" "<<rec.ship_dy<<" "<<rec.ships_per_cycle<<" "<<rec.ship_apgcode<<" "
++             <<rec.core_pop<<" "<<rec.core_width<<" "<<rec.core_height<<" "<<rec.settle_gen<<" "<<rec.source_index<<" "
++             <<rec.verified<<" "<<rec.backend<<" "<<rec.rle<<"\n"; }
++    }
++    std::cerr<<(double(std::clock())/CLOCKS_PER_SEC-ct0)<<"s CPU "<<valid<<" validCP "<<std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<<" s "<<ids.size()<<" ids "<<susp<<" queries "<<guns<<" positives "<<digest<<"\n";
++}
