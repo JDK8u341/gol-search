@@ -1,0 +1,55 @@
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index b4067b6..b02e46c 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -3088,6 +3088,8 @@ struct WorkerContext {
+     bool trace_host = std::getenv("GOLX_SOUP_PHASE_TRACE") != nullptr;
+     std::array<uint64_t, 12> trace_items{};
+     std::array<double, 12> trace_item_sec{};
++    std::array<uint64_t, 4> trace_256_n{}, trace_256_gens{};
++    std::array<double, 4> trace_256_sec{};
+     double trace_grid24 = 0.0, trace_extract24 = 0.0, trace_bb = 0.0, trace_pat = 0.0, trace_drain = 0.0;
+     const SoupConfig& cfg;
+     const RuleSpec& rule;
+@@ -6890,6 +6892,7 @@ struct WorkerContext {
+             for (size_t pos = start; pos < end; ++pos) {
+                 const size_t idx = order ? order[pos] : pos;
+                 double* trace_dst = nullptr;
++                double* trace_256_dst = nullptr;
+                 if (trace_host) {
+                     const size_t stage = (idx >= n_a) + (idx >= n_a + n_b) + (idx >= n_a + n_b + n_b2);
+                     const uint32_t f = stage == 0 ? view.a_headers[idx].flags :
+@@ -6899,10 +6902,20 @@ struct WorkerContext {
+                     const uint32_t promoted = cuda::GPU_SOUP_PROMOTE_CPU_64 | cuda::GPU_SOUP_PROMOTE_CPU_128 |
+                                               cuda::GPU_SOUP_PROMOTE_CPU_256 | cuda::GPU_SOUP_PROMOTE_CPU_512;
+                     const unsigned kind = (f & promoted) ? 2u : ((f & cuda::GPU_SOUP_PERIODIC_GT2) ? 1u : 0u);
++                    if (stage == 2u && kind == 2u) {
++                        const auto& h = view.b2_headers[idx - n_a - n_b];
++                        const int stage_a_stop = std::max(0, std::min(cfg.stage_a_max_gen, cfg.max_gen)) & ~1;
++                        const int limit = std::min(cfg.max_gen, stage_a_stop + (rule.kind == RuleKind::B3S23 ? 8192 : 1024));
++                        const unsigned group = (h.peeled_cnt != 0u) + ((h.gen >= limit) ? 2u : 0u);
++                        ++trace_256_n[group];
++                        trace_256_gens[group] += static_cast<uint64_t>(h.gen);
++                        trace_256_dst = &trace_256_sec[group];
++                    }
+                     ++trace_items[3 * stage + kind];
+                     trace_dst = &trace_item_sec[3 * stage + kind];
+                 }
+                 SoupHostTraceTimer item_timer(trace_dst);
++                SoupHostTraceTimer continue_timer(trace_256_dst);
+                 if (idx < n_a) {
+                     const cuda::GpuSoupCompactHeader& h = view.a_headers[idx];
+                     const uint64_t soup_idx = view.base_soup_idx + h.local_idx;
+@@ -7545,6 +7558,12 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+                 std::fprintf(stderr, "GOLX_SOUP_TRACE %ux%u %s n=%llu worker_s=%.6f\n",
+                     64u << (i / 3), 64u << (i / 3), kinds[i % 3], static_cast<unsigned long long>(n), sec);
+             }
++            for (unsigned g = 0; g < 4; ++g) {
++                uint64_t n = 0, gens = 0; double sec = 0.0;
++                for (const auto& w : workers) { n += w->trace_256_n[g]; gens += w->trace_256_gens[g]; sec += w->trace_256_sec[g]; }
++                std::fprintf(stderr, "GOLX_SOUP_TRACE continue256 peeled=%u at_cap=%u n=%llu mean_gen=%.1f worker_s=%.6f\n",
++                    g & 1u, g >> 1u, static_cast<unsigned long long>(n), n ? double(gens) / double(n) : 0.0, sec);
++            }
+             double grid24 = 0, extract24 = 0, bb = 0, pat = 0, drain = 0;
+             for (const auto& w : workers) {
+                 grid24 += w->trace_grid24; extract24 += w->trace_extract24;
