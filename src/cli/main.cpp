@@ -26,6 +26,7 @@
 #include "golx/core/bit_sim.hpp"
 #include "golx/cuda/soup_cuda.hpp"
 #include "golx/engines/gun_engine.hpp"
+#include "../engines/gun_cli_context.hpp"
 #include "golx/engines/react_engine.hpp"
 #include "golx/engines/ship_engine.hpp"
 #include "golx/engines/soup_engine.hpp"
@@ -1172,17 +1173,29 @@ int cmd_gun(int argc, char** argv) {
         cfg.catalysts_rle = read_file_or_stdin(catalysts_path);
     }
 
-    if (explicit_backend_gpu && !cuda::is_cuda_available()) {
-        std::cerr << "[golx] note: CUDA unavailable, falling back to CPU\n";
-    }
-
-    const RuleSpec rule = parse_rule(rule_str);
+    // On the original route this preflight serves only to print the
+    // explicit-GPU fallback warning. It must NOT initialize CUDA before
+    // the timer in the opt-in serial route: its cost is fully charged.
+    const bool maybe_serial=detail::gun_cli_queue_requested(cfg,desktop::enabled.load());
+    const auto preflight=[&]{
+        if(explicit_backend_gpu && !cuda::is_cuda_available())detail::warn_gun_cuda_fallback();
+    };
+    if(!maybe_serial)preflight();
+    const auto checked=[&](auto make){
+        try{return make();}
+        catch(...){if(maybe_serial)preflight();throw;}
+    };
+    const RuleSpec rule=checked([&]{return parse_rule(rule_str);});
     desktop::send_rule(rule);
-    const CompiledRule compiled(rule);
+    const CompiledRule compiled=checked([&]{return CompiledRule(rule);});
+    const bool serial=maybe_serial && detail::gun_cli_serial_screen(compiled);
+    if(maybe_serial && !serial)preflight();
     if (desktop::enabled.load(std::memory_order_relaxed)) {
         desktop::serialize<GunRecord> = serialize_gun_record_json;
     }
-    const GunResult res = run_gun_search(cfg, rule, compiled);
+    const GunResult res=serial
+        ? detail::run_standalone_serial_queue(cfg,rule,compiled,explicit_backend_gpu)
+        : run_gun_search(cfg,rule,compiled);
 
     const char* mode_name = (res.mode == GunMode::Reaction) ? "reaction" : "soup";
     std::cout << "[golx gun] rule=" << res.rule

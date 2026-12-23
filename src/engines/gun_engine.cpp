@@ -2,6 +2,7 @@
 #include "gun_compact_motion.hpp"
 #include "gun_flight.hpp"
 #include "gun_adaptive_rows.hpp"
+#include "gun_cli_context.hpp"
 #include "golx/engines/gun_engine.hpp"
 
 #include <algorithm>
@@ -2034,9 +2035,9 @@ bool verify_gun_pattern(const Pattern2D& pat,
                                    expected_period, max_period, false);
 }
 
-GunResult run_gun_search(const GunConfig& cfg,
-                         const RuleSpec& rule,
-                         const CompiledRule& compiled) {
+static GunResult run_gun_search_impl(const GunConfig& cfg,
+                         const RuleSpec& rule,const CompiledRule& compiled,
+                         bool standalone_serial,bool warn_if_unavailable) {
     if (rule.lut[0] != 0) {
         throw std::invalid_argument("gun_engine does not support B0 rules (lut[0] == 1)");
     }
@@ -2066,7 +2067,12 @@ GunResult run_gun_search(const GunConfig& cfg,
     result.backend = "cpu";
 
     const int nthreads = std::max(1, cfg.threads);
+    // The unchanged engine clock above includes installing the queue setting,
+    // first cudaGetDeviceCount (driver initialization), primary context
+    // creation, allocations, kernels, copies and native verification.
+    detail::GunCliQueueScope queue_scope(standalone_serial);
     const bool try_gpu = (cfg.use_gpu && cuda::is_cuda_available());
+    if(standalone_serial && warn_if_unavailable && !try_gpu)detail::warn_gun_cuda_fallback();
     cuda::GpuRulePlan gpu_plan{};
     cuda::GpuShipPeelTable gpu_ship_table{};
     if (try_gpu) {
@@ -2136,9 +2142,12 @@ GunResult run_gun_search(const GunConfig& cfg,
             for (int t = 1; t < nthreads; ++t) threads.emplace_back(work, t);
             work(0);
         };
+        // The standalone initialization policy interrogates this same actual
+        // scheduling gate before selecting a single device work queue.
+        const bool parallel_device_paths=detail::supports_parallel_gun_device_paths(compiled);
         const bool use_fixed_batch=try_gpu && cfg.max_time_sec<=0 &&
             !desktop::enabled.load(std::memory_order_relaxed) &&
-            gpu_plan.tier==cuda::GpuRuleTier::B3S23Fast &&
+            parallel_device_paths &&
             [] { const char* e=std::getenv("GOLX_GPU_FIXED_PROBE");return e && std::string_view(e)=="1"; }();
         const bool use_wide=use_fixed_batch && [] {const char* e=std::getenv("GOLX_GPU_FIXED_WIDE");return e&&std::string_view(e)=="1";}();
         const bool use_wide_absence=use_wide && [] {
@@ -2271,7 +2280,7 @@ GunResult run_gun_search(const GunConfig& cfg,
         if (gpu) {
             const bool overlap = can_split && nthreads > 1 && count >= 16384 &&
                 cfg.max_time_sec <= 0 && !desktop::enabled.load(std::memory_order_relaxed) &&
-                gpu_plan.tier == cuda::GpuRuleTier::B3S23Fast;
+                parallel_device_paths;
             // Balance the parts instead of leaving a tiny launch at the
             // end. Larger batches have enough work for three launches.
             const size_t parts = !overlap ? 1 : (count <= 24576 ? 2 : 3);
@@ -2447,6 +2456,7 @@ GunResult run_gun_search(const GunConfig& cfg,
         all_verified.resize(cfg.max_solutions);
     }
 
+    queue_scope.restore();  // charge cleanup as well
     const auto t_end = std::chrono::steady_clock::now();
     result.elapsed_sec = std::chrono::duration<double>(t_end - t_start).count();
     result.candidates_per_sec = (result.elapsed_sec > 0.0)
@@ -2457,6 +2467,15 @@ GunResult run_gun_search(const GunConfig& cfg,
     result.records = std::move(all_verified);
     desktop::report("search", true);
     return result;
+}
+
+GunResult run_gun_search(const GunConfig& cfg,const RuleSpec& rule,const CompiledRule& compiled) {
+    return run_gun_search_impl(cfg,rule,compiled,false,false);
+}
+
+GunResult detail::run_standalone_serial_queue(const GunConfig& cfg,const RuleSpec& rule,
+                                               const CompiledRule& compiled,bool explicit_gpu) {
+    return run_gun_search_impl(cfg,rule,compiled,true,explicit_gpu);
 }
 
 }  // namespace golx
