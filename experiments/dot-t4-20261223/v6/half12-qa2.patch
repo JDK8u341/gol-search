@@ -1,0 +1,121 @@
+diff --git a/tests/resident24_batch/check_half12.py b/tests/resident24_batch/check_half12.py
+--- a/tests/resident24_batch/check_half12.py
++++ b/tests/resident24_batch/check_half12.py
+@@ -23,13 +23,25 @@
+ syn=(orig/'test_resident.cu').read_text().replace('#include "resident_wave.cu"','#include "h12oracle.cuh"').replace('r24::Work*w', 'r24::H12Work*w')
+ (src/'test_resident.cu').write_text(syn)
+ device=(orig/'device_wave_compare.cu').read_text().replace('#include "resident_wave.cu"', '#include "h12oracle.cuh"').replace('r24::Work*work', 'r24::H12Work*work').replace('sizeof(r24::Work)', 'sizeof(r24::H12Work)')
+-device=device.replace('int* done=nullptr;', 'int* done=nullptr,*bounds=nullptr;r24::H12Stats*stat=nullptr;')
+-device=device.replace('~Bench(){cudaFree(dev);','''~Bench(){if(stat){r24::H12Stats ss{};if(cudaMemcpy(&ss,stat,sizeof(ss),cudaMemcpyDeviceToHost)!=cudaSuccess||!ss.fast_waves||!ss.first_cells||!ss.second_cells){std::fprintf(stderr,"missing positive H12 differential coverage\\n");std::abort();}std::fprintf(stderr,"GOLX_H12_ORACLE seeded=%llu fast_prefix_waves=%llu safety=%llu first_cells=%llu second_cells=%llu\\n",ss.native_waves,ss.fast_waves,ss.safety_waves,ss.first_cells,ss.second_cells);}cudaFree(stat);cudaFree(bounds);cudaFree(dev);''')
++device=device.replace('int* done=nullptr;', 'int* done=nullptr,*bounds=nullptr;r24::H12Stats*stat=nullptr;r24::H12Stats last{};unsigned snapshots=0;unsigned long long actual_prefix_waves=0;')
++# CUDA runtime teardown order is not a valid place to prove nonzero work.
++# Flush the physical counters immediately after the last successful native batch.
++driver=src/'check_actual_gpu.py';ds=driver.read_text();marker='~WorkerContext(){flush_wave_oracle();std::fprintf'
++assert ds.count(marker)==1;driver.write_text(ds.replace(marker,'~WorkerContext(){flush_wave_oracle();if(gpu_matches)compare_wave_batch(nullptr,nullptr,-77,nullptr);std::fprintf'))
++device=device.replace('~Bench(){cudaFree(dev);', '~Bench(){cudaFree(stat);cudaFree(bounds);cudaFree(dev);')
++finish=r'''if(n==-77){
++    const r24::H12Stats&ss=b.last;
++    std::fprintf(stderr,"GOLX_H12_ORACLE seeded=%llu fast_prefix_waves=%llu safety=%llu first_cells=%llu second_cells=%llu live_snapshots=%u bound_prefix_waves=%llu\n",ss.native_waves,ss.fast_waves,ss.safety_waves,ss.first_cells,ss.second_cells,b.snapshots,b.actual_prefix_waves);
++    if(!b.snapshots||ss.native_waves+ss.fast_waves+ss.safety_waves!=b.actual_prefix_waves||!ss.native_waves||!ss.fast_waves||!ss.first_cells||!ss.second_cells)std::abort();return 0;
++    }'''
++device=device.replace('if(n<1||n>16)return -1;',finish+'\n    if(n<1||n>16)return -1;')
+ device=device.replace('check(cudaMalloc(&b.dev,16*sizeof(R)),"states");','''check(cudaMalloc(&b.bounds,16*sizeof(int)),"bounds");check(cudaMalloc(&b.stat,sizeof(r24::H12Stats)),"positive counters");check(cudaMemset(b.stat,0,sizeof(r24::H12Stats)),"counter init");check(cudaMalloc(&b.dev,16*sizeof(R)),"states");''')
+ device=device.replace('check(cudaMemcpy(b.dev,inputs,n*sizeof(R),cudaMemcpyHostToDevice),"H2D");', '''int lens[16];int start=0;
+     for(int i=0;i<n;i++){if(i){const auto&a=expected[i-1];const auto&g=inputs[i];if(a.nt!=g.nt||a.na!=g.na||a.live!=g.live||a.last_odd!=g.last_odd||a.last_b4!=g.last_b4||std::memcmp(a.t,g.t,g.nt*sizeof(r24::Tile))||std::memcmp(a.active,g.active,g.na*2))start=i;}lens[i]=i-start+1;b.host[i]=inputs[start];}
+     check(cudaMemcpy(b.bounds,lens,n*sizeof(int),cudaMemcpyHostToDevice),"prefix input");check(cudaMemcpy(b.dev,b.host.data(),n*sizeof(R),cudaMemcpyHostToDevice),"H2D");''')
+ device=device.replace('b.work,n,1,b.done);','b.work,n,1,b.done,b.bounds,b.stat);').replace('counts[i]!=1','counts[i]!=lens[i]')
++read='check(cudaMemcpy(counts,b.done,n*sizeof(int),cudaMemcpyDeviceToHost),"rounds read");'
++assert device.count(read)==1;device=device.replace(read,read+'''check(cudaMemcpy(&b.last,b.stat,sizeof(b.last),cudaMemcpyDeviceToHost),"positive live counters");++b.snapshots;for(int j=0;j<n;j++)b.actual_prefix_waves+=counts[j];''')
+ device=device.replace('if(g.overflow){++*capacity;continue;}', 'if(g.overflow){++*capacity;fail(-1,"unexpected overflow within admitted prefix");}')
+ (src/'device_wave_compare.cu').write_text(device)
+ kit=Path(shutil.which(nvcc)or nvcc).resolve().parent.parent;ld=['-L'+str(p) for p in (kit/'lib64',kit/'lib',kit/'targets/x86_64-linux/lib') if p.exists()]
+diff --git a/tests/resident24_batch/check_half12_gates.py b/tests/resident24_batch/check_half12_gates.py
+--- a/tests/resident24_batch/check_half12_gates.py
++++ b/tests/resident24_batch/check_half12_gates.py
+@@ -9,6 +9,17 @@
+ out.mkdir(parents=True,exist_ok=True);rdir=cand/'src/cuda/resident24';rref=ref/'tests/resident24_batch'
+ raw=inp.read_bytes();data=out/'handoff.bin';data.write_bytes(gzip.decompress(raw) if raw[:2]==b'\x1f\x8b' else raw)
+ s=(rdir/'pool24.cu').read_text();s=s[:s.index('extern "C" void* r24_pool_new(int n)')]+'\n#include "h12_gate_audit.hpp"\n'
++# Per-slot transaction-local stats and *last completed wave* tags, only in this
++# unscored copy. Keep the production executable and source tree unmodified.
++def one(text,old,new):
++ assert text.count(old)==1, old
++ return text.replace(old,new)
++inc=out/'test-only-includes';inc.mkdir(exist_ok=True);hp=(rdir/'half12_frontier.cuh').read_text()
++hp=one(hp,'fast_waves,safety_waves,first_cells,second_cells;','fast_waves,safety_waves,first_cells,second_cells,last_kind,last_first,last_second;')
++hp=one(hp,'if(stats){if(plain){if(h.cold)', 'if(stats){stats->last_kind=plain?1:2;stats->last_first=plain?0:n1;stats->last_second=plain?0:n2;if(plain){if(h.cold)')
++(inc/'half12_frontier.cuh').write_text(hp)
++s=one(s,'w[slot],filtered,stats);','w[slot],filtered,stats?stats+slot:nullptr);')
++s=one(s,'dev(&hs,1)&&ck(cudaMemsetAsync(hs,0,sizeof(H12Stats),stream))','dev(&hs,slots)&&ck(cudaMemsetAsync(hs,0,sizeof(H12Stats)*slots,stream))')
+ (out/'shadow.cu').write_text(s);shutil.copyfile(here/'h12_gate_audit.hpp',out/'h12_gate_audit.hpp')
+ s='extern "C" void h12gatefixtures();\n'+(rref/'replay.cpp').read_text().replace('using namespace golx;\n    if(argc<2)','using namespace golx;\n    if(argc==2&&!std::strcmp(argv[1],"--fixtures")){h12gatefixtures();return 0;}\n    if(argc<2)')
+ assert 'if(argc==2' in s;(out/'replay.cpp').write_text(s)
+@@ -16,7 +27,7 @@
+ link=[z for z in shlex.split((b/'CMakeFiles/golx.dir/link.txt').read_text()) if not z.startswith('-Wl,--dependency-file=')]
+ for src,dst in [(ref/'src/engines/soup_engine.cpp',out/'host.o'),(out/'replay.cpp',out/'loader.o')]:
+  subprocess.run([link[0],*cfg,'-DGOLX_HAS_CUDA=1','-DGOLX_HAS_RESIDENT24=1','-I'+str(ref/'src/engines'),'-c',src,'-o',dst],cwd=b,check=True)
+-subprocess.run([nvcc,'-std=c++17','-arch=sm_75','-O3','-I'+str(rdir),'-c',out/'shadow.cu','-o',out/'shadow.o'],check=True)
++subprocess.run([nvcc,'-std=c++17','-arch=sm_75','-O3','-I'+str(inc),'-I'+str(rdir),'-c',out/'shadow.cu','-o',out/'shadow.o'],check=True)
+ i=next(i for i,v in enumerate(link) if 'src/cli/main.cpp.o' in v);link[i:i+1]=[str(out/n) for n in ('loader.o','host.o','shadow.o')];exe=out/'armed';link[link.index('-o')+1]=str(exe)
+ if not any('cudart' in a for a in link):
+  kit=Path(shutil.which(nvcc) or nvcc).resolve().parent.parent;link+=['-L'+str(p) for p in (kit/'lib',kit/'lib64',kit/'targets/x86_64-linux/lib') if p.is_dir()]+['-lcudart','-pthread','-ldl']
+@@ -34,16 +45,18 @@
+ f=run('fixtures',['--fixtures']);assert 'H12_GATE_FIXTURES ten cases' in f.stderr
+ cmd=[str(data),'1']
+ base=run('avx',cmd,{'GOLX_GPU_RESIDENT24':'0'})
+-for name,extra in [('clean',{}),('refused',{'GOLX_MOCK_TILE_LIMIT':'50'}),('lost',{'GOLX_TEST_LOST_DEVICE_REPLY':'3','GOLX_GPU_RESIDENT24_ASSIST':'1'})]:
++for name,extra in [('clean',{}),('refused',{'GOLX_MOCK_TILE_LIMIT':'50'}),('lost',{'GOLX_TEST_LOST_DEVICE_REPLY':'1','GOLX_GPU_RESIDENT24_ASSIST':'1'}),('lost_after_accept',{'GOLX_TEST_LOST_DEVICE_REPLY':'3'})]:
+  r=run(name,cmd,{'GOLX_GPU_RESIDENT24':'32',**extra})
+  assert r.stdout==base.stdout,f'{name} native census or sample ids differ'
+  counts=re.findall(r'H12_ARMED groups=(\d+) jobs=(\d+) waves=(\d+) armed=(\d+) with_input_tracks=(\d+) two_phase_appends=(\d+) first_early=(\d+) why=([0-9,]+) lost_groups=(\d+) injected_refusals=(\d+)',r.stderr);assert counts,f'{name} no transaction coverage'
+  total=lambda k:sum(int(c[k]) for c in counts)
+  assert total(1)>0 and total(3)>0 and total(4)>0 and total(6)>0,'missing real armed/track/first-event coverage'
+  assert 'fallback:' not in r.stderr and 'H12 gate mismatch' not in r.stderr
+- pos=re.findall(r'GOLX_R24_HALF12 native=(\d+) exact=(\d+) safety=(\d+) first_cells=(\d+) second_cells=(\d+)',r.stderr)
+- assert pos and all(sum(int(z[i]) for z in pos)>0 for i in (0,1,3,4)), 'no real CUDA two-half coverage'
++ pos=re.findall(r'H12_GATE_PATH native=(\d+) exact=(\d+) safety=(\d+) first_cells=(\d+) second_cells=(\d+) fast_jobs=(\d+) early_jobs_with_fast_math=(\d+) first_event_on_positive_fast_last_wave=(\d+)',r.stderr)
++ assert pos and all(sum(int(z[i]) for z in pos)>0 for i in (0,1,3,4,5)), 'no per-transaction both-half CUDA work'
++ if name=='clean':assert all(sum(int(z[i]) for z in pos)>0 for i in (6,7)), 'no hardware first event whose own final wave used both fast halves'
+  if name=='clean':assert total(5)>0, 'no originally armed two-phase device peel exercised'
+  if name=='refused':assert total(9)>0 and 'R24_DEVICE_CAP refused=' in r.stderr
+- if name=='lost':assert total(8)>0 and 'R24_DEVICE_LOST acquired=' in r.stderr
++ if name.startswith('lost'):assert total(8)>0 and 'R24_DEVICE_LOST acquired=' in r.stderr
++ if name=='lost_after_accept':assert total(0)>=3, 'no accepted predecessor before lost reply'
+ print('Passed independent native first-event/phase/history/tracks and failed-reply rollback checks; not a benchmark.')
+diff --git a/tests/resident24_batch/h12_gate_audit.hpp b/tests/resident24_batch/h12_gate_audit.hpp
+--- a/tests/resident24_batch/h12_gate_audit.hpp
++++ b/tests/resident24_batch/h12_gate_audit.hpp
+@@ -35,21 +35,29 @@
+  for(int i=0;i<out.ntracks;i++)if(!same_track(out.tracks[i],z.tr[i]))die("original track changed",j,z,out,origin);
+ }
+ #ifndef H12_HOST_ONLY
+-struct Pair {Pool old,h12;std::vector<Saved> buf;std::vector<BatchArg> args;std::unique_ptr<Update[]> sc;Sum sum{};
+- Pair(int n):old(n),h12(n),buf(n),args(n),sc(new Update[C24]){old.half12=false;h12.half12=true;}
++struct Pair {Pool old,h12;std::vector<Saved> buf;std::vector<BatchArg> args;std::unique_ptr<Update[]> sc;Sum sum{};std::vector<H12Stats> work;H12Stats total{};
++ unsigned long long positive_jobs=0,positive_early_job=0,positive_lastgate=0,phase_odd=0,reason[7]{};
++ Pair(int n):old(n),h12(n),buf(n),args(n),sc(new Update[C24]),work(n){old.half12=false;h12.half12=true;}
+  bool init(){return old.init()&&h12.init();}
+  bool run(BatchArg*a,int n,int bound,R24NativeProgress fn=nullptr,void*cookie=nullptr,bool faults=true){
+   for(int j=0;j<n;j++){auto&v=buf[j];auto&b=args[j];start(v.input,a[j]);native(v.want,a[j],bound,sc.get());copy_state(v.alt,*a[j].state);v.alt_ctl=*a[j].ctl;b=a[j];b.ctl=&v.alt_ctl;b.state=&v.alt;b.appended=v.alt_out.data();}
++  if(!h12.hs||cudaMemsetAsync(h12.hs,0,h12.slots*sizeof(H12Stats),h12.stream)!=cudaSuccess)std::abort();
+   if(!old.run(args.data(),n,bound)||!h12.run(a,n,bound,fn,cookie)){std::fprintf(stderr,"H12 paired physical transport failure\n");std::abort();}
++  if(cudaMemcpy(work.data(),h12.hs,work.size()*sizeof(H12Stats),cudaMemcpyDeviceToHost)!=cudaSuccess)std::abort();
+   ++sum.groups;
+   for(int j=0;j<n;j++){auto&v=buf[j];int at=v.input.c.at;match(v.want,args[j],j,at,"V5 vs portable");match(v.want,a[j],j,at,"HALF12 vs portable");
+-    auto&x=a[j];++sum.jobs;sum.waves+=x.rounds;sum.armed+=v.input.c.force!=INT_MAX||v.input.c.check!=INT_MAX||v.input.c.peel_enabled||v.input.n;sum.tracked+=v.input.n!=0;sum.appended+=x.added;++sum.why[int(x.why)];sum.early+=x.why!=Gate::run&&x.why!=Gate::capacity&&x.rounds>0&&x.rounds<bound;}
++    auto&x=a[j];++sum.jobs;sum.waves+=x.rounds;sum.armed+=v.input.c.force!=INT_MAX||v.input.c.check!=INT_MAX||v.input.c.peel_enabled||v.input.n;sum.tracked+=v.input.n!=0;sum.appended+=x.added;++sum.why[int(x.why)];const bool first=x.why!=Gate::run&&x.why!=Gate::capacity&&x.rounds>0&&x.rounds<bound;sum.early+=first;
++    const auto&st=work[x.slot];total.native_waves+=st.native_waves;total.fast_waves+=st.fast_waves;total.safety_waves+=st.safety_waves;total.first_cells+=st.first_cells;total.second_cells+=st.second_cells;
++    if(x.why!=Gate::capacity&&st.native_waves+st.fast_waves+st.safety_waves!=(unsigned long long)x.rounds)die("per-slot work not bound to transaction",j,v.want,x,at);
++    if(st.fast_waves&&st.first_cells&&st.second_cells){++positive_jobs;if(first&&x.post){++positive_early_job;
++      if(st.last_kind==2&&st.last_first&&st.last_second){++positive_lastgate;phase_odd+=x.state->last_odd;++reason[int(x.why)];}}}}
++
+   if(!faults)return true;
+   const char*l=std::getenv("GOLX_TEST_LOST_DEVICE_REPLY");if(l&&std::atoi(l)>0&&sum.groups%std::atoi(l)==0){++sum.lost;std::fprintf(stderr,"R24_DEVICE_LOST acquired=%d accepted_native=0\n",n);return false;}
+   const char*c=std::getenv("GOLX_MOCK_TILE_LIMIT");if(c){int lim=std::atoi(c),refused=0;for(int j=0;j<n;j++)if(a[j].state->nt>lim&&a[j].why!=Gate::capacity){++refused;a[j].why=Gate::capacity;}if(refused){sum.cap+=refused;std::fprintf(stderr,"R24_DEVICE_CAP refused=%d lim=%d\n",refused,lim);}}
+   return true;
+  }
+- ~Pair(){auto&s=sum;std::fprintf(stderr,"H12_ARMED groups=%llu jobs=%llu waves=%llu armed=%llu with_input_tracks=%llu two_phase_appends=%llu first_early=%llu why=%llu,%llu,%llu,%llu,%llu,%llu,%llu lost_groups=%llu injected_refusals=%llu\n",s.groups,s.jobs,s.waves,s.armed,s.tracked,s.appended,s.early,s.why[0],s.why[1],s.why[2],s.why[3],s.why[4],s.why[5],s.why[6],s.lost,s.cap);}
++ ~Pair(){auto&s=sum;std::fprintf(stderr,"H12_GATE_PATH native=%llu exact=%llu safety=%llu first_cells=%llu second_cells=%llu fast_jobs=%llu early_jobs_with_fast_math=%llu first_event_on_positive_fast_last_wave=%llu chosen_odd=%llu reasons=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",total.native_waves,total.fast_waves,total.safety_waves,total.first_cells,total.second_cells,positive_jobs,positive_early_job,positive_lastgate,phase_odd,reason[0],reason[1],reason[2],reason[3],reason[4],reason[5],reason[6]);std::fprintf(stderr,"H12_ARMED groups=%llu jobs=%llu waves=%llu armed=%llu with_input_tracks=%llu two_phase_appends=%llu first_early=%llu why=%llu,%llu,%llu,%llu,%llu,%llu,%llu lost_groups=%llu injected_refusals=%llu\n",s.groups,s.jobs,s.waves,s.armed,s.tracked,s.appended,s.early,s.why[0],s.why[1],s.why[2],s.why[3],s.why[4],s.why[5],s.why[6],s.lost,s.cap);}
+ };
+ #endif
+ static void dot(BatchState&g,int tile,int x,int y){auto&a=g.t[tile];auto v=u32(1)<<(x+4);if(!(a.row[y+4]&v)){a.row[y+4]|=v;a.rim|=rim(v,y+4);g.set_pop(tile,a.pop+1);}}
