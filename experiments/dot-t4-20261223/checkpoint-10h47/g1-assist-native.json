@@ -1,0 +1,72 @@
+{
+  "onchip_assist_diagnostics": "[golx soup] rule=B3/S23 sym=C1 seed=gpubench_b3s23_ backend=gpu soups=100000 threads=2 elapsed=2.2691s rate=44069.8 soups/s\n  stage_a_stabilized=30164 stage_b_promoted=69836 total_objects=1875364 unique_apgcodes=2825\n      639345  xs4_33\n      330939  xs6_696\n      254362  xp2_7\n      191854  xq4_153\n       94033  xs7_2596\n       89591  xs5_253\n       66247  xs6_356\n       55845  xp2_s01110szw222\n       23025  xp2_1110s\n       19713  xs4_252\nGOLX_R24_SPARE quanta=1400 iterations=22400 finished=73\nGOLX_R24_SPARE quanta=1576 iterations=25216 finished=66\nGOLX_R24_SPARE quanta=782 iterations=12504 finished=35\nGOLX_R24_SPARE quanta=1246 iterations=19934 finished=63\nGOLX_R24_SPARE quanta=1527 iterations=24432 finished=62\nGOLX_R24_SPARE quanta=282 iterations=4512 finished=7\nGOLX_R24_SPARE quanta=1513 iterations=24208 finished=78\nGOLX_R24_SPARE quanta=1338 iterations=21408 finished=75\nGOLX_R24_SPARE quanta=119 iterations=1904 finished=5\nGOLX_R24_SPARE quanta=1167 iterations=18666 finished=48\nGOLX_R24_SPARE quanta=1439 iterations=23024 finished=72\nGOLX_R24_SPARE quanta=142 iterations=2260 finished=6\nGOLX_R24_SPARE quanta=1307 iterations=20912 finished=80\nGOLX_R24_SPARE quanta=1814 iterations=29024 finished=72\nGOLX_R24_SPARE quanta=740 iterations=11828 finished=26\nGOLX_R24_SPARE quanta=1495 iterations=23920 finished=72\nGOLX_R24_SPARE quanta=1434 iterations=22938 finished=72\nGOLX_R24_SPARE quanta=118 iterations=1888 finished=6\nGOLX_R24_SPARE quanta=399 iterations=6384 finished=14\nGOLX_R24_SPARE quanta=280 iterations=4480 finished=12\nGOLX_R24_BATCH groups=105 jobs=4556 accepted_waves=267236 capacity=3 H2D=8509204 D2H=15891348 evolve_ms=717.095 driver_ms=871.688\nGOLX_R24_ASSIST GPU_wait_checks=10067 useful_quanta=10064\nGOLX_R24_BATCH groups=118 jobs=4426 accepted_waves=258595 capacity=1 H2D=8245264 D2H=15576084 evolve_ms=782.263 driver_ms=936.151\nGOLX_R24_ASSIST GPU_wait_checks=10057 useful_quanta=10054\n",
+  "onchip_assist_g1_full": {
+    "after": "/content/golx_t4_benchmark/r24-onchip-assist-native/golx-on",
+    "backend": "gpu",
+    "before": "/content/golx_t4_benchmark/r24-onchip-assist-native/golx-off",
+    "cases": {
+      "G1_soup_B3S23": {
+        "engine_s": {
+          "after": 2.192363,
+          "before": 2.446821,
+          "speedup": 1.1160656332915673
+        },
+        "trials": {
+          "after": [
+            {
+              "engine_s": 2.192363,
+              "wall_s": 2.3676950030003354
+            },
+            {
+              "engine_s": 2.116338,
+              "wall_s": 2.2859069630012527
+            },
+            {
+              "engine_s": 2.281216,
+              "wall_s": 2.4710167510002066
+            },
+            {
+              "engine_s": 2.13593,
+              "wall_s": 2.299799559999883
+            },
+            {
+              "engine_s": 3.159194,
+              "wall_s": 3.370271595998929
+            }
+          ],
+          "before": [
+            {
+              "engine_s": 2.515235,
+              "wall_s": 2.7203029209995293
+            },
+            {
+              "engine_s": 2.348032,
+              "wall_s": 2.5459765659998084
+            },
+            {
+              "engine_s": 3.715331,
+              "wall_s": 3.9437547300003644
+            },
+            {
+              "engine_s": 2.396742,
+              "wall_s": 2.597434612000143
+            },
+            {
+              "engine_s": 2.446821,
+              "wall_s": 2.656717818999823
+            }
+          ]
+        },
+        "wall_s": {
+          "after": 2.3676950030003354,
+          "before": 2.656717818999823,
+          "speedup": 1.1220692765044649
+        }
+      }
+    },
+    "quick": false,
+    "threads": 2,
+    "warmup": 1
+  },
+  "onchip_assist_oracle": "sample 0 level 0 fail 0 CPU replay 38 handoffs / 0.039104s / 4590 objects only (not benchmark)\nsample 0 level 32 fail 0 GOLX_R24_SPARE quanta=439 iterations=7024 finished=16\nGOLX_R24_BATCH groups=5 jobs=61 accepted_waves=3575 capacity=0 H2D=143852 D2H=238188 evolve_ms=52.055 driver_ms=54.438\nGOLX_R24_ASSIST GPU_wait_checks=440 useful_quanta=439\nCPU replay 38 handoffs / 0.364767s / 4590 objects only (not benchmark)\nsample 0 level 8 fail 0 GOLX_R24_BATCH groups=5 jobs=40 accepted_waves=1860 capacity=0 H2D=167384 D2H=155140 evolve_ms=40.347 driver_ms=42.256\nCPU replay 38 handoffs / 0.281683s / 4590 objects only (not benchmark)\nsample 0 level 32 fail lost3 R24_DEVICE_LOST acquired=10 accepted_native=0\nGOLX_R24_SPARE quanta=476 iterations=7609 finished=17\nGOLX_R24_BATCH groups=3 jobs=42 accepted_waves=2200 capacity=0 H2D=121380 D2H=162852 evolve_ms=33.523 driver_ms=35.500\nGOLX_R24_ASSIST GPU_wait_checks=477 useful_quanta=476\nCPU replay 38 handoffs / 0.253959s / 4590 objects only (not benchmark)\nsample 0 level 32 fail cap50 R24_DEVICE_CAP refused=6 lim=50\nR24_DEVICE_CAP refused=6 lim=50\nGOLX_R24_SPARE quanta=260 iterations=4160 finished=9\nGOLX_R24_BATCH groups=2 jobs=34 accepted_waves=1737 capacity=0 H2D=142624 D2H=126292 evolve_ms=17.829 driver_ms=19.315\nGOLX_R24_ASSIST GPU_wait_checks=260 useful_quanta=260\nCPU replay 38 handoffs / 0.252752s / 4590 objects only (not benchmark)\nsample 1 level 0 fail 0 CPU replay 38 handoffs / 0.066846s / 4590 objects only (not benchmark)\nsample 1 level 32 fail 0 GOLX_R24_SPARE quanta=400 iterations=6400 finished=15\nGOLX_R24_BATCH groups=5 jobs=64 accepted_waves=3744 capacity=0 H2D=170980 D2H=254920 evolve_ms=41.508 driver_ms=44.736\nGOLX_R24_ASSIST GPU_wait_checks=400 useful_quanta=400\nCPU replay 38 handoffs / 0.277673s / 4590 objects only (not benchmark)\nsample 1 level 8 fail 0 GOLX_R24_BATCH groups=5 jobs=40 accepted_waves=1860 capacity=0 H2D=167384 D2H=155140 evolve_ms=33.739 driver_ms=35.965\nCPU replay 38 handoffs / 0.285402s / 4590 objects only (not benchmark)\nsample 1 level 32 fail lost3 R24_DEVICE_LOST acquired=11 accepted_native=0\nGOLX_R24_SPARE quanta=439 iterations=7024 finished=16\nGOLX_R24_BATCH groups=3 jobs=44 accepted_waves=2280 capacity=0 H2D=123832 D2H=175492 evolve_ms=28.882 driver_ms=30.756\nGOLX_R24_ASSIST GPU_wait_checks=440 useful_quanta=439\nCPU replay 38 handoffs / 0.264333s / 4590 objects only (not benchmark)\nsample 1 level 32 fail cap50 R24_DEVICE_CAP refused=6 lim=50\nR24_DEVICE_CAP refused=6 lim=50\nGOLX_R24_SPARE quanta=245 iterations=3920 finished=9\nGOLX_R24_BATCH groups=2 jobs=34 accepted_waves=1841 capacity=0 H2D=142076 D2H=126632 evolve_ms=17.077 driver_ms=18.633\nGOLX_R24_ASSIST GPU_wait_checks=245 useful_quanta=245\nCPU replay 38 handoffs / 0.250723s / 4590 objects only (not benchmark)\n"
+}
