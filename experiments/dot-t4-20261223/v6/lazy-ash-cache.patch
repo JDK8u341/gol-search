@@ -1,0 +1,462 @@
+diff --git a/docs/lazy-ash-storage.md b/docs/lazy-ash-storage.md
+new file mode 100644
+--- /dev/null
++++ b/docs/lazy-ash-storage.md
+@@ -0,0 +1,23 @@
++# On-touch ash cache storage
++
++`GOLX_GPU_SOUP_LAZY_ASH=1` opts into a host storage change for soup searches
++requested with `--gpu`. The default cache and CPU-only requests remain eager.
++This is independent of the rule, stage, seed and GPU kernel selection.
++
++Each worker still owns exactly the original number of fixed two-way buckets.
++The same hashes, collision checks, victim stamps, preseed and APG encoders run
++in the same order. The directory uses one 32-bit index per logical slot; it
++constructs the slot (including its string) only on first insertion. Growable,
++address-stable blocks preserve references through insertion. Eviction rewrites
++the same string; clearing empties that string without destroying it. Directory
++entries are published only after construction succeeds. A cache whose logical
++size cannot be represented in the directory keeps eager storage.
++
++This trades less construction and lower memory use on sparse workloads for an
++extra indexed load on lookup and possible overhead at high occupancy. There is
++no persistent state, prewarm or change to engine timing. Assess benefit using
++cold full searches and verify their outputs, not constructor time alone.
++
++The independently linked `test_ash_slot_storage` covers all logical eviction
++slots, reference lifetime through insertion/eviction/clear, normal/deferred APG
++classification, deep copy/move, and allocation failure and recovery.
+diff --git a/include/golx/core/apgcode.hpp b/include/golx/core/apgcode.hpp
+--- a/include/golx/core/apgcode.hpp
++++ b/include/golx/core/apgcode.hpp
+@@ -2,6 +2,9 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <deque>
++#include <limits>
++#include <memory>
+ #include <optional>
+ #include <string>
+ #include <string_view>
+@@ -39,7 +42,11 @@
+ // -----------------------------------------------------------------------------
+ class FastAshCache {
+ public:
++    enum class Storage { Eager, OnTouch };
+     explicit FastAshCache(size_t num_buckets_pow2 = 32768);
++    FastAshCache(size_t num_buckets_pow2, Storage storage);
++    size_t materialized_slots() const noexcept { return slots_.materialized(); }
++    size_t logical_slots() const noexcept { return slots_.logical(); }
+ 
+     // Computes canonical 64-bit hash of `pat` over symmetries allowed by `sym`.
+     static uint64_t canonical_hash(const Pattern2D& pat, const RuleSymmetry& sym);
+@@ -83,7 +90,72 @@
+         std::string apgcode;
+     };
+ 
+-    std::vector<Entry> slots_;  // 2 * num_buckets slots (2-way set associative)
++    // Map each fixed logical replacement slot to an address-stable Entry.
++    // End insertion into a deque preserves all existing object references.
++    struct SlotStore {
++        struct Directory {
++            std::vector<std::uint32_t> index;
++            std::deque<Entry> entries;
++            explicit Directory(size_t n) : index(n, 0) {}
++        };
++        std::vector<Entry> dense;
++        std::unique_ptr<Directory> sparse;
++
++        SlotStore() = default;
++        SlotStore(const SlotStore& o)
++            : dense(o.dense), sparse(o.sparse ? std::make_unique<Directory>(*o.sparse) : nullptr) {}
++        SlotStore& operator=(const SlotStore& o) {
++            if (this != &o) {
++                // Never install a directory if copying its entries failed.
++                SlotStore copy(o);
++                dense.swap(copy.dense);
++                sparse.swap(copy.sparse);
++            }
++            return *this;
++        }
++        SlotStore(SlotStore&&) noexcept = default;
++        SlotStore& operator=(SlotStore&&) noexcept = default;
++
++        void initialize(size_t n, Storage mode) {
++            if (mode == Storage::OnTouch && n <= std::numeric_limits<std::uint32_t>::max())
++                sparse = std::make_unique<Directory>(n);
++            else
++                dense.resize(n);
++        }
++        size_t logical() const noexcept { return sparse ? sparse->index.size() : dense.size(); }
++        size_t materialized() const noexcept { return sparse ? sparse->entries.size() : dense.size(); }
++        const Entry* probe(size_t i) const noexcept {
++            if (!sparse) return &dense[i];
++            auto index = sparse->index[i];
++            return index ? &sparse->entries[index - 1] : nullptr;
++        }
++        Entry* probe(size_t i) noexcept {
++            return const_cast<Entry*>(static_cast<const SlotStore*>(this)->probe(i));
++        }
++        Entry& ensure(size_t i) {
++            if (!sparse) return dense[i];
++            auto& s = *sparse;
++            auto& index = s.index[i];
++            if (!index) {
++                // On allocation failure the directory and all old references
++                // remain valid. Zero is reserved for never-materialized slots.
++                s.entries.emplace_back();
++                index = static_cast<std::uint32_t>(s.entries.size());
++            }
++            return s.entries[index - 1];
++        }
++        void clear_values() {
++            auto clear = [](auto& entries) {
++                for (auto& e : entries) {
++                    e.occupied = false;
++                    e.apgcode.clear();
++                }
++            };
++            if (sparse) clear(sparse->entries);
++            else clear(dense);
++        }
++    };
++    SlotStore slots_;  // unchanged 2-way logical capacity and victim identity
+     size_t bucket_mask_ = 0;
+     uint32_t clock_ = 1;
+     size_t hits_ = 0;
+diff --git a/src/core/apgcode.cpp b/src/core/apgcode.cpp
+--- a/src/core/apgcode.cpp
++++ b/src/core/apgcode.cpp
+@@ -6,6 +6,7 @@
+ #include <bit>
+ #include <cstring>
+ #include <limits>
++#include <stdexcept>
+ 
+ #include "golx/core/bit_sim.hpp"
+ 
+@@ -654,10 +655,16 @@
+ // FastAshCache
+ // =============================================================================
+ 
+-FastAshCache::FastAshCache(size_t num_buckets_pow2) {
++FastAshCache::FastAshCache(size_t n) : FastAshCache(n, Storage::Eager) {}
++
++FastAshCache::FastAshCache(size_t num_buckets_pow2, Storage storage) {
+     size_t cap = 1024;
+-    while (cap < num_buckets_pow2) cap <<= 1;
+-    slots_.resize(cap * 2);
++    while (cap < num_buckets_pow2) {
++        if (cap > std::numeric_limits<size_t>::max() / 2) throw std::length_error("ash cache too large");
++        cap <<= 1;
++    }
++    if (cap > std::numeric_limits<size_t>::max() / 2) throw std::length_error("ash cache too large");
++    slots_.initialize(cap * 2, storage);
+     bucket_mask_ = cap - 1;
+ }
+ 
+@@ -669,10 +676,7 @@
+ }
+ 
+ void FastAshCache::clear() {
+-    for (auto& e : slots_) {
+-        e.occupied = false;
+-        e.apgcode.clear();
+-    }
++    slots_.clear_values();
+     clock_ = 1;
+     hits_ = 0;
+     misses_ = 0;
+@@ -681,9 +685,9 @@
+ std::optional<std::string_view> FastAshCache::find(uint64_t canonical_h) const {
+     const size_t base = (static_cast<size_t>(canonical_h) & bucket_mask_) * 2;
+     for (size_t i = 0; i < 2; ++i) {
+-        const Entry& e = slots_[base + i];
+-        if (e.occupied && e.hash1 == canonical_h) {
+-            return std::string_view(e.apgcode);
++        const Entry* e = slots_.probe(base + i);
++        if (e && e->occupied && e->hash1 == canonical_h) {
++            return std::string_view(e->apgcode);
+         }
+     }
+     return std::nullopt;
+@@ -692,8 +696,9 @@
+ void FastAshCache::insert(uint64_t canonical_h, std::string apgcode) {
+     const size_t base = (static_cast<size_t>(canonical_h) & bucket_mask_) * 2;
+     for (size_t i = 0; i < 2; ++i) {
+-        Entry& e = slots_[base + i];
+-        if (!e.occupied || e.hash1 == canonical_h) {
++        Entry* previous = slots_.probe(base + i);
++        if (!previous || !previous->occupied || previous->hash1 == canonical_h) {
++            Entry& e = previous ? *previous : slots_.ensure(base + i);
+             e.hash1 = canonical_h;
+             e.hash2 = 0;
+             e.pop = 0;
+@@ -703,13 +708,15 @@
+             return;
+         }
+     }
+-    const size_t victim = (slots_[base].stamp <= slots_[base + 1].stamp) ? base : (base + 1);
+-    slots_[victim].hash1 = canonical_h;
+-    slots_[victim].hash2 = 0;
+-    slots_[victim].pop = 0;
+-    slots_[victim].stamp = clock_++;
+-    slots_[victim].occupied = true;
+-    slots_[victim].apgcode = std::move(apgcode);
++    Entry* first = slots_.probe(base);
++    Entry* second = slots_.probe(base + 1);
++    Entry& out = first->stamp <= second->stamp ? *first : *second;
++    out.hash1 = canonical_h;
++    out.hash2 = 0;
++    out.pop = 0;
++    out.stamp = clock_++;
++    out.occupied = true;
++    out.apgcode = std::move(apgcode);
+ }
+ 
+ const std::string& FastAshCache::get_or_encode(const Pattern2D& pat,
+@@ -732,11 +739,11 @@
+ 
+     const size_t base = (static_cast<size_t>(h1) & bucket_mask_) * 2;
+     for (size_t i = 0; i < 2; ++i) {
+-        Entry& e = slots_[base + i];
+-        if (e.occupied && e.hash1 == h1 && e.hash2 == h2 && e.pop == pop) {
+-            e.stamp = clock_++;
++        Entry* e = slots_.probe(base + i);
++        if (e && e->occupied && e->hash1 == h1 && e->hash2 == h2 && e->pop == pop) {
++            e->stamp = clock_++;
+             ++hits_;
+-            return e.apgcode;
++            return e->apgcode;
+         }
+     }
+ 
+@@ -746,16 +753,13 @@
+                           encode_apg_layout<false>(pat, *compiled, max_period);
+ 
+     size_t dst = base;
+-    if (slots_[base].occupied && !(slots_[base].hash1 == h1 && slots_[base].hash2 == h2)) {
+-        if (!slots_[base + 1].occupied ||
+-            (slots_[base + 1].hash1 == h1 && slots_[base + 1].hash2 == h2)) {
+-            dst = base + 1;
+-        } else {
+-            dst = (slots_[base].stamp <= slots_[base + 1].stamp) ? base : (base + 1);
+-        }
+-    }
+-
+-    Entry& out = slots_[dst];
++    const Entry* a = slots_.probe(base);
++    if (a && a->occupied && !(a->hash1 == h1 && a->hash2 == h2)) {
++        const Entry* b = slots_.probe(base + 1);
++        if (!b || !b->occupied || (b->hash1 == h1 && b->hash2 == h2)) dst = base + 1;
++        else dst = a->stamp <= b->stamp ? base : base + 1;
++    }
++    Entry& out = slots_.ensure(dst);
+     out.hash1 = h1;
+     out.hash2 = h2;
+     out.pop = pop;
+@@ -803,13 +807,15 @@
+                 uint32_t pop = 0;
+                 compute_canon_hashes(phase_pat, rule.sym, h1, h2, pop);
+                 const size_t base = (static_cast<size_t>(h1) & bucket_mask_) * 2;
+-                size_t dst = slots_[base].occupied ? (base + 1) : base;
+-                slots_[dst].hash1 = h1;
+-                slots_[dst].hash2 = h2;
+-                slots_[dst].pop = pop;
+-                slots_[dst].stamp = clock_++;
+-                slots_[dst].occupied = true;
+-                slots_[dst].apgcode = code;
++                const Entry* first = slots_.probe(base);
++                Entry& out = slots_.ensure(first && first->occupied ? base + 1 : base);
++                // A failed string allocation must not bind an old value to new keys.
++                out.apgcode = code;
++                out.hash1 = h1;
++                out.hash2 = h2;
++                out.pop = pop;
++                out.stamp = clock_++;
++                out.occupied = true;
+             }
+         }
+     }
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -3083,6 +3083,14 @@
+ // =============================================================================
+ // Per-Worker State & Zero-Allocation Bitboard Component Extraction
+ // =============================================================================
++
++static FastAshCache::Storage gpu_ash_slot_storage(bool gpu) {
++    if (gpu) {
++        const char* value = std::getenv("GOLX_GPU_SOUP_LAZY_ASH");
++        if (value && value[0] == '1') return FastAshCache::Storage::OnTouch;
++    }
++    return FastAshCache::Storage::Eager;
++}
+ 
+ struct WorkerContext {
+     const SoupConfig& cfg;
+@@ -3213,7 +3221,7 @@
+           use_tile24(false),
+ #endif
+           parsed_sym(parse_soup_sym(c.symmetry)),
+-          ash_cache(32768),
++          ash_cache(32768, gpu_ash_slot_storage(c.use_gpu)),
+           bb_cache(4096),
+           actual_samples(n_samples),
+           sample_local_counts(static_cast<size_t>(n_samples)) {
+diff --git a/tests/test_ash_slot_storage.cpp b/tests/test_ash_slot_storage.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test_ash_slot_storage.cpp
+@@ -0,0 +1,149 @@
++#include "golx/common/rle.hpp"
++#include "golx/core/apgcode.hpp"
++
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++#include <new>
++#include <random>
++#include <utility>
++
++using golx::FastAshCache;
++namespace {
++long allocations_before_failure = -1;
++void check(bool ok) {
++    if (!ok) {
++        std::fputs("ash slot invariant failed\n", stderr);
++        std::abort();
++    }
++}
++} // namespace
++
++// Allocator fault injection is confined to this one independently linked test.
++void* operator new(std::size_t n) {
++    if (allocations_before_failure == 0) throw std::bad_alloc();
++    if (allocations_before_failure > 0) --allocations_before_failure;
++    if (void* p = std::malloc(n ? n : 1)) return p;
++    throw std::bad_alloc();
++}
++void operator delete(void* p) noexcept { std::free(p); }
++void operator delete(void* p, std::size_t) noexcept { std::free(p); }
++
++int main() {
++    using Mode = FastAshCache::Storage;
++    constexpr std::size_t n = 32768;
++    FastAshCache eager(n, Mode::Eager), lazy(n, Mode::OnTouch);
++    check(eager.logical_slots() == 2*n && lazy.logical_slots() == 2*n);
++    check(eager.materialized_slots() == 2*n && lazy.materialized_slots() == 0);
++    const auto spec = golx::parse_rule("B3/S2-i34q");
++    golx::CompiledRule rule(spec);
++    const auto block = golx::parse_rle("2o$2o!");
++    const auto key = FastAshCache::canonical_hash(block, spec.sym);
++    const auto& er = eager.get_or_encode(block, spec, &rule, 32);
++    const auto& lr = lazy.get_or_encode(block, spec, &rule, 32);
++    check(er == lr && !lr.empty());
++
++    for (std::uint64_t k = 0; k < 4096; ++k) {
++        if ((k & (n - 1)) == (key & (n - 1))) continue;
++        eager.insert(k, "q");
++        lazy.insert(k, "q");
++    }
++    check(&lr == &lazy.get_or_encode(block, spec, &rule, 32));
++    check(&er == &eager.get_or_encode(block, spec, &rule, 32));
++    check(er == lr);
++
++    // An unsuccessful new slot must leave the index unpublished.
++    bool refused = false;
++    for (std::uint64_t k = 4096; k < 16000 && !refused; ++k) {
++        if ((k & (n - 1)) == (key & (n - 1))) continue;
++        const auto before = lazy.materialized_slots();
++        try {
++            allocations_before_failure = 0;
++            lazy.insert(k, "s");
++            allocations_before_failure = -1;
++            eager.insert(k, "s");
++        } catch (const std::bad_alloc&) {
++            allocations_before_failure = -1;
++            refused = true;
++            check(!lazy.find(k) && lazy.materialized_slots() == before && er == lr);
++            lazy.insert(k, "s");
++            eager.insert(k, "s");
++            check(eager.find(k) == lazy.find(k));
++        }
++    }
++    check(refused);
++    for (unsigned i = 1; i <= 5; ++i) {
++        const auto h = key + std::uint64_t(i)*n;
++        const std::string v(1, char('a' + i));
++        eager.insert(h, v);
++        lazy.insert(h, v);
++        check(er == lr); // same logical victim and alias after eviction
++    }
++    eager.clear();
++    lazy.clear();
++    check(er.empty() && lr.empty()); // clear preserves the aliased string
++    check(eager.hits() == lazy.hits() && eager.misses() == lazy.misses());
++    eager.preseed(spec, &rule);
++    lazy.preseed(spec, &rule);
++    std::array<golx::Pattern2D,7> shapes = {
++        block, golx::parse_rle("3o!"), golx::parse_rle("bo$2bo$3o!"),
++        golx::parse_rle("bo$2o$bo!"), golx::parse_rle("b2o$o2bo$b2o!"),
++        golx::parse_rle("2o$bo!"), golx::parse_rle("2o$b2o$3bo$b2o!")
++    };
++    std::mt19937_64 rng(58821);
++    for (unsigned t = 0; t < 12000; ++t) {
++        const std::uint64_t h = (rng() % 1536) + n*(rng() % 8);
++        const auto op = rng() % 6;
++        const auto& s = shapes[rng() % shapes.size()];
++        if (op < 2) {
++            eager.insert(h, std::to_string(t)); lazy.insert(h, std::to_string(t));
++        } else if (op == 2) {
++            check(eager.get_or_encode(s,spec,&rule,80) == lazy.get_or_encode(s,spec,&rule,80));
++        } else if (op == 3) {
++            check(eager.get_or_encode_deferred(s,spec,rule,80) == lazy.get_or_encode_deferred(s,spec,rule,80));
++        } else {
++            check(eager.find(h) == lazy.find(h));
++        }
++        check(eager.hits() == lazy.hits() && eager.misses() == lazy.misses());
++        if (t == 3100) {eager.clear(); lazy.clear();}
++        if (t == 6000) {
++            auto copy = lazy;
++            FastAshCache assigned(1024);
++            assigned = copy;
++            auto moved = std::move(assigned);
++            for (size_t j = 0; j < 2048; ++j)
++                check(eager.find(j) == copy.find(j) && eager.find(j) == moved.find(j));
++            copy.insert(271, "new");
++            check(copy.find(271).value() == "new" && eager.find(271) == lazy.find(271));
++        }
++    }
++    // Inject failures both before and during copying a populated directory.
++    FastAshCache preserved(1024, Mode::OnTouch);
++    preserved.insert(33,"sentinel");
++    const auto before = preserved.materialized_slots();
++    for (long limit : {0L, 2L, 5L, 16L}) {
++        bool threw = false;
++        try {
++            allocations_before_failure = limit;
++            preserved = lazy;
++            allocations_before_failure = -1;
++        } catch (const std::bad_alloc&) {
++            allocations_before_failure = -1;
++            threw = true;
++        }
++        check(threw && preserved.find(33).value() == "sentinel" && preserved.materialized_slots() == before);
++    }
++    preserved = lazy;
++    check(preserved.materialized_slots() == lazy.materialized_slots());
++
++    FastAshCache full_e(1024,Mode::Eager), full_l(1024,Mode::OnTouch);
++    for (std::uint64_t i = 0; i < 8192; ++i) {
++        full_e.insert(i, std::to_string(i)); full_l.insert(i, std::to_string(i));
++        check(full_e.find(i) == full_l.find(i));
++        if (i >= 2048) check(full_e.find(i-2048) == full_l.find(i-2048));
++    }
++    check(full_l.materialized_slots() == 2048 && full_l.logical_slots() == 2048);
++    check(lazy.materialized_slots() < lazy.logical_slots());
++    std::printf("ASH_SLOT_QA logical=%zu touched=%zu full=%zu stable_refs=yes eviction=yes OOM=yes\n",
++                lazy.logical_slots(),lazy.materialized_slots(),full_l.materialized_slots());
++}
