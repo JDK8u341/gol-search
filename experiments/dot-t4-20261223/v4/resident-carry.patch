@@ -1,0 +1,109 @@
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -6545,6 +6545,7 @@
+     std::unique_ptr<void,ResidentDeleter> r24pool;
+     bool r24failed=false;
+     std::vector<ResidentJob> r24jobs;
++    size_t resident_pending = 0;
+     std::vector<r24::BatchArg> r24batch;
+ 
+     static void export_r24(ResidentJob&j) {
+@@ -6997,7 +6998,7 @@
+     template <int NLanes>
+     void process_gpu_view_generic(const cuda::GpuSoupChunkView& view,
+                                   std::atomic<size_t>& next_item,
+-                                  const uint32_t* order) {
++                                  const uint32_t* order, bool final_view) {
+         const size_t n_a = view.n_a_items;
+         const size_t n_b = view.n_b_items;
+         const size_t n_b2 = view.n_b2_items;
+@@ -7012,7 +7013,8 @@
+         const int level=setting?std::atoi(setting):0;
+         const int r_size=level>0 && !r24failed && use_avx512 && rule.kind==RuleKind::B3S23
+             ? (level==1?96:std::clamp(level,8,192)):0;
+-        size_t r_count=0;
++        const bool carry = std::getenv("GOLX_GPU_RESIDENT24_CARRY") != nullptr;
++        size_t& r_count=resident_pending;
+ #endif
+         while (true) {
+             const size_t start = next_item.fetch_add(kBatch, std::memory_order_relaxed);
+@@ -7227,7 +7229,9 @@
+             }
+         }
+ #if defined(GOLX_HAS_RESIDENT24)
+-        if(r_count)drain_resident24(r_count,r_size);
++        if(r_count && (!carry || final_view)){
++            drain_resident24(r_count,r_size); r_count=0;
++        }
+ #endif
+         if (use_tile24) {
+             drain_stage_b_pool24(true);
+@@ -7238,13 +7242,13 @@
+ 
+     void process_gpu_view(const cuda::GpuSoupChunkView& view,
+                           std::atomic<size_t>& next_item,
+-                          const uint32_t* order = nullptr) {
++                          const uint32_t* order = nullptr, bool final_view = true) {
+         if (cpu.avx512f && cpu.avx512bw && cpu.avx512dq && cpu.avx512vl) {
+-            process_gpu_view_generic<8>(view, next_item, order);
++            process_gpu_view_generic<8>(view, next_item, order, final_view);
+         } else if (cpu.avx2) {
+-            process_gpu_view_generic<4>(view, next_item, order);
++            process_gpu_view_generic<4>(view, next_item, order, final_view);
+         } else {
+-            process_gpu_view_generic<1>(view, next_item, order);
++            process_gpu_view_generic<1>(view, next_item, order, final_view);
+         }
+     }
+ };
+@@ -7425,6 +7429,7 @@
+         std::condition_variable cv_work;
+         std::condition_variable cv_done;
+         const cuda::GpuSoupChunkView* cur_view = nullptr;
++        bool cur_final_view = false;
+         std::vector<uint32_t> order;
+         std::atomic<size_t> next_item{0};
+         uint64_t epoch = 0;
+@@ -7444,10 +7449,11 @@
+                         if (stop) break;
+                         my_epoch = epoch;
+                         const auto* view_ptr = cur_view;
++                        const bool final_view = cur_final_view;
+                         lk.unlock();
+ 
+                         if (view_ptr) {
+-                            ctx.process_gpu_view(*view_ptr, next_item, order.empty() ? nullptr : order.data());
++                            ctx.process_gpu_view(*view_ptr, next_item, order.empty() ? nullptr : order.data(), final_view);
+                         }
+ 
+                         lk.lock();
+@@ -7600,11 +7606,12 @@
+                 const uint64_t chunk_count =
+                     total_items + view.empty_stage_a + view.empty_maxgen_a + view.empty_stage_b;
+                 desktop::advance("soups", chunk_count, total_soups);
+-                if (total_items == 0) return;
++                const bool final_view = (total_soups - view.base_soup_idx <= bcfg.batch_size);
++                if (total_items == 0 && !final_view) return;
+ 
+                 if (n_threads == 1) {
+                     next_item.store(0, std::memory_order_relaxed);
+-                    workers[0]->process_gpu_view(view, next_item);
++                    workers[0]->process_gpu_view(view, next_item, nullptr, final_view);
+                 } else {
+                     // A CPU continuation can take thousands of generations.
+                     // Distribute these first, one per claim, then use the cheap
+@@ -7631,12 +7638,13 @@
+                     {
+                         std::lock_guard<std::mutex> lk(mtx);
+                         cur_view = &view;
++                        cur_final_view = final_view;
+                         next_item.store(0, std::memory_order_relaxed);
+                         active_workers = n_threads - 1;
+                         ++epoch;
+                         cv_work.notify_all();
+                     }
+-                    workers[0]->process_gpu_view(view, next_item, order.empty() ? nullptr : order.data());
++                    workers[0]->process_gpu_view(view, next_item, order.empty() ? nullptr : order.data(), final_view);
+                     {
+                         std::unique_lock<std::mutex> lk(mtx);
+                         cv_done.wait(lk, [&]() { return active_workers == 0; });
