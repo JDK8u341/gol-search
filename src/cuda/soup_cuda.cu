@@ -1,4 +1,5 @@
 #include "golx/cuda/soup_cuda.hpp"
+#include "soup_pipeline_topology.hpp"
 
 #include <cuda_runtime.h>
 
@@ -13,6 +14,9 @@
 #include "golx/common/hashsoup.hpp"
 #include "gpu_kernels_common.cuh"
 #include "stream_parking.cuh"
+#ifdef GOLX_HAS_RESIDENT24
+#include "resident24/producer_prefix.hpp"
+#endif
 #include "soup_vertical_life.cuh"
 #include "soup_tile_wake.hpp"
 #include "ash_translation.hpp"
@@ -3196,6 +3200,10 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
 struct StreamSlot {
     GpuSparse48Snapshot* d_sparse48=nullptr, *h_sparse48=nullptr;
     unsigned* d_s48jobs=nullptr;
+#ifdef GOLX_HAS_RESIDENT24
+    // Borrowed from the current invocation. Never outlives or crosses its source view.
+    void* prefix_lane=nullptr;bool prefix_launched=false;
+#endif
     detail::CudaStreamParking parking;
     cudaStream_t stream = nullptr;
     uint64_t* d_init_64 = nullptr;
@@ -3292,12 +3300,12 @@ struct PipelineWorkspace {
     bool has_b3 = false;
     uint8_t* d_prefix = nullptr;
     detail::FleetTable* d_fleet = nullptr;
-    StreamSlot slots[2]{};
+    StreamSlot slots[detail::kSoupProducerSlots]{};
 
     ~PipelineWorkspace() { destroy(); }
 
     void destroy() {
-        for (int s = 0; s < 2; ++s) {
+        for (int s = 0; s < detail::kSoupProducerSlots; ++s) {
             StreamSlot& sl = slots[s];
             sl.parking.reset();
             if (sl.stream) cudaStreamDestroy(sl.stream);
@@ -3348,7 +3356,7 @@ struct PipelineWorkspace {
         const size_t n512_in = static_cast<size_t>(alloc_b3) * 512u;
         const size_t n512_work = static_cast<size_t>(kMaxB3WorkBlocks) * 2u * 514u * 16u;
         const size_t n512_u4 = static_cast<size_t>(alloc_b3) * 4096u;
-        for (int s = 0; s < 2; ++s) {
+        for (int s = 0; s < detail::kSoupProducerSlots; ++s) {
             StreamSlot& sl = slots[s];
             if (cudaMalloc(&sl.d_b3_in_cur, n512_in * sizeof(uint4)) != cudaSuccess) return false;
             if (cudaMalloc(&sl.d_b3_in_prev, n512_in * sizeof(uint4)) != cudaSuccess) return false;
@@ -3376,7 +3384,7 @@ struct PipelineWorkspace {
             (!need_b3 || !has_b3 || cap_b3 >= req_b3)) {
             if (need_host_init && !has_host_init) {
                 const size_t n64 = static_cast<size_t>(cap_batch) * 64;
-                for (int s = 0; s < 2; ++s) {
+                for (int s = 0; s < detail::kSoupProducerSlots; ++s) {
                     if (cudaHostAlloc(&slots[s].h_init_64, n64 * sizeof(uint64_t),
                                       cudaHostAllocDefault) != cudaSuccess) {
                         destroy();
@@ -3418,7 +3426,7 @@ struct PipelineWorkspace {
         const size_t n256_in = static_cast<size_t>(alloc_b2) * 128;
         const size_t n256_u4 = static_cast<size_t>(alloc_b2) * 1024;    // 512 rows * 2 uint4s (cur+prev)
 
-        for (int s = 0; s < 2; ++s) {
+        for (int s = 0; s < detail::kSoupProducerSlots; ++s) {
             StreamSlot& sl = slots[s];
             if (cudaStreamCreateWithFlags(&sl.stream, cudaStreamNonBlocking) != cudaSuccess) { destroy(); return false; }
             if (cudaMalloc(&sl.d_init_64, n64 * sizeof(uint64_t)) != cudaSuccess) { destroy(); return false; }
@@ -3581,6 +3589,15 @@ bool launch_soup_tier(StreamSlot& sl,
                 sl.d_peeled_out, peeled_cap);
             if (cudaGetLastError() != cudaSuccess) return false;
 
+#ifdef GOLX_HAS_RESIDENT24
+            if constexpr (Tier==GpuRuleTier::B3S23Fast) {
+                // Event is recorded after B256, BEFORE the independent 512 producer.
+                // The sibling never writes either original plane or ordinary result counters.
+                sl.prefix_launched=sl.prefix_lane && r24prefix::begin(sl.prefix_lane,sl.stream,
+                    &sl.d_counts->n_b2_items,&sl.d_counts->n_b2_u256,sl.d_b2_headers,
+                    reinterpret_cast<const uint64_t*>(sl.d_b2_payload),sl.d_peeled_out,peeled_cap,max_gen);
+            }
+#endif
             if (enable_stage_b3 && b3_cap > 0u) {
                 const uint32_t b3_blocks = std::min<uint32_t>(b3_cap, kMaxB3WorkBlocks);
                 stage_b3_512_kernel<Tier><<<b3_blocks, 128, dyn_bytes, sl.stream>>>(
@@ -3600,6 +3617,9 @@ GpuSoupChunkView make_chunk_view(const StreamSlot& sl, uint64_t base_idx, uint32
     GpuSoupChunkView v{};
     v.sparse48=sl.h_sparse48;v.n_sparse48=std::min<unsigned>(sparse48::maxjobs,c.n_sparse48);
     v.base_soup_idx = base_idx;
+#ifdef GOLX_HAS_RESIDENT24
+    if(sl.prefix_launched){v.prefix_context=sl.prefix_lane;v.read_prefix=&r24prefix::result;}
+#endif
     v.n_a_items = c.n_a_items;
     v.a_headers = sl.h_a_headers;
     v.a_payload = sl.h_a_payload;
@@ -3874,7 +3894,7 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
     struct StreamSyncGuard {
         PipelineWorkspace& w;
         ~StreamSyncGuard() {
-            for (int s = 0; s < 2; ++s) {
+            for (int s = 0; s < detail::kSoupProducerSlots; ++s) {
                 if (w.slots[s].stream) {
                     (void)cudaStreamSynchronize(w.slots[s].stream);
                 }
@@ -3882,6 +3902,14 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
         }
     } sync_guard{ws};
 
+#ifdef GOLX_HAS_RESIDENT24
+    struct PrefixScope {PipelineWorkspace& ws; ~PrefixScope(){
+        for(auto& q:ws.slots){r24prefix::destroy(q.prefix_lane);q.prefix_launched=false;q.prefix_lane=nullptr;}}} prefix_scope{ws};
+    if(cfg.enable_producer_prefix && plan.tier==GpuRuleTier::B3S23Fast && cfg.enable_stage_b2_256 && cfg.max_gen>0) {
+        r24prefix::Settings s{cfg.prefix_allow,cfg.prefix_peel,cfg.prefix_wake,1024};
+        for(auto& q:ws.slots)q.prefix_lane=r24prefix::create(ws.cap_b2,s);
+    }
+#endif
     const auto device_plan = detail::make_device_plan(plan);
     if (cudaMemcpyToSymbol(c_soup_plan, &device_plan, sizeof(device_plan)) != cudaSuccess) {
         return false;
@@ -3958,6 +3986,11 @@ bool eval_soups_pipeline_view_cuda(const GpuRulePlan& plan,
 
     auto launch_batch = [&](int s, uint64_t base_idx, uint32_t cnt) -> bool {
         StreamSlot& sl = ws.slots[s];
+#ifdef GOLX_HAS_RESIDENT24
+        // The previous consumer may have elected CPU recovery or never requested a
+        // prefix. Do not reuse even such a source until its sibling has stopped reading.
+        r24prefix::end(sl.prefix_lane);sl.prefix_launched=false;
+#endif
         if (cudaMemsetAsync(sl.d_counts, 0, sizeof(BatchCounters), sl.stream) != cudaSuccess) {
             return false;
         }

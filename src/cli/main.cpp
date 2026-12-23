@@ -27,6 +27,7 @@
 #include "golx/cuda/soup_cuda.hpp"
 #include "golx/engines/gun_engine.hpp"
 #include "../engines/gun_cli_context.hpp"
+#include "../engines/soup_cli_context.hpp"
 #include "golx/engines/react_engine.hpp"
 #include "golx/engines/ship_engine.hpp"
 #include "golx/engines/soup_engine.hpp"
@@ -681,23 +682,48 @@ int cmd_soup(int argc, char** argv) {
         cfg.use_gpu = true;
     }
 
-    const bool cuda_avail = cuda::is_cuda_available();
-    if (explicit_backend_gpu && !cuda_avail) {
-        std::cerr << "[golx] note: CUDA unavailable, falling back to CPU\n";
-    }
-    const char* eff_backend = "cpu";
-    if (cuda_avail && cfg.max_gen > 0) {
-        if (cfg.use_baseline_cuda) {
-            eff_backend = "gpu-baseline";
-        } else if (cfg.use_gpu) {
-            eff_backend = "gpu";
-        }
+    // Standalone startup only. Both the original first availability probe and
+    // the original parse/CPU compilation precede run_soup_search's timer.
+    // For an eligible opt-in, exchange their order so the already-needed CPU
+    // plan can constrain the driver before that same first probe. No timed
+    // device/host setup runs here. Progress mode always keeps its old order.
+    const bool plan_first = detail::soup_cli_queue_requested(
+        cfg, desktop::enabled.load(std::memory_order_relaxed));
+    bool cuda_avail = false;
+    const auto preflight = [&] {
+        cuda_avail = cuda::is_cuda_available();
+        if (explicit_backend_gpu && !cuda_avail)
+            std::cerr << "[golx] note: CUDA unavailable, falling back to CPU\n";
+    };
+    if (!plan_first) preflight();
+
+    // With progress disabled, rule preparation has no user-visible outputs.
+    // On failure emit the original CUDA warning (if any) before rethrowing.
+    // Each successful or exceptional CLI path performs the old probe once.
+    const auto checked = [&](auto&& prepare) {
+        try { return prepare(); }
+        catch (...) { if (plan_first) preflight(); throw; }
+    };
+    const RuleSpec rule = checked([&] { return parse_rule(rule_str); });
+    if (!plan_first) desktop::send_rule(rule);
+    const CompiledRule compiled = checked([&] { return CompiledRule(rule); });
+    detail::SoupCliQueueScope queue(plan_first &&
+        detail::soup_cli_only_ordinary_streams(compiled,cfg.max_gen,cfg.soups));
+    if (plan_first) {
+        preflight();
+        desktop::send_rule(rule);  // disabled in this branch, like the original
     }
 
-    const RuleSpec rule = parse_rule(rule_str);
-    desktop::send_rule(rule);
-    const CompiledRule compiled(rule);
+    // Keep the public search and all its clocks, probes, setup and fallback.
+    // The CLI owns the temporary setting; it restores it even on exceptions.
     const SoupResult res = run_soup_search(cfg, rule, compiled);
+    queue.restore();
+
+    const char* eff_backend = "cpu";
+    if (cuda_avail && cfg.max_gen > 0) {
+        if (cfg.use_baseline_cuda) eff_backend = "gpu-baseline";
+        else if (cfg.use_gpu) eff_backend = "gpu";
+    }
 
     std::cout << "[golx soup] rule=" << res.rule
               << " sym=" << res.symmetry

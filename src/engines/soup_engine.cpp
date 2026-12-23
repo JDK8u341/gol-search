@@ -1,6 +1,7 @@
 // Modified for Gol Desktop: opt-in progress counters.
 #include "golx/progress.hpp"
 #include "golx/engines/soup_engine.hpp"
+#include "../cuda/soup_pipeline_topology.hpp"
 #include "packed_soup_components.hpp"
 #include "center_orbit_tile48.hpp"
 #include "orbit_forest.hpp"
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <memory>
 #include <string_view>
@@ -37,6 +39,7 @@
 #include "golx/common/hashsoup.hpp"
 #include "golx/core/apgcode.hpp"
 #include "golx/core/bit_sim.hpp"
+#include "soup_joint_clock.hpp"
 #include "golx/cuda/gpu_rule_plan.hpp"
 #include "golx/cuda/soup_cuda.hpp"
 
@@ -3169,6 +3172,9 @@ struct WorkerContext {
     std::vector<uint32_t> eval24_tids;
     std::vector<uint32_t> sleep24_tids;
 
+    // A compound id remains available for motion classification/cache checks.
+    // Only census recording expands it, for both total and per-soup counts.
+    std::vector<std::vector<uint32_t>> certified_parts;
     std::vector<std::string> id_to_code;
     std::unordered_map<std::string, uint32_t> code_to_id;
     std::vector<uint64_t> id_counts;
@@ -3241,10 +3247,41 @@ struct WorkerContext {
         id_to_code.push_back(code);
         id_counts.push_back(0);
         code_to_id.emplace(code, id);
+        const bool p3 = code.starts_with("xp3_");
+        const int joint_period = p3 ? 0 : soup_joint_clock::candidate_period(code);
+        if (p3 || joint_period) {
+            // Existing stationary P3+still convention is intentionally separate.
+            // Strict-proper joint children have smaller period and keep their
+            // own existing census convention when recursively interned.
+            const auto parts = p3 ? soup_p3_companions::p3_with_still_companions(code,compiled)
+                                  : soup_joint_clock::split(code,joint_period,compiled);
+            if (!parts.empty()) {
+                std::vector<uint32_t> leaves;
+                for (const auto& child : parts) {
+                    const uint32_t cid=intern_code(child);
+                    if (cid<certified_parts.size() && !certified_parts[cid].empty()) {
+                        const auto& more=certified_parts[cid];
+                        leaves.insert(leaves.end(),more.begin(),more.end());
+                    } else leaves.push_back(cid);
+                }
+                if (certified_parts.size()<=id) certified_parts.resize(size_t(id)+1);
+                certified_parts[id]=std::move(leaves);
+            }
+        }
         return id;
     }
 
+    inline void record_code_count(uint32_t id, uint64_t count) {
+        if (id<certified_parts.size() && !certified_parts[id].empty()) {
+            for (uint32_t leaf:certified_parts[id]) id_counts[leaf]+=count;
+        } else id_counts[id]+=count;
+    }
     inline void record_code_id(uint32_t id, uint64_t soup_idx, bool is_sample) {
+        if (id<certified_parts.size() && !certified_parts[id].empty()) {
+            for (uint32_t leaf:certified_parts[id]) record_atomic_id(leaf,soup_idx,is_sample);
+        } else record_atomic_id(id,soup_idx,is_sample);
+    }
+    inline void record_atomic_id(uint32_t id, uint64_t soup_idx, bool is_sample) {
         ++id_counts[id];
         if (is_sample) {
             auto& vec = sample_local_counts[static_cast<size_t>(soup_idx)];
@@ -3296,7 +3333,10 @@ struct WorkerContext {
                                        uint64_t soup_idx, bool is_sample,
                                        bool verified_p2_stable) {
         if (!defer_unknown_ash || verified_p2_stable) {
-            const uint32_t cid = classify_bb64(bb, w, h, verified_p2_stable ? 1u : 0u, 2, 0, 0);
+            // This terminal-board observation asks for immediate classification,
+            // not a proof of this component's isolated period, drift or swept
+            // envelope. Populate those fields only after actual motion detection.
+            const uint32_t cid = classify_bb64(bb, w, h);
             record_code_id(cid, soup_idx, is_sample);
             return;
         }
@@ -6582,6 +6622,7 @@ struct WorkerContext {
     size_t resident_pending = 0;
     std::vector<size_t> resident_free;
     size_t resident_partial_yields=0, resident_reused_slots=0;
+    uint64_t producer_applied=0,producer_waves=0,producer_crossed=0;
     std::vector<r24::BatchArg> r24batch;
 
     static void export_r24(ResidentJob&j) {
@@ -6606,6 +6647,33 @@ struct WorkerContext {
         g.next_ray_gen=c.ray;g.next_peel_gen=c.peel;g.next_check_gen=c.check;g.unconditional_next=c.force;
     }
 
+    // Only publish after the complete independent packet has passed bounds and
+    // tile-mask validation. j.g remains the authoritative original otherwise.
+    static bool import_produced_prefix(ResidentJob& j,const cuda::GpuSoupChunkView& v,
+                                      uint32_t raw,const cuda::GpuSoupCompactHeader& h,bool& after,r24::Gate& reason){
+        if(!v.read_prefix||!v.prefix_context)return false;
+        cuda::GpuProducedPrefix p{};p.view_count=v.n_b2_items;
+        if(!v.read_prefix(v.prefix_context,raw,h,p)||!p.header||!p.words)return false;
+        const auto&z=*static_cast<const r24::Wire*>(p.header);
+        if(z.why==r24::Gate::capacity || unsigned(z.why)>unsigned(r24::Gate::tail) || z.slot!=int(raw) || z.reset!=1 ||
+           z.nwords<=0 || z.nwords>r24::maxwords || z.rounds>1024 || int64_t(h.gen)+4ll*z.rounds!=z.ctl.at ||
+           z.rounds<0 || z.ntracks<0 || size_t(z.ntracks)+j.g.peeled_gliders.size()>r24::T24)return false;
+        if(!j.r)j.r=std::make_unique<r24::BatchState>();
+        // This packet is a full sparse image relative to default tiles, not a delta
+        // against an arbitrary prior resident slot. Never expose decoded scratch on failure.
+        j.r->nt=0;r24::Control c{};r24::BatchArg a{};a.state=j.r.get();a.ctl=&c;a.ntracks=int(j.g.peeled_gliders.size());
+        a.appended=j.returned_tracks.data();if(!r24::accept(a,z,p.words))return false;
+        // The native reset clears the count, not unused ring entries. These must
+        // remain byte-exact even when a short new soup inherits a previously used slot.
+        if(c.count<0||c.count!=a.rounds||c.at>c.limit || h.peeled_cnt!=j.g.peeled_gliders.size())return false;
+        for(int i=0;i<j.r->nt;i++)for(int k=0;k<8;k++){const int n=j.r->t[i].nbr[k];
+            if(n< -1||n>=j.r->nt||(n>=0&&j.r->t[n].nbr[7-k]!=i))return false;}
+        for(int k=std::min(c.count,32);k<32;++k)c.hist[k]=j.g.pop_hist[k];
+        j.ctrl=c;import_r24(j,a.rounds);
+        for(int i=0;i<a.added;i++){const auto&t=j.returned_tracks[i];
+            j.g.peeled_gliders.push_back({t.x,t.y,int8_t(t.dx),int8_t(t.dy),t.at,t.m9,t.m25});}
+        after=a.post;reason=a.why;return true;
+    }
     struct R24Spare {
         WorkerContext& w;
         r24::BatchArg* jobs;int n,cursor=0;
@@ -7099,7 +7167,7 @@ struct WorkerContext {
         // AVX512 pair ordering. Ineligible rules/CPUs keep their original route.
         const char*setting=std::getenv("GOLX_GPU_RESIDENT24");
         const int level=setting?std::atoi(setting):0;
-        const int r_size=level>0 && !r24failed && use_avx512 && rule.kind==RuleKind::B3S23
+        const int r_size=level>0 && !r24failed && use_avx512 && cuda::detail::soup_has_resident_worker_capability(rule)
             ? (level==1?96:std::clamp(level,8,192)):0;
         const bool carry = std::getenv("GOLX_GPU_RESIDENT24_CARRY") != nullptr;
         const char* rfill=std::getenv("GOLX_GPU_RESIDENT24_REFILL");
@@ -7109,6 +7177,25 @@ struct WorkerContext {
         const size_t refill=(r_size && pct>0)
             ? std::max<size_t>(1,(size_t(r_size)*(pct==1?25:std::clamp(pct,5,90))+99)/100) : 0;
         size_t& r_count=resident_pending;
+        const char* admit64_cfg=std::getenv("GOLX_GPU_R24_CPU64");
+        const bool admit64=admit64_cfg && std::atoi(admit64_cfg)>0;
+        // Only the source loader differs. Keep one original transaction queue,
+        // one release/refill order and one authoritative fallback for all jobs.
+        auto admit_native=[&](auto&& load) {
+            size_t slot;
+            if(refill && !resident_free.empty()){
+                slot=resident_free.back();resident_free.pop_back();++resident_reused_slots;
+            } else {
+                slot=r_count++;if(slot==r24jobs.size())r24jobs.emplace_back();
+            }
+            auto& j=r24jobs[slot];j.fresh=true;load(j);
+            if(r_count==size_t(r_size) && resident_free.empty()){
+                drain_resident24(r_count,r_size,refill);
+                if(refill && !r24failed){
+                    for(size_t k=r_count;k>0;--k)if(!r24jobs[k-1].g.in_use)resident_free.push_back(k-1);
+                } else {r_count=0;resident_free.clear();}
+            }
+        };
 #endif
         while (true) {
             const size_t start = next_item.fetch_add(kBatch, std::memory_order_relaxed);
@@ -7157,8 +7244,17 @@ struct WorkerContext {
                         }
                         if (use_tile24) {
 #if defined(__GNUC__) || defined(__clang__)
+#ifdef GOLX_HAS_RESIDENT24
+                            if(admit64 && r_size && !r24failed){
+                                // The original 64² header is the unpeeled immutable Stage-A
+                                // checkpoint. Do not use the abandoned B256 generation/ledger.
+                                admit_native([&](ResidentJob& j){auto& g=j.g;g.load_64x64(rows,prev,h.gen,soup_idx);});
+                            }else
+#endif
+                            {
                             stage_b_grid24.load_64x64(rows, prev, h.gen, soup_idx);
                             run_stage_b_grid24();
+                            }
 #endif
                         } else {
                             int slot = find_free_stage_b_slot();
@@ -7275,26 +7371,18 @@ struct WorkerContext {
 #if defined(__GNUC__) || defined(__clang__)
 #ifdef GOLX_HAS_RESIDENT24
                             if(r_size && !r24failed) {
-                                size_t slot=0;
-                                if(refill && !resident_free.empty()){
-                                    slot=resident_free.back(); resident_free.pop_back();
-                                    ++resident_reused_slots;
-                                }else{
-                                    slot=r_count++;
-                                    if(slot==r24jobs.size()) r24jobs.emplace_back();
-                                }
-                                auto&j=r24jobs[slot];j.fresh=true;
-                                j.g.load_256x256(src_cur,src_prev,h.min_y,h.max_y,h.gen,soup_idx);
-                                attach_gpu_peeled_gliders_24(j.g,view,h);
-                                if(r_count==size_t(r_size) && resident_free.empty()){
-                                    drain_resident24(r_count,r_size,refill);
-                                    if(refill && !r24failed){
-                                        // The pool call and CPU assistance are synchronous at
-                                        // return. Reverse enumeration reuses low slot IDs first.
-                                        for(size_t k=r_count;k>0;--k) if(!r24jobs[k-1].g.in_use)
-                                            resident_free.push_back(k-1);
-                                    }else{r_count=0; resident_free.clear();}
-                                }
+                                admit_native([&](ResidentJob& j){
+                                    auto& g=j.g;
+                                    g.load_256x256(src_cur,src_prev,h.min_y,h.max_y,h.gen,soup_idx);
+                                    attach_gpu_peeled_gliders_24(g,view,h);
+                                    bool post=false;r24::Gate reason=r24::Gate::capacity;
+                                    if(import_produced_prefix(j,view,uint32_t(idx-n_a-n_b),h,post,reason)){
+                                        ++producer_applied;producer_waves+=j.ctrl.count;producer_crossed+=j.ctrl.count>256;
+                                        // A finite fairness yield has no post obligations; true
+                                        // pre/post events are handed to the original native owner.
+                                        if(reason!=r24::Gate::run)run_stage_b_grid24_body<true>(j.g,post);
+                                    }
+                                });
                             } else
 #endif
                             {
@@ -7512,18 +7600,14 @@ SoupResult run_soup_search(const SoupConfig& cfg,
         bcfg.max_gen = cfg.max_gen;
         bcfg.stage_b_max_delta = (plan.tier == cuda::GpuRuleTier::B3S23Fast) ? 8192 : 1024;
         bcfg.sample_count = actual_samples;
-        bcfg.batch_size = (plan.tier == cuda::GpuRuleTier::Robdd3Lut)
-            ? 1024u
-            : ((total_soups <= 32768ULL) ? 8192u : 16384u);
+        bcfg.batch_size = cuda::detail::requested_soup_batch_size(plan.tier,total_soups);
         bcfg.ash_strip = ash_plan;
         bcfg.ship_table = (gpu_ships.num_entries > 0u) ? &gpu_ships : nullptr;
         bcfg.enable_stage_b2_256 = true;
         bcfg.enable_stage_b3_512 = (cfg.max_gen <= 2048) || (plan.tier == cuda::GpuRuleTier::B3S23Fast);
 
         const int n_threads = std::max(1, cfg.threads);
-        const bool use_gpu_ash_screen =
-            (plan.tier == cuda::GpuRuleTier::Robdd3Lut) ||
-            (plan.tier != cuda::GpuRuleTier::B3S23Fast && cfg.max_gen <= 2048);
+        const bool use_gpu_ash_screen = cuda::detail::soup_uses_deferred_device_ash(plan.tier,cfg.max_gen);
         std::vector<std::unique_ptr<WorkerContext>> workers;
         workers.reserve(static_cast<size_t>(n_threads));
         for (int t = 0; t < n_threads; ++t) {
@@ -7531,6 +7615,13 @@ SoupResult run_soup_search(const SoupConfig& cfg,
             workers.back()->defer_unknown_ash = use_gpu_ash_screen;
         }
         bcfg.allow_stage_b_odd_phase = workers[0]->use_tile24;
+#ifdef GOLX_HAS_RESIDENT24
+        auto enabled=[](const char*k){const char*v=std::getenv(k);return v&&std::atoi(v)>0;};
+        bcfg.enable_producer_prefix=workers[0]->use_avx512&&rule.kind==RuleKind::B3S23&&
+            enabled("GOLX_GPU_RESIDENT24")&&enabled("GOLX_GPU_PRODUCER_PREFIX");
+        bcfg.prefix_allow=cfg.allow_glider_peeling;bcfg.prefix_peel=enabled("GOLX_GPU_RESIDENT24_PEEL");
+        bcfg.prefix_wake=enabled("GOLX_GPU_RESIDENT24_WAKE");
+#endif
 
         uint32_t ash_code_ids[cuda::GpuAshStripPlan::kNumShapes];
         for (int s = 0; s < cuda::GpuAshStripPlan::kNumShapes; ++s) {
@@ -7698,8 +7789,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
                         ctx.ash_cache.insert(da.h1, code);
                     }
                     if (da.has_bb64) {
-                        ctx.bb_cache.insert(da.bb64, cid,
-                                            (da.verified_p2_stable ? 1u : 0u) | 4u, 2, 0, 0);
+                        ctx.bb_cache.insert(da.bb64, cid, 4u);
                     }
                     ctx.record_code_id(cid, da.soup_idx, da.is_sample);
                 }
@@ -7713,12 +7803,12 @@ SoupResult run_soup_search(const SoupConfig& cfg,
                 workers[0]->stage_b_promoted += view.empty_stage_b;
                 for (int s = 0; s < cuda::GpuAshStripPlan::kNumShapes; ++s) {
                     if (view.ash_counts[s] > 0 && ash_code_ids[s] != UINT32_MAX) {
-                        workers[0]->id_counts[ash_code_ids[s]] += view.ash_counts[s];
+                        workers[0]->record_code_count(ash_code_ids[s], view.ash_counts[s]);
                     }
                 }
                 for (size_t k = 0; k < ship_code_ids.size(); ++k) {
                     if (view.ship_counts[k] > 0 && ship_code_ids[k] != UINT32_MAX) {
-                        workers[0]->id_counts[ship_code_ids[k]] += view.ship_counts[k];
+                        workers[0]->record_code_count(ship_code_ids[k], view.ship_counts[k]);
                     }
                 }
                 const uint64_t total_items =
@@ -7757,6 +7847,15 @@ SoupResult run_soup_search(const SoupConfig& cfg,
                         enqueue(view.b2_headers, view.n_b2_items, cuda::GPU_SOUP_PROMOTE_CPU_256);
                         enqueue(view.b3_headers, view.n_b3_items, cuda::GPU_SOUP_PROMOTE_CPU_512);
                         if (front == 0) order.clear();
+                    }
+                    if(view.read_prefix && view.n_b2_items){
+                        // Other independent CPU work can overlap the sibling. Preserve
+                        // the existing relative order within both classes and each
+                        // individual soup's complete original event order.
+                        if(order.empty()){order.resize(total_items);std::iota(order.begin(),order.end(),0u);}
+                        const size_t lo=size_t(view.n_a_items)+view.n_b_items,hi=lo+view.n_b2_items;
+                        std::stable_partition(order.begin(),order.end(),[&](uint32_t i){
+                            return i<lo||i>=hi||view.b2_headers[i-lo].flags!=cuda::GPU_SOUP_PROMOTE_CPU_256;});
                     }
                     {
                         std::lock_guard<std::mutex> lk(mtx);
@@ -7809,6 +7908,11 @@ SoupResult run_soup_search(const SoupConfig& cfg,
                 std::fprintf(stderr,"SPARSE48_NATIVE_PART matched=%u wrong=%u unvisited=%zu escaped=%u fixed=%u limit=%u population=%u forced=%u\n",ctx.s48matched,ctx.s48bad,ctx.s48audit.size(),ctx.s48outside,ctx.s48types[1],ctx.s48types[2],ctx.s48types[3],ctx.s48types[4]);
 #endif
                 if(ctx.sparse48_trials&&std::getenv("GOLX_SOUP_SPARSE48_STATS")) std::fprintf(stderr,"SPARSE48_CHECK accepted=%u attempts=%u\n",ctx.sparse48_finished,ctx.sparse48_trials);
+#ifdef GOLX_HAS_RESIDENT24
+                if(ctx.producer_applied && std::getenv("GOLX_RESIDENT_STATS"))
+                    std::fprintf(stderr,"GOLX_FORWARD_APPLIED jobs=%llu waves=%llu beyond256=%llu\n",
+                      (unsigned long long)ctx.producer_applied,(unsigned long long)ctx.producer_waves,(unsigned long long)ctx.producer_crossed);
+#endif
                 if (ctx.forest_attempts && std::getenv("GOLX_SOUP_FOREST_STATS"))
                     std::fprintf(stderr, "GOLX_FOREST accepted=%llu attempts=%llu\n",
                         (unsigned long long)ctx.forest_accepts,(unsigned long long)ctx.forest_attempts);

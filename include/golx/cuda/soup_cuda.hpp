@@ -59,6 +59,11 @@ struct alignas(8) GpuSoupCompactHeader {
     uint32_t peeled_cnt = 0;
 };
 
+// Opaque, immutable optional native continuation. A failed/unavailable reply leaves
+// the ordinary compact header and source planes authoritative for that individual soup.
+struct GpuProducedPrefix { unsigned view_count=0; const void*header=nullptr; const uint32_t*words=nullptr; };
+using GpuPrefixRead=bool(*)(void*,unsigned,const GpuSoupCompactHeader&,GpuProducedPrefix&);
+
 // Zero-copy view into pinned host memory for parallel multi-threaded CPU consumption.
 // Optional exact native Tile48 checkpoint. kind 1/2 = fixed phase/limit;
 // 3/4 = population-triggered/forced verification (not a terminal assertion).
@@ -98,6 +103,9 @@ struct GpuSoupChunkView {
     uint64_t ship_counts[GpuShipPeelTable::kMaxClasses]{};
     uint32_t n_sparse48=0;
     const GpuSparse48Snapshot* sparse48=nullptr;
+
+    // Appended to retain the existing positional field order.
+    void* prefix_context=nullptr; GpuPrefixRead read_prefix=nullptr;
 };
 
 struct GpuSoupResultItem {
@@ -131,6 +139,7 @@ struct GpuSoupBatchConfig {
     bool enable_stage_b2_256 = true;
     bool enable_stage_b3_512 = false;
     bool allow_stage_b_odd_phase = false;
+    bool enable_producer_prefix=false, prefix_allow=false, prefix_peel=false, prefix_wake=false;
 };
 
 using GpuSoupChunkCallback = std::function<void(

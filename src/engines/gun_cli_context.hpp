@@ -1,5 +1,6 @@
 #pragma once
 #include "golx/engines/gun_engine.hpp"
+#include "standalone_cuda_connections.hpp"
 #include <cstdlib>
 #include <iostream>
 
@@ -35,34 +36,8 @@ inline bool gun_cli_serial_screen(const CompiledRule& rule) {
     return !rule.spec().lut[0] && !supports_parallel_gun_device_paths(rule);
 }
 
-inline bool configure_gun_cli_queue() {
-#if defined(__linux__)
-    // Never override an environment choice, including an empty value. Do
-    // not start a thread, create a context, touch a device or persist state.
-    return std::getenv("CUDA_DEVICE_MAX_CONNECTIONS")==nullptr &&
-           ::setenv("CUDA_DEVICE_MAX_CONNECTIONS","1",0)==0;
-#else
-    return false;
-#endif
-}
-
-class GunCliQueueScope {
-    bool installed;
-public:
-    explicit GunCliQueueScope(bool selected):installed(selected && configure_gun_cli_queue()) {}
-    GunCliQueueScope(const GunCliQueueScope&)=delete;
-    GunCliQueueScope& operator=(const GunCliQueueScope&)=delete;
-    void restore() noexcept {
-#if defined(__linux__)
-        if(installed){
-            const char* v=std::getenv("CUDA_DEVICE_MAX_CONNECTIONS");
-            if(v && v[0]=='1' && !v[1])::unsetenv("CUDA_DEVICE_MAX_CONNECTIONS");
-            installed=false;
-        }
-#endif
-    }
-    ~GunCliQueueScope(){restore();}
-};
+inline bool configure_gun_cli_queue() { return StandaloneCudaConnections<1>::install_if_absent(); }
+using GunCliQueueScope=StandaloneCudaConnections<1>;
 
 inline void warn_gun_cuda_fallback() {
     std::cerr << "[golx] note: CUDA unavailable, falling back to CPU\n";
