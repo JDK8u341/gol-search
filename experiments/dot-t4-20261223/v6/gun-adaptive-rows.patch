@@ -1,0 +1,499 @@
+--- a/src/engines/gun_engine.cpp
++++ b/src/engines/gun_engine.cpp
+@@ -1,6 +1,7 @@
+ #include "golx/progress.hpp"
+ #include "gun_compact_motion.hpp"
+ #include "gun_flight.hpp"
++#include "gun_adaptive_rows.hpp"
+ #include "golx/engines/gun_engine.hpp"
+ 
+ #include <algorithm>
+@@ -18,6 +19,8 @@
+ #include <iterator>
+ #include <limits>
+ #include <mutex>
++#include <memory>
++#include <type_traits>
+ #include <sstream>
+ #include <stdexcept>
+ #include <string>
+@@ -183,7 +186,7 @@
+         return cs;
+     }
+ 
+-    static CellSet from_grid(const SparseTileGrid& grid) {
++    template<class World> static CellSet from_grid(const World& grid) {
+         int64_t gx = 0, gy = 0;
+         Pattern2D p = grid.to_pattern(&gx, &gy);
+         return from_pattern(p, gx, gy);
+@@ -260,7 +263,7 @@
+     return out;
+ }
+ 
+-bool check_grid_core_and_halo(const SparseTileGrid& grid,
++template<class World> bool check_grid_core_and_halo(const World& grid,
+                               const CellSet& c0,
+                               const std::vector<std::pair<int64_t, int64_t>>& halo2_only,
+                               bool require_nonempty_extra) {
+@@ -320,6 +323,16 @@
+         }
+         return true;
+     }
++    bool check(const detail::AdaptiveGunRows& g) {
++        if(!g.packed())return check(g.native());
++        if(g.population()<core_size)return false;
++        auto has=[&](const Row& a){return (g.row32(a.tx,a.ty,a.y)&a.mask)==a.mask;};
++        if(!has(core[missing]))return false;
++        for(size_t i=0;i<core.size();++i)if(!has(core[i])){missing=i;return false;}
++        for(const auto& a:halo)if(g.row32(a.tx,a.ty,a.y)&a.mask)return false;
++        return true;
++    }
++
+ };
+ 
+ // The inert-bystander test ultimately queries a radius-two neighborhood
+@@ -336,7 +349,13 @@
+         if(a.ty!=b.ty)return a.ty<b.ty;
+         return a.y<b.y;
+     }
++    detail::AdaptiveActivityRect rectangle;
+     Radius2Activity(const Pattern2D& p,const CompiledRule& compiled,int period) {
++        if(detail::AdaptiveGunRows::enabled(compiled) && !p.cells.empty() &&
++           p.width>0 && p.width<=60 && p.height>0 && p.height<=132) {
++            detail::AdaptiveGunRows g(&compiled);g.load_pattern(p);
++            if(rectangle.prepare(g,p,period))return;
++        }
+         const auto base=CellSet::from_pattern(p);
+         auto halo=build_halo2_minus_core(base);
+         halo.insert(halo.end(),base.sorted_cells.begin(),base.sorted_cells.end());
+@@ -362,6 +381,7 @@
+         for(int t=1;t<=period;++t){g.step(1);capture(false);}
+     }
+     bool touches(int64_t x,int64_t y) const {
++        if(!rectangle.delta.empty())return rectangle.touches(x,y);
+         const int64_t xmin=x-2,xmax=x+2;
+         const int32_t first_tx=static_cast<int32_t>(xmin>>5),last_tx=static_cast<int32_t>(xmax>>5);
+         for(int dy=-2;dy<=2;++dy){
+@@ -462,13 +482,13 @@
+     return "yl" + std::to_string(gun_period) + "_" + w;
+ }
+ 
+-bool verify_gun_with_options(const Pattern2D& pat,
++template<class World> bool verify_gun_impl(const Pattern2D& pat,
+                              const RuleSpec& rule,
+                              const CompiledRule& compiled,
+                              GunRecord& out_record,
+                              int expected_period,
+                              int max_period,
+-                             bool require_k1_bbox_clearance, bool* strict_on_success=nullptr) {
++                             bool require_k1_bbox_clearance, bool* strict_on_success) {
+     if (rule.lut[0] != 0) {
+         throw std::invalid_argument("verify_gun_pattern does not support B0 rules (lut[0] == 1)");
+     }
+@@ -496,10 +516,10 @@
+     // snapshots from the mandatory minimality/clearance simulation.
+     std::array<CellSet, 3> fixed_snapshots;
+ 
+-    SparseTileGrid sim2(&compiled);
+-    for (const auto& [x, y] : c0.sorted_cells) {
+-        sim2.set_cell(x, y, true);
+-    }
++    World sim2(&compiled);
++    if constexpr(std::is_same_v<World,SparseTileGrid>) {
++        for(const auto& [x,y]:c0.sorted_cells)sim2.set_cell(x,y,true);
++    } else sim2.load_pattern(pat);
+ 
+     const bool use_splice = expected_period>0 && expected_period<=4096 &&
+         []{const char* e=std::getenv("GOLX_GUN_STREAM_SPLICE");return e&&std::string_view(e)=="1";}();
+@@ -513,7 +533,7 @@
+         if (sim2.population() == 0) return false;
+         if(use_splice && !(t&1) && t<expected_period) {
+             detail::StreamBounds b;
+-            if(!b.read(sim2))return false;
++            if(!sim2.bounding_box(b.x0,b.y0,b.x1,b.y1))return false;
+             source_envelope.push_back(b);
+         }
+         // With a fixed period P, a non-emitting phase cannot be an
+@@ -876,6 +896,18 @@
+     return false;
+ }
+ 
++bool verify_gun_with_options(const Pattern2D& pat,
++                             const RuleSpec& rule,
++                             const CompiledRule& compiled,
++                             GunRecord& out_record,
++                             int expected_period,
++                             int max_period,
++                             bool require_k1_bbox_clearance, bool* strict_on_success=nullptr) {
++    if(detail::AdaptiveGunRows::enabled(compiled))
++        return verify_gun_impl<detail::AdaptiveGunRows>(pat,rule,compiled,out_record,expected_period,max_period,require_k1_bbox_clearance,strict_on_success);
++    return verify_gun_impl<SparseTileGrid>(pat,rule,compiled,out_record,expected_period,max_period,require_k1_bbox_clearance,strict_on_success);
++}
++
+ // =============================================================================
+ // CPU Stage A (64x64) + Stage B (128x128) Screening Matching GPU Contract
+ // =============================================================================
+@@ -1405,19 +1437,9 @@
+     };
+ 
+     // A cell that failed containment often rules out many successive phases.
+-    SparseTileGrid probe(&compiled);
+-    auto contains = [&](const Pattern2D& pattern, size_t& missing, int64_t dx, int64_t dy) {
+-        const auto& anchor = pattern.cells[missing];
+-        if (!probe.get_cell(dx + anchor.first, dy + anchor.second)) return false;
+-        for (size_t i = 0; i < pattern.cells.size(); ++i) {
+-            const auto& [x, y] = pattern.cells[i];
+-            if (!probe.get_cell(dx + x, dy + y)) {
+-                missing = i;
+-                return false;
+-            }
+-        }
+-        return true;
+-    };
++    SparseTileGrid sparse_probe(&compiled);
++    std::unique_ptr<detail::AdaptiveGunRows> adaptive_probe;
++    if(detail::AdaptiveGunRows::enabled(compiled))adaptive_probe=std::make_unique<detail::AdaptiveGunRows>(&compiled);
+ 
+     // Gun search checks two cores 16 generations apart. If the first core
+     // reaches the second exactly, their simulations share a trajectory.
+@@ -1430,7 +1452,21 @@
+         int64_t dx, dy;
+         bool excluded = false;
+     };
+-    auto probe_core = [&](const Pattern2D& core, int settle_gen, LaterCore* later = nullptr) {
++    auto run_probe = [&](auto& probe,const Pattern2D& core, int settle_gen, LaterCore* later) {
++        auto contains = [&](const Pattern2D& pattern, size_t& missing, int64_t dx, int64_t dy) {
++            const auto& anchor = pattern.cells[missing];
++            if (!probe.get_cell(dx + anchor.first, dy + anchor.second)) return false;
++            for (size_t i = 0; i < pattern.cells.size(); ++i) {
++                const auto& [x, y] = pattern.cells[i];
++                if (!probe.get_cell(dx + x, dy + y)) {
++                    missing = i;
++                    return false;
++                }
++            }
++            return true;
++        };
++
++
+         probe.clear();
+         probe.load_pattern(core);
+         const uint64_t core_pop = probe.population();
+@@ -1477,6 +1513,10 @@
+         return false;
+     };
+ 
++    auto probe_core = [&](const Pattern2D& core,int settle_gen,LaterCore* later=nullptr) {
++        return adaptive_probe ? run_probe(*adaptive_probe,core,settle_gen,later)
++                              : run_probe(sparse_probe,core,settle_gen,later);
++    };
+     int cur_g = 0;
+     const size_t hist_len = static_cast<size_t>(max_p) + 64u;
+     std::vector<uint64_t> pop_hist;
+--- /dev/null
++++ b/src/engines/gun_adaptive_rows.hpp
+@@ -0,0 +1,197 @@
++#pragma once
++#include "golx/core/bit_sim.hpp"
++#include "../rules/isotropic.hpp"
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <cstdint>
++#include <cstring>
++#include <cstdlib>
++#include <vector>
++#if (defined(__GNUC__)||defined(__clang__)) && (defined(__x86_64__)||defined(__i386__))
++#include "center_orbit_tile48.hpp"
++#endif
++namespace golx::detail {
++// Unbounded semantics. The one-word slab is valid only while the entire live
++// support and its one-step dilation stay inside; otherwise reconstruct the
++// exact current unbounded world before taking the next step. Signed origins
++// are never discarded. There is no stationary-wall boundary condition.
++class AdaptiveGunRows {
++    static constexpr int N=136;
++    alignas(64) uint64_t rows[2][N+8];
++    SparseTileGrid sparse;
++    bool allowed=false,thin=false,stable=false;unsigned backend=0;
++    int lo[2]{},hi[2]{},buf=0,age=0;
++    int64_t ox=0,oy=0;
++    uint64_t occ=0,pop=0;
++    static inline uint64_t f(uint64_t n,uint64_t c,uint64_t s) {
++        const uint64_t p=n^s,sum=p^c,hi=(n&s)|(p&c),l=sum<<1,r=sum>>1,h1=hi<<1,h2=hi>>1;
++        const uint64_t b0=l^sum^r,ma=(l&r)|((l^r)&sum),mb=h1^hi^h2,mc=(h1&h2)|((h1^h2)&hi);
++        const uint64_t life=(b0&~mc&(mb^ma))|(~b0&c&((~mc&mb&ma)|(mc&~(mb|ma))));
++        const uint64_t e=c>>1,w=c<<1,ne=n>>1,nw=n<<1,ep=p>>1,wp=p<<1,h=e^w,cross=n^e;
++        const uint64_t i2=cross&~(p|h|nw|ne|ep|wp),q4=p&h&ep&wp&(ne^nw)&~(nw^cross);
++        return life^(c&(i2|q4));
++    }
++    struct Sum {uint64_t occupied,changed,population;};
++    static inline Sum plain(const uint64_t* src,uint64_t* dst,int a,int b) {
++        uint64_t o=0,d=0,k=0;
++        for(int j=a;j<=b;++j){auto v=f(src[j-1],src[j],src[j+1]);o|=v;d|=v^dst[j];dst[j]=v;}
++        for(int j=a;j<=b;++j)k+=std::popcount(dst[j]);
++        return {o,d,k};
++    }
++#if (defined(__GNUC__)||defined(__clang__)) && (defined(__x86_64__)||defined(__i386__))
++    // One word across x, independent consecutive y rows vectorize together.
++    __attribute__((target("avx2,popcnt"))) static Sum avx(const uint64_t* __restrict__ src,uint64_t* __restrict__ dst,int a,int b) {
++        uint64_t o=0,d=0,k=0;
++        for(int j=a;j<=b;++j){auto v=f(src[j-1],src[j],src[j+1]);o|=v;d|=v^dst[j];dst[j]=v;}
++        for(int j=a;j<=b;++j)k+=std::popcount(dst[j]);
++        return {o,d,k};
++    }
++    __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl"))) static Sum avx512(const uint64_t* __restrict__ src,uint64_t* __restrict__ dst,int a,int b) {
++        __m512i occ=_mm512_setzero_si512(),diff=occ,pops=occ;
++        // Eight adjacent y rows across the same complete word. src has eight
++        // permanently zero guard rows so the final overlapping load is valid;
++        // masked stores never alter old state outside the true output range.
++        for(int y=a;y<=b;y+=8){
++            const unsigned n=std::min(8,b-y+1);
++            const __mmask8 mask=__mmask8((1u<<n)-1);
++            const auto north=or48_row(_mm512_loadu_si512(src+y-1));
++            const auto center=or48_row(_mm512_loadu_si512(src+y));
++            const auto south=or48_row(_mm512_loadu_si512(src+y+1));
++            const auto v=_mm512_maskz_mov_epi64(mask,or48_step(north,center,south));
++            const auto old=_mm512_maskz_loadu_epi64(mask,dst+y);
++            occ=_mm512_or_si512(occ,v);diff=_mm512_or_si512(diff,_mm512_xor_si512(old,v));
++            pops=_mm512_add_epi64(pops,or48_pop(v));_mm512_mask_storeu_epi64(dst+y,mask,v);
++        }
++        return {uint64_t(_mm512_reduce_or_epi64(occ)),uint64_t(_mm512_reduce_or_epi64(diff)),uint64_t(_mm512_reduce_add_epi64(pops))};
++    }
++
++#endif
++    void expand() {
++        sparse.clear();
++        for(int j=lo[buf];j<=hi[buf];++j)for(uint64_t v=rows[buf][j];v;v&=v-1)
++            sparse.set_cell(ox+std::countr_zero(v),oy+j,true);
++        thin=false;
++    }
++public:
++    static bool enabled(const CompiledRule& cr) {
++        const auto* t=cr.orbit_table();
++        if(!t||!t->life_patch||t->two_i.birth!=0||t->four_q.birth!=0||
++           t->two_i.flip!=-1||t->four_q.flip!=-1)return false;
++        const char* e=std::getenv("GOLX_GUN_ADAPTIVE_ROWS");
++        return e&&e[0]=='1'&&e[1]=='\0';
++    }
++    explicit AdaptiveGunRows(const CompiledRule* cr):sparse(cr) {
++        allowed=enabled(*cr);
++#if (defined(__GNUC__)||defined(__clang__)) && (defined(__x86_64__)||defined(__i386__))
++        const auto& f=cr->cpu();
++        if(f.avx512f&&f.avx512bw&&f.avx512dq&&f.avx512vl)backend=2;
++        else if(f.avx2&&__builtin_cpu_supports("popcnt"))backend=1;
++#endif
++    }
++    bool packed()const{return thin;}
++    const SparseTileGrid& native()const{return sparse;}
++    void clear(){sparse.clear();thin=false;}
++    void load_pattern(const Pattern2D& p,int64_t dx=0,int64_t dy=0){
++        thin=false;sparse.clear();
++        if(!allowed||p.cells.empty()||p.width<1||p.height<1||p.width>62||p.height>N-4){sparse.load_pattern(p,dx,dy);return;}
++        const int px=(64-p.width)/2,py=(N-p.height)/2;
++        std::memset(rows,0,sizeof(rows));ox=dx-px;oy=dy-py;buf=0;age=0;stable=false;occ=pop=0;
++        lo[0]=lo[1]=N;hi[0]=hi[1]=-1;
++        for(auto[x,y]:p.cells){
++            if(unsigned(x)>=unsigned(p.width)||unsigned(y)>=unsigned(p.height)){sparse.load_pattern(p,dx,dy);return;}
++            int j=py+y;auto b=uint64_t{1}<<(px+x);if(!(rows[0][j]&b)){rows[0][j]|=b;++pop;}
++            occ|=b;lo[0]=std::min(lo[0],j);hi[0]=std::max(hi[0],j);
++        }
++        thin=true;
++    }
++    uint64_t population()const{return thin?pop:sparse.population();}
++    size_t active_tile_count()const{return thin?size_t(!stable&&pop):sparse.active_tile_count();}
++    bool get_cell(int64_t x,int64_t y)const{
++        if(!thin)return sparse.get_cell(x,y);
++        const uint64_t ix=uint64_t(x-ox),iy=uint64_t(y-oy);
++        return ix<64&&iy<N&&((rows[buf][iy]>>ix)&1u);
++    }
++    uint32_t row32(int32_t tx,int32_t ty,unsigned row)const {
++        if(!thin){int i=sparse.find_tile_index(tx,ty);return i<0?0:sparse.tiles()[size_t(i)].phase_rows[sparse.generation()&1u][row];}
++        const int64_t x=int64_t(tx)*32-ox,y=int64_t(ty)*32+row-oy;
++        if(uint64_t(y)>=N||x<=-32||x>=64)return 0;
++        const uint64_t v=rows[buf][y];return uint32_t(x<0?v<<(-x):v>>x);
++    }
++    uint64_t window64(int64_t x,int64_t y)const {
++        if(thin){
++            const int64_t xx=x-ox, yy=y-oy;
++            if(uint64_t(yy)>=N||xx<=-64||xx>=64)return 0;
++            uint64_t v=rows[buf][yy];return xx<0?v<<(-xx):v>>xx;
++        }
++        const int32_t tx=int32_t(x>>5),ty=int32_t(y>>5);const unsigned ry=unsigned(y)&31,shift=unsigned(x)&31;
++        const uint64_t a=uint64_t(row32(tx,ty,ry))|(uint64_t(row32(tx+1,ty,ry))<<32);
++        return shift ? ((a>>shift)|(uint64_t(row32(tx+2,ty,ry))<<(64-shift))) : a;
++    }
++    bool bounding_box(int64_t& x0,int64_t& y0,int64_t& x1,int64_t& y1)const {
++        if(!thin)return sparse.bounding_box(x0,y0,x1,y1);
++        if(!occ)return false;
++        x0=ox+std::countr_zero(occ);x1=ox+63-std::countl_zero(occ);y0=oy+lo[buf];y1=oy+hi[buf];return true;
++    }
++    Pattern2D to_pattern(int64_t* x=nullptr,int64_t* y=nullptr)const {
++        if(!thin)return sparse.to_pattern(x,y);
++        Pattern2D p;int64_t x0=0,x1=0,y0=0,y1=0;
++        if(bounding_box(x0,y0,x1,y1)){
++            p.width=int(x1-x0+1);p.height=int(y1-y0+1);p.cells.reserve(pop);
++            for(int j=lo[buf];j<=hi[buf];++j)for(auto v=rows[buf][j];v;v&=v-1)
++                p.cells.emplace_back(int(ox+std::countr_zero(v)-x0),int(oy+j-y0));
++        }if(x)*x=x0;if(y)*y=y0;return p;
++    }
++    void step(int generations=1){
++        for(int t=0;t<generations;++t){
++            if(!thin){sparse.step(generations-t);return;}
++            if(!pop){stable=true;return;}
++            if(lo[buf]<2||hi[buf]>N-3||(occ&0x8000000000000001ull)){expand();sparse.step(generations-t);return;}
++            const int q=buf^1,a=lo[buf]-1,b=hi[buf]+1;
++            bool out=lo[q]<a||hi[q]>b;
++            if(out){
++                for(int k=lo[q];k<a&&k<=hi[q];++k)rows[q][k]=0;
++                for(int k=std::max(b+1,lo[q]);k<=hi[q];++k)rows[q][k]=0;
++            }
++            Sum z;
++#if (defined(__GNUC__)||defined(__clang__)) && (defined(__x86_64__)||defined(__i386__))
++            if(backend==2)z=avx512(rows[buf],rows[q],a,b);else if(backend==1)z=avx(rows[buf],rows[q],a,b);else
++#endif
++            z=plain(rows[buf],rows[q],a,b);
++            stable=age>0&&!out&&!z.changed;occ=z.occupied;pop=z.population;++age;buf=q;lo[q]=a;hi[q]=b;
++            while(lo[q]<=b&&!rows[q][lo[q]])++lo[q];
++            while(hi[q]>=lo[q]&&!rows[q][hi[q]])--hi[q];
++        }
++    }
++};
++// Union of transition changes on exactly the radius-two observations of the
++// initial cells. Compact width guarantees the complete footprint fits one
++// native word; evolution may still hand off to the true unbounded world.
++struct AdaptiveActivityRect {
++    std::vector<uint64_t> delta;
++    bool prepare(AdaptiveGunRows& g,const Pattern2D& p,int period) {
++        delta.clear();if(!g.packed()||p.width>60)return false;
++        const size_t n=size_t(p.height)+4;
++        std::vector<uint64_t> last(n),seed(n);delta.resize(n,0);
++        for(size_t j=0;j<n;++j)last[j]=seed[j]=g.window64(-2,int64_t(j)-2);
++        for(int t=0;t<period;++t) {
++            g.step();
++            for(size_t j=0;j<n;++j){const uint64_t v=g.window64(-2,int64_t(j)-2);
++                delta[j]|=last[j]^v;last[j]=v;}
++        }
++        for(size_t j=0;j<n;++j){uint64_t v=0;
++            for(size_t k=(j>2?j-2:0);k<n&&k<=j+2;++k)v|=seed[k];
++            delta[j]&=v|(v<<1)|(v>>1)|(v<<2)|(v>>2);
++        }
++        return true;
++    }
++    bool touches(int64_t x,int64_t y)const {
++        if(x < -4 || x>=64 || y < -4 || y>=int64_t(delta.size()))return false;
++        const unsigned lo=unsigned(std::max<int64_t>(0,x)),hi=unsigned(std::min<int64_t>(63,x+4));
++        uint64_t v=0;
++        for(int64_t j=std::max<int64_t>(0,y);j<=y+4&&j<int64_t(delta.size());++j)v|=delta[size_t(j)];
++        return (v&(~uint64_t(0)<<lo)&(~uint64_t(0)>>(63-hi)))!=0;
++    }
++};
++
++}
+--- /dev/null
++++ b/tests/test_gun_adaptive_rows.cpp
+@@ -0,0 +1,104 @@
++#include "../src/engines/gun_adaptive_rows.hpp"
++#include "golx/common/rle.hpp"
++#include "golx/common/cpu_features.hpp"
++#include "golx/cuda/gpu_rule_plan.hpp"
++#include <array>
++#include <iostream>
++#include <random>
++#include <stdexcept>
++using namespace golx;
++static void check(bool ok,const char*m){if(!ok)throw std::runtime_error(m);}
++static void on(){
++#ifdef _WIN32
++ _putenv_s("GOLX_GUN_ADAPTIVE_ROWS","1");
++#else
++ setenv("GOLX_GUN_ADAPTIVE_ROWS","1",1);
++#endif
++}
++int main(){on();std::mt19937 rng(183173);unsigned packed=0,expanded=0,wide=0,worlds=0,words=0,stable=0;
++for(const char* rule:{"B3/S2-i34q","B3/S23","B36/S23"}){
++ auto spec=parse_rule(rule);CompiledRule cr(spec);const bool eligible=std::string(rule)=="B3/S2-i34q";
++ std::vector<Pattern2D> cases;
++ // All 512 actual ordered Moore neighborhoods, not just totalistic counts.
++ for(unsigned m=0;m<512&&eligible;++m){Pattern2D p;p.width=p.height=3;for(unsigned i=0;i<9;++i)if(m&(1u<<i))p.cells.emplace_back(i%3,i/3);cases.push_back(p);}
++ for(int j=0;j<(eligible?112:18);++j){Pattern2D p;p.width=1+(rng()%71);p.height=1+(rng()%141);
++   int n=1+(rng()%180);for(int i=0;i<n;i++)p.cells.emplace_back(rng()%p.width,rng()%p.height);
++   if(j%7==0)p.cells.push_back(p.cells[0]);cases.push_back(p);}
++ auto table=cuda::build_gpu_ship_peel_table(cr);
++ for(unsigned i=0;i<table.num_entries;++i){const auto& e=table.entries[i];if(!e.dx&&!e.dy)continue;
++   Pattern2D p;p.width=e.w;p.height=e.h;
++   for(int y=0;y<e.h;++y)for(int x=0;x<e.w;++x)if(e.bb&(uint64_t(1)<<(8*y+x)))p.cells.emplace_back(x,y);
++   cases.push_back(p);
++ }
++ for(auto rle:{"3b2o$ob2o$bo2bo$3o$o8$o$3o$bo2bo$ob2o$3b2o!","3bo$3o$3o10$3o$3o$3bo!","2o$2o!","3o!","!"})cases.push_back(parse_rle(rle));
++ for(size_t k=0;k<cases.size();++k){const auto&p=cases[k];int64_t dx=int(rng()%321)-160,dy=int(rng()%261)-130;
++   detail::AdaptiveGunRows g(&cr);SparseTileGrid ref(&cr);g.load_pattern(p,dx,dy);ref.load_pattern(p,dx,dy);
++   bool began=g.packed();check(!began||eligible,"wrong rule dispatch");wide+=eligible&&!p.cells.empty()&&!began;packed+=began;
++   std::array<Pattern2D,2> past;std::array<std::pair<int64_t,int64_t>,2> prev_origin{};
++   int steps=eligible&&k<512?8:p.cells.size()<36?210:28;
++   for(int j=0;j<=steps;++j) {
++      int64_t ax,ay,bx,by;auto A=g.to_pattern(&ax,&ay),B=ref.to_pattern(&bx,&by);
++      if(!B.cells.empty())check(ax==bx&&ay==by,"active signed origin moved");
++      check(A.cells==B.cells&&A.width==B.width&&A.height==B.height&&g.population()==ref.population(),"full literal world mismatch");
++      if(!g.active_tile_count()&&g.packed()&&!B.cells.empty()){
++        check(j>=2&&past[j&1].cells==B.cells&&prev_origin[j&1]==std::pair{bx,by},"unsound dormant phase");
++        ++stable;
++      }
++      past[j&1]=B;prev_origin[j&1]={bx,by};
++      for(int s=0;s<3;s++){const int64_t x=dx-36+(rng()%135), yy=dy-42+(rng()%217);
++        const int tx=int(x>>5),ty=int(yy>>5);const unsigned ry=unsigned(yy)&31u;
++        uint32_t bits=0;for(int m=0;m<32;m++)bits|=uint32_t(ref.get_cell(int64_t(tx)*32+m,yy))<<m;
++        check(bits==g.row32(tx,ty,ry),"absolute 32-bit sample mismatch");
++        check(g.get_cell(x,yy)==ref.get_cell(x,yy),"absolute cell mismatch");++words;
++        const int64_t left=x-13;uint64_t win=0;
++        for(int m=0;m<64;++m)win|=uint64_t(ref.get_cell(left+m,yy))<<m;
++        check(g.window64(left,yy)==win,"signed nonaligned 64-bit sample mismatch");
++      }
++      ++worlds;if(j<steps){g.step();ref.step();}
++   }
++   expanded+=began&&!g.packed();
++ }
++}
++// Exercise the portable fixed row law and AVX2 fallback even on an
++// AVX-512 host. Never announce an instruction set the machine lacks.
++unsigned tiers=0,tier_steps=0;
++for(int k=0;k<2;++k) {
++ CpuFeatures f{};if(k){auto real=detect_cpu_features();if(!real.avx2)continue;f.avx2=true;f.bmi2=real.bmi2;}
++ CompiledRule cr(parse_rule("B3/S2-i34q"),f);++tiers;
++ for(int q=0;q<45;++q){Pattern2D p;
++    if(q==0)p=parse_rle("3bo$3o$3o10$3o$3o$3bo!");
++    else {p.width=3+rng()%54;p.height=4+rng()%70;for(int i=0;i<q*3;++i)p.cells.emplace_back(rng()%p.width,rng()%p.height);}
++    detail::AdaptiveGunRows g(&cr);SparseTileGrid ref(&cr);g.load_pattern(p,-67,34);ref.load_pattern(p,-67,34);
++    for(int j=0;j<(q?24:330);++j){int64_t x1,y1,x2,y2;auto a=g.to_pattern(&x1,&y1),b=ref.to_pattern(&x2,&y2);
++      check(a.cells==b.cells&&(a.cells.empty()||(x1==x2&&y1==y2))&&g.population()==ref.population(),"forced CPU tier mismatch");
++      g.step();ref.step();++tier_steps;}
++ }
++}
++std::cout<<tiers<<" forced host tiers, "<<tier_steps<<" exact states\n";
++unsigned activity_cases=0,activity_queries=0;
++{
++ const auto spec=parse_rule("B3/S2-i34q");CompiledRule cr(spec);
++ for(unsigned k=0;k<78;++k){
++   Pattern2D p;p.width=1+int(rng()%60);p.height=1+int(rng()%80);
++   for(unsigned i=0;i<2+k%70;++i)p.cells.emplace_back(rng()%p.width,rng()%p.height);
++   if(k%8==0)p=parse_rle("3bo$3o$3o10$3o$3o$3bo!");
++   int n=(k%8==0?360:6+int(k%28));detail::AdaptiveGunRows f(&cr);f.load_pattern(p);
++   detail::AdaptiveActivityRect rect;check(rect.prepare(f,p,n),"rect fallback on in-bounds seed");
++   SparseTileGrid literal(&cr);literal.load_pattern(p);
++   std::vector<std::pair<int,int>> watch;
++   for(auto[x,y]:p.cells)for(int oy=-2;oy<=2;++oy)for(int ox=-2;ox<=2;++ox)watch.emplace_back(x+ox,y+oy);
++   std::sort(watch.begin(),watch.end());watch.erase(std::unique(watch.begin(),watch.end()),watch.end());
++   std::vector<char> last(watch.size()),changed(watch.size());for(size_t i=0;i<watch.size();++i)last[i]=literal.get_cell(watch[i].first,watch[i].second);
++   for(int t=0;t<n;++t){literal.step();for(size_t i=0;i<watch.size();++i){char v=literal.get_cell(watch[i].first,watch[i].second);changed[i]|=char(v!=last[i]);last[i]=v;}}
++   std::vector<uint64_t> exact(p.height+4);for(size_t i=0;i<watch.size();++i)if(changed[i])exact[watch[i].second+2]|=uint64_t(1)<<(watch[i].first+2);
++   check(exact==rect.delta,"full radius-two activity matrix mismatch");
++   for(auto [x,y]:watch){bool z=false;for(size_t i=0;i<watch.size()&&!z;++i)if(changed[i]&&std::abs(watch[i].first-x)<=2&&std::abs(watch[i].second-y)<=2)z=true;
++     check(rect.touches(x,y)==z,"original component activity differs");++activity_queries;}
++   ++activity_cases;
++ }
++}
++std::cout<<activity_cases<<" full literal activity matrices; "<<activity_queries<<" radius-two queries\n";
++check(packed>400&&expanded>5&&wide>5&&stable>100,"missing signed/boundary/fallback/periodic cases");
++std::cout<<worlds<<" complete finite/unbounded phase pairs; "<<words<<" signed masked rows; "<<packed
++ <<" packed starts, "<<expanded<<" actual unbounded handoffs, "<<wide<<" oversized starts, "<<stable<<" exact dormant phases\n";
++}
