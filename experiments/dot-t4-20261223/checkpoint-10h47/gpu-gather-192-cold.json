@@ -1,0 +1,1455 @@
+{
+  "direct_gather_same_binary": {
+    "after": "/content/golx_t4_benchmark/direct-gather-actual/golx-on",
+    "backend": "gpu",
+    "before": "/content/golx_t4_benchmark/direct-gather-actual/golx-off",
+    "cases": {
+      "G5_gun_B3S23_soup": {
+        "engine_s": {
+          "after": 1.4931,
+          "before": 1.5064,
+          "speedup": 1.0089076418190341
+        },
+        "trials": {
+          "after": [
+            {
+              "engine_s": 1.5116,
+              "wall_s": 1.6469035520003672
+            },
+            {
+              "engine_s": 1.4743,
+              "wall_s": 1.6101403109987587
+            },
+            {
+              "engine_s": 1.7179,
+              "wall_s": 1.859714164000252
+            },
+            {
+              "engine_s": 1.4931,
+              "wall_s": 1.6279269400001795
+            },
+            {
+              "engine_s": 1.4813,
+              "wall_s": 1.6159953529986524
+            }
+          ],
+          "before": [
+            {
+              "engine_s": 1.5064,
+              "wall_s": 1.6410443870008748
+            },
+            {
+              "engine_s": 1.4798,
+              "wall_s": 1.6209173030001693
+            },
+            {
+              "engine_s": 2.3605,
+              "wall_s": 2.5092705100014427
+            },
+            {
+              "engine_s": 1.4994,
+              "wall_s": 1.6464619279995532
+            },
+            {
+              "engine_s": 1.5375,
+              "wall_s": 1.6733651559989084
+            }
+          ]
+        },
+        "wall_s": {
+          "after": 1.6279269400001795,
+          "before": 1.6464619279995532,
+          "speedup": 1.011385638718757
+        }
+      },
+      "G6_gun_B3S23_reaction": {
+        "engine_s": {
+          "after": 0.6614,
+          "before": 0.6574,
+          "speedup": 0.9939522225582098
+        },
+        "trials": {
+          "after": [
+            {
+              "engine_s": 0.9001,
+              "wall_s": 1.0728925999992498
+            },
+            {
+              "engine_s": 0.9051,
+              "wall_s": 1.0723574359999475
+            },
+            {
+              "engine_s": 0.6584,
+              "wall_s": 0.794169591001264
+            },
+            {
+              "engine_s": 0.6614,
+              "wall_s": 0.7970372440013307
+            },
+            {
+              "engine_s": 0.6542,
+              "wall_s": 0.7902230790004978
+            }
+          ],
+          "before": [
+            {
+              "engine_s": 0.6574,
+              "wall_s": 0.7938331910008856
+            },
+            {
+              "engine_s": 0.9162,
+              "wall_s": 1.084999100999994
+            },
+            {
+              "engine_s": 0.6821,
+              "wall_s": 0.8257528930007538
+            },
+            {
+              "engine_s": 0.652,
+              "wall_s": 0.7873725750014273
+            },
+            {
+              "engine_s": 0.6486,
+              "wall_s": 0.7861082720010018
+            }
+          ]
+        },
+        "wall_s": {
+          "after": 0.7970372440013307,
+          "before": 0.7938331910008856,
+          "speedup": 0.9959800460711723
+        }
+      }
+    },
+    "quick": false,
+    "threads": 2,
+    "warmup": 1
+  },
+  "direct_gather_seven": {
+    "G4-flags-0.bin": true,
+    "G4-flags-1.bin": true,
+    "G5-flags-0.bin": true,
+    "G5-flags-1.bin": true,
+    "G6-flags-0.bin": true,
+    "G6-flags-1.bin": true,
+    "G6-seeds.bin": true
+  },
+  "isolated_t4_wait_medians": {
+    "0": {
+      "thread_cpu": 0.031415245,
+      "wall": 0.031419545
+    },
+    "1": {
+      "thread_cpu": 5.7614999999999996e-05,
+      "wall": 0.031578365
+    }
+  },
+  "isolated_t4_wait_raw": [
+    [
+      0,
+      0.03161601,
+      0.03161025
+    ],
+    [
+      1,
+      0.03721968,
+      5.824e-05
+    ],
+    [
+      1,
+      0.03793073,
+      5.141e-05
+    ],
+    [
+      0,
+      0.03778786,
+      0.03777141
+    ],
+    [
+      0,
+      0.03741014,
+      0.03740614
+    ],
+    [
+      1,
+      0.03751622,
+      5.939e-05
+    ],
+    [
+      1,
+      0.03437249,
+      5.184e-05
+    ],
+    [
+      0,
+      0.03171763,
+      0.03171391
+    ],
+    [
+      0,
+      0.03172584,
+      0.03172214
+    ],
+    [
+      1,
+      0.0318541,
+      6.015e-05
+    ],
+    [
+      1,
+      0.03153507,
+      6.344e-05
+    ],
+    [
+      0,
+      0.03141836,
+      0.03141469
+    ],
+    [
+      0,
+      0.03140402,
+      0.03140057
+    ],
+    [
+      1,
+      0.03154276,
+      4.626e-05
+    ],
+    [
+      1,
+      0.03151889,
+      5.032e-05
+    ],
+    [
+      0,
+      0.03144393,
+      0.03142282
+    ],
+    [
+      0,
+      0.03141222,
+      0.03140859
+    ],
+    [
+      1,
+      0.03155234,
+      6.343e-05
+    ],
+    [
+      1,
+      0.03153644,
+      4.772e-05
+    ],
+    [
+      0,
+      0.03141966,
+      0.03139716
+    ],
+    [
+      0,
+      0.03141827,
+      0.03141448
+    ],
+    [
+      1,
+      0.03161537,
+      5.782e-05
+    ],
+    [
+      1,
+      0.03160439,
+      5.741e-05
+    ],
+    [
+      0,
+      0.03141943,
+      0.0314158
+    ]
+  ],
+  "resident192_g1_actual": {
+    "after": "/content/golx_t4_benchmark/resident24-prod-candidate/golx-192",
+    "backend": "gpu",
+    "before": "/content/golx_t4_benchmark/resident24-prod-candidate/golx-off",
+    "cases": {
+      "G1_soup_B3S23": {
+        "engine_s": {
+          "after": 3.370058,
+          "before": 2.522495,
+          "speedup": 0.7485019545657671
+        },
+        "trials": {
+          "after": [
+            {
+              "engine_s": 3.359887,
+              "wall_s": 3.5366291200007254
+            },
+            {
+              "engine_s": 3.424608,
+              "wall_s": 3.6195681580011296
+            },
+            {
+              "engine_s": 3.422563,
+              "wall_s": 3.6019387380001717
+            },
+            {
+              "engine_s": 3.363379,
+              "wall_s": 3.546639490999951
+            },
+            {
+              "engine_s": 3.370058,
+              "wall_s": 3.5493380619991513
+            }
+          ],
+          "before": [
+            {
+              "engine_s": 2.522495,
+              "wall_s": 2.7245272749987635
+            },
+            {
+              "engine_s": 3.568807,
+              "wall_s": 3.7182079829999566
+            },
+            {
+              "engine_s": 2.449476,
+              "wall_s": 2.65474658399944
+            },
+            {
+              "engine_s": 3.597815,
+              "wall_s": 3.796202859999539
+            },
+            {
+              "engine_s": 2.439201,
+              "wall_s": 2.64426743399963
+            }
+          ]
+        },
+        "wall_s": {
+          "after": 3.5493380619991513,
+          "before": 2.7245272749987635,
+          "speedup": 0.7676156025172152
+        }
+      }
+    },
+    "quick": false,
+    "threads": 2,
+    "warmup": 1
+  },
+  "resident192_stats": "[golx soup] rule=B3/S23 sym=C1 seed=gpubench_b3s23_ backend=gpu soups=100000 threads=2 elapsed=3.3861s rate=29532.2 soups/s\n  stage_a_stabilized=30164 stage_b_promoted=69836 total_objects=1875364 unique_apgcodes=2825\n      639345  xs4_33\n      330939  xs6_696\n      254362  xp2_7\n      191854  xq4_153\n       94033  xs7_2596\n       89591  xs5_253\n       66247  xs6_356\n       55845  xp2_s01110szw222\n       23025  xp2_1110s\n       19713  xs4_252\nGOLX_R24_BATCH groups=134 jobs=7453 accepted_waves=443947 capacity=3 H2D=12910032 D2H=26339992 evolve_ms=1710.924 driver_ms=1936.497\nGOLX_R24_BATCH groups=119 jobs=6762 accepted_waves=396552 capacity=4 H2D=11923356 D2H=22938516 evolve_ms=1476.399 driver_ms=1700.874\n",
+  "v2_cold_profiles": {
+    "G2": {
+      "binary": "/content/golx_t4_benchmark/combined-t4-v2/golx",
+      "device_kernel_union_s": 0.032599962,
+      "first_long_apis_ms": [
+        [
+          "cudaMalloc_v3020",
+          14.806,
+          167.511
+        ],
+        [
+          "cudaHostAlloc_v3020",
+          183.44,
+          1.448
+        ],
+        [
+          "cudaMemcpyToSymbol_v3020",
+          186.119,
+          7.141
+        ],
+        [
+          "cudaStreamSynchronize_v3020",
+          194.29,
+          9.762
+        ],
+        [
+          "cudaHostAlloc_v3020",
+          204.054,
+          1.572
+        ]
+      ],
+      "kernel_span_s": 0.125624603,
+      "kernels": [
+        [
+          "stage_b_128_kernel",
+          4,
+          0.018240573
+        ],
+        [
+          "stage_a_pipeline_kernel",
+          4,
+          0.008033722
+        ],
+        [
+          "stage_b2_256_kernel",
+          4,
+          0.005593909
+        ],
+        [
+          "generate_soup_seeds_kernel",
+          4,
+          0.000731758
+        ]
+      ],
+      "runtime": [
+        [
+          "cudaMalloc_v3020",
+          33,
+          0.169683169,
+          0.167511171
+        ],
+        [
+          "cudaStreamSynchronize_v3020",
+          10,
+          0.010006606,
+          0.009761785
+        ],
+        [
+          "cudaMemcpyToSymbol_v3020",
+          2,
+          0.007158383,
+          0.007141092
+        ],
+        [
+          "cudaHostAlloc_v3020",
+          4,
+          0.003053545,
+          0.001572303
+        ],
+        [
+          "cudaLaunchKernel_v7000",
+          16,
+          0.001070574,
+          0.000314443
+        ],
+        [
+          "cudaMemcpyAsync_v3020",
+          28,
+          0.000213323,
+          2.5318e-05
+        ],
+        [
+          "cudaStreamCreateWithFlags_v5000",
+          2,
+          6.1422e-05,
+          5.089e-05
+        ],
+        [
+          "cudaMemsetAsync_v3020",
+          4,
+          4.4929e-05,
+          1.9325e-05
+        ],
+        [
+          "cudaMemcpy_v3020",
+          1,
+          8.263e-06,
+          8.263e-06
+        ],
+        [
+          "cuKernelGetName",
+          16,
+          6.219e-06,
+          8.52e-07
+        ],
+        [
+          "cuLibraryGetKernel",
+          4,
+          4.159e-06,
+          1.29e-06
+        ],
+        [
+          "cuModuleGetLoadingMode",
+          1,
+          9.4e-07,
+          9.4e-07
+        ]
+      ],
+      "runtime_api_union_s": 0.191311532,
+      "stdout": "[golx soup] rule=B3/S2-i34q sym=C1 seed=gpubench_tlife_ backend=gpu soups=50000 threads=2 elapsed=0.3554s rate=140704.4 soups/s\n  stage_a_stabilized=24273 stage_b_promoted=25727 total_objects=206092 unique_apgcodes=477\n       81137  xs4_33\n       42298  xs6_696\n       14836  xs7_2596\n       13757  xq5_27\n       13425  xq4_153\n        9598  xs5_253\n        6732  xs8_69ic\n        6331  xs8_6996\n        2871  xs6_356\n        2852  xs4_252\nCollecting data...\nGenerating '/tmp/nsys-report-dc7b.qdstrm'\n\n[1/1] [0%                          ] v2-cold-G2.nsys-rep\n[1/1] [0%                          ] v2-cold-G2.nsys-rep\n[1/1] [===========52%              ] v2-cold-G2.nsys-rep\n[1/1] [==============61%           ] v2-cold-G2.nsys-rep\n[1/1] [================69%         ] v2-cold-G2.nsys-rep\n[1/1] [=================73%        ] v2-cold-G2.nsys-rep\n[1/1] [==================76%       ] v2-cold-G2.nsys-rep\n[1/1] [==================78%       ] v2-cold-G2.nsys-rep\n[1/1] [===================79%      ] v2-cold-G2.nsys-rep\n[1/1] [===================80%      ] v2-cold-G2.nsys-rep\n[1/1] [========================100%] v2-cold-G2.nsys-rep\n[1/1] [========================100%] v2-cold-G2.nsys-rep\nGenerated:\n\t/content/golx_t4_benchmark/reports/v2-cold-G2.nsys-rep\n"
+    },
+    "G4": {
+      "binary": "/content/golx_t4_benchmark/combined-t4-v2/golx",
+      "device_kernel_union_s": 0.052906339,
+      "first_long_apis_ms": [
+        [
+          "cudaStreamCreateWithFlags_v5000",
+          0.781,
+          185.953
+        ],
+        [
+          "cudaHostAlloc_v3020",
+          186.887,
+          1.016
+        ],
+        [
+          "cudaMemcpyToSymbolAsync_v3020",
+          188.153,
+          2.652
+        ],
+        [
+          "cudaStreamSynchronize_v3020",
+          191.036,
+          13.934
+        ],
+        [
+          "cudaStreamSynchronize_v3020",
+          205.104,
+          30.48
+        ],
+        [
+          "cudaStreamSynchronize_v3020",
+          235.841,
+          5.141
+        ],
+        [
+          "cudaMemcpyAsync_v3020",
+          243.512,
+          3.748
+        ]
+      ],
+      "kernel_span_s": 0.055863481,
+      "kernels": [
+        [
+          "gun_stage_b_128_kernel",
+          1,
+          0.030478382
+        ],
+        [
+          "gun_stage_a_kernel",
+          1,
+          0.013250328
+        ],
+        [
+          "gun_stage_c_256_kernel",
+          1,
+          0.005133697
+        ],
+        [
+          "exact_checkpoint_kernel",
+          1,
+          0.003339277
+        ],
+        [
+          "gun_generate_rows",
+          1,
+          0.000704655
+        ]
+      ],
+      "runtime": [
+        [
+          "cudaStreamCreateWithFlags_v5000",
+          1,
+          0.185952774,
+          0.185952774
+        ],
+        [
+          "cudaStreamSynchronize_v3020",
+          4,
+          0.049559893,
+          0.030479717
+        ],
+        [
+          "cudaMemcpyAsync_v3020",
+          7,
+          0.003824589,
+          0.003748417
+        ],
+        [
+          "cudaMemcpyToSymbolAsync_v3020",
+          2,
+          0.002662113,
+          0.002651684
+        ],
+        [
+          "cudaHostAlloc_v3020",
+          2,
+          0.001020549,
+          0.001016073
+        ],
+        [
+          "cudaLaunchKernel_v7000",
+          5,
+          0.000569031,
+          0.000240008
+        ],
+        [
+          "cudaMalloc_v3020",
+          10,
+          0.000361987,
+          0.000141885
+        ],
+        [
+          "cudaMemsetAsync_v3020",
+          3,
+          3.4971e-05,
+          2.9289e-05
+        ],
+        [
+          "cuLibraryGetKernel",
+          5,
+          4.543e-06,
+          1.36e-06
+        ],
+        [
+          "cuKernelGetName",
+          5,
+          2.182e-06,
+          5.76e-07
+        ],
+        [
+          "cuModuleGetLoadingMode",
+          1,
+          1.063e-06,
+          1.063e-06
+        ]
+      ],
+      "runtime_api_union_s": 0.243993695,
+      "stdout": "b2ob3o$bo3b2o2bo$2o5b2o$2o3$3b2o!\n  [35] yl160_gc2g1eky9ke1g2cgz0394a951y7159a493 p=160 ship=xq5_27 ship_p=5 (-1,0) x2\nx = 9, y = 27, rule = B3/S2-i34q\n4bo$2b2ob2o$bo3bo2bo$4bo2bo$o5bobo$b3obo2bo$2bob2obo$5bo12$5bo$2bob2ob\no$b3obo2bo$o5bobo$4bo2bo$bo3bo2bo$2b2ob2o$4bo!\n  [36] yl160_sm16sy9s61msz0121yb121 p=160 ship=xq5_27 ship_p=5 (-1,0) x2\nx = 7, y = 23, rule = B3/S2-i34q\n2b3o$b2ob2o$o5bo$b2o2bo$2b3o14$2b3o$b2o2bo$o5bo$b2ob2o$2b3o!\n  [37] yl160_sm733kggy5ggk337msz02a523y9325a2 p=160 ship=xq5_27 ship_p=5 (1,0) x2\nx = 9, y = 25, rule = B3/S2-i34q\n4b3o$2bobob2o$obo3b3o$bobo3b2o$2bo4b2o$2b3obo$4bo$4bo10$4bo$4bo$2b3obo\n$2bo4b2o$bobo3b2o$obo3b3o$2bobob2o$4b3o!\n  [38] yl160_8umpmm8y18mmpmu8zw1211y31121 p=160 ship=xq5_27 ship_p=5 (1,0) x2\nx = 7, y = 19, rule = B3/S2-i34q\n3bo$b4o$b2ob2o$o2b2obo$b2ob2o$b2ob2o$3bo6$3bo$b2ob2o$b2ob2o$o2b2obo$b\n2ob2o$b4o$3bo!\n  [39] yl160_goomf53a48z36e5ceezzzsmnq377z0116fac521 p=160 ship=xq5_27 ship_p=5 (1,0) x2\nx = 10, y = 29, rule = B3/S2-i34q\n3b3o$2b2ob2o$bo2b3o$obo2bob2o$6b4o$6bo2bo$3b2o2b3o$3b6o$3b3obo12$3b3ob\no$3b6o$3b2o2b3o$6bo2bo$6b4o$obo2bob2o$bo2b3o$2b2ob2o$3b3o!\n  [40] yl160_kqjpr2coxoc2rpjqkzy03731x1373 p=160 ship=xq5_27 ship_p=5 (1,0) x2\nx = 8, y = 19, rule = B3/S2-i34q\n2bobo$bob2o$2o2bo$o2b2o$2ob4o$bo3b3o$2b2ob2o$3b3o4$3b3o$2b2ob2o$bo3b3o\n$2ob4o$o2b2o$2o2bo$bob2o$2bobo!\n  [41] yl160_c201hmsz013231zz0go8ogz680ghd7 p=160 ship=xq5_27 ship_p=5 (-1,0) x2\nx = 7, y = 25, rule = B3/S2-i34q\n2b2o$bo3bo$2o4bo$o5bo$3o$b2ob2o$2b3o12$2b3o$b2ob2o$3o$o5bo$2o4bo$bo3bo\n$2b2o!\n  [42] yl160_0g0g051bc48gy3g84cb150g0gz12010s4o101y5101o4s01021 p=160 ship=xq5_27 ship_p=5 (-1,0) x2\nx = 10, y = 31, rule = B3/S2-i34q\n4bo$3bobo2$4b2o2$3o4bobo$2bo6bo$2o4bob2o$4bob2o$7bo$4bobo$5bo8$5bo$4bo\nbo$7bo$4bob2o$2o4bob2o$2bo6bo$3o4bobo2$4b2o2$3bobo$4bo!\n  [43] yl160_8mu9mm8y78mm9um8zw1311y91131 p=160 ship=xq5_27 ship_p=5 (-1,0) x2\nx = 7, y = 25, rule = B3/S2-i34q\n3bo$b2obo$b5o$o2bob2o$b2ob2o$b2ob2o$3bo12$3bo$b2ob2o$b2ob2o$o2bob2o$b\n5o$b2obo$3bo!\n  [44] yl160_6fc57b6y56b75cf6z06yf6 p=160 ship=xq5_27 ship_p=5 (1,0) x2\nx = 8, y = 23, rule = B3/S2-i34q\nb2o$4o2b2o$2b2o$obo$3o$2obo$b2o10$b2o$2obo$3o$obo$2b2o$4o2b2o$b2o!\n  [45] yl160_3vy9v3 p=160 ship=xq5_27 ship_p=5 (-1,0) x2\nx = 5, y = 17, rule = B3/S2-i34q\n3b2o$5o14$5o$3b2o!\n  [46] yl160_6957y57596 p=160 ship=xq5_27 ship_p=5 (1,0) x2\nx = 4, y = 17, rule = B3/S2-i34q\nb2o$o2bo$obo$3o10$3o$obo$o2bo$b2o!\nCollecting data...\nGenerating '/tmp/nsys-report-f4cd.qdstrm'\n\n[1/1] [0%                          ] v2-cold-G4.nsys-rep\n[1/1] [0%                          ] v2-cold-G4.nsys-rep\n[1/1] [13%                         ] v2-cold-G4.nsys-rep\n[1/1] [====26%                     ] v2-cold-G4.nsys-rep\n[1/1] [==============63%           ] v2-cold-G4.nsys-rep\n[1/1] [================69%         ] v2-cold-G4.nsys-rep\n[1/1] [=================74%        ] v2-cold-G4.nsys-rep\n[1/1] [==================76%       ] v2-cold-G4.nsys-rep\n[1/1] [==================78%       ] v2-cold-G4.nsys-rep\n[1/1] [===================79%      ] v2-cold-G4.nsys-rep\n[1/1] [========================100%] v2-cold-G4.nsys-rep\n[1/1] [========================100%] v2-cold-G4.nsys-rep\nGenerated:\n\t/content/golx_t4_benchmark/reports/v2-cold-G4.nsys-rep\n"
+    }
+  },
+  "v2_host_cold_phases": {
+    "G2": [
+      {
+        "elapsed": 0.340119,
+        "raw": [
+          [
+            "soup.begin",
+            0,
+            0,
+            0
+          ],
+          [
+            "soup.rule_plan",
+            0.00010589,
+            5.548e-05,
+            5.654e-05
+          ],
+          [
+            "soup.ash_plan",
+            0.00030501,
+            0.00024434,
+            0.00024539
+          ],
+          [
+            "soup.ship_plan",
+            0.00080063,
+            0.00072917,
+            0.00073009
+          ],
+          [
+            "soup.workers",
+            0.00704284,
+            0.00692525,
+            0.00692537
+          ],
+          [
+            "soup.pipeline.begin",
+            0.00719542,
+            0.00703607,
+            0.00703701
+          ],
+          [
+            "soup.on_view.begin",
+            0.19460125,
+            0.18363819,
+            0.18331029
+          ],
+          [
+            "soup.on_view.end",
+            0.2629975,
+            0.2520554,
+            0.21753564
+          ],
+          [
+            "soup.on_view.begin",
+            0.26320818,
+            0.2522659,
+            0.2177463
+          ],
+          [
+            "soup.on_view.end",
+            0.30193682,
+            0.29092336,
+            0.23772424
+          ],
+          [
+            "soup.on_view.begin",
+            0.30210848,
+            0.2910949,
+            0.23789581
+          ],
+          [
+            "soup.on_view.end",
+            0.33669648,
+            0.32563456,
+            0.25257527
+          ],
+          [
+            "soup.on_view.begin",
+            0.33675998,
+            0.32569767,
+            0.25263851
+          ],
+          [
+            "soup.on_view.end",
+            0.33973488,
+            0.32867225,
+            0.25265961
+          ],
+          [
+            "soup.pipeline.end",
+            0.33976013,
+            0.32869688,
+            0.2526846
+          ],
+          [
+            "soup.after_stop",
+            0.33982509,
+            0.32876212,
+            0.25271198
+          ]
+        ],
+        "signature": "d5576271794e81d00dcd4a6f1353c59b5405d543ad9ae70e1a0adb3822a94c69"
+      },
+      {
+        "elapsed": 0.29149,
+        "raw": [
+          [
+            "soup.begin",
+            0,
+            0,
+            0
+          ],
+          [
+            "soup.rule_plan",
+            7.089e-05,
+            2.922e-05,
+            2.989e-05
+          ],
+          [
+            "soup.ash_plan",
+            0.00017667,
+            0.00012576,
+            0.00012638
+          ],
+          [
+            "soup.ship_plan",
+            0.00052638,
+            0.00046578,
+            0.00046612
+          ],
+          [
+            "soup.workers",
+            0.00657238,
+            0.00643197,
+            0.00643214
+          ],
+          [
+            "soup.pipeline.begin",
+            0.00666031,
+            0.00651864,
+            0.00651927
+          ],
+          [
+            "soup.on_view.begin",
+            0.17722393,
+            0.17166032,
+            0.17145047
+          ],
+          [
+            "soup.on_view.end",
+            0.22775934,
+            0.23995083,
+            0.21310278
+          ],
+          [
+            "soup.on_view.begin",
+            0.22797239,
+            0.24016328,
+            0.21331541
+          ],
+          [
+            "soup.on_view.end",
+            0.25672123,
+            0.27931329,
+            0.23695176
+          ],
+          [
+            "soup.on_view.begin",
+            0.25688903,
+            0.27948335,
+            0.23711938
+          ],
+          [
+            "soup.on_view.end",
+            0.28779922,
+            0.31322027,
+            0.25407771
+          ],
+          [
+            "soup.on_view.begin",
+            0.28788837,
+            0.31327523,
+            0.25413291
+          ],
+          [
+            "soup.on_view.end",
+            0.29107602,
+            0.31627686,
+            0.25712705
+          ],
+          [
+            "soup.pipeline.end",
+            0.29112739,
+            0.31630123,
+            0.25715182
+          ],
+          [
+            "soup.after_stop",
+            0.2912045,
+            0.31632346,
+            0.257171
+          ]
+        ],
+        "signature": "d5576271794e81d00dcd4a6f1353c59b5405d543ad9ae70e1a0adb3822a94c69"
+      },
+      {
+        "elapsed": 0.258465,
+        "raw": [
+          [
+            "soup.begin",
+            0,
+            0,
+            0
+          ],
+          [
+            "soup.rule_plan",
+            0.00010108,
+            4.849e-05,
+            4.904e-05
+          ],
+          [
+            "soup.ash_plan",
+            0.00023729,
+            0.0001673,
+            0.00016794
+          ],
+          [
+            "soup.ship_plan",
+            0.00062354,
+            0.00054093,
+            0.0005413
+          ],
+          [
+            "soup.workers",
+            0.00707292,
+            0.00694202,
+            0.0069422
+          ],
+          [
+            "soup.pipeline.begin",
+            0.00719817,
+            0.0070266,
+            0.0070272
+          ],
+          [
+            "soup.on_view.begin",
+            0.16225785,
+            0.16043657,
+            0.16017063
+          ],
+          [
+            "soup.on_view.end",
+            0.2019078,
+            0.22985275,
+            0.19554914
+          ],
+          [
+            "soup.on_view.begin",
+            0.20211078,
+            0.23005445,
+            0.19575147
+          ],
+          [
+            "soup.on_view.end",
+            0.2340919,
+            0.271716,
+            0.21386994
+          ],
+          [
+            "soup.on_view.begin",
+            0.23425824,
+            0.27188265,
+            0.21403664
+          ],
+          [
+            "soup.on_view.end",
+            0.25603921,
+            0.30649236,
+            0.23368588
+          ],
+          [
+            "soup.on_view.begin",
+            0.25612253,
+            0.30657536,
+            0.23376883
+          ],
+          [
+            "soup.on_view.end",
+            0.25812627,
+            0.30885445,
+            0.23577222
+          ],
+          [
+            "soup.pipeline.end",
+            0.2581608,
+            0.30888868,
+            0.2358066
+          ],
+          [
+            "soup.after_stop",
+            0.25824999,
+            0.30891013,
+            0.23582785
+          ]
+        ],
+        "signature": "d5576271794e81d00dcd4a6f1353c59b5405d543ad9ae70e1a0adb3822a94c69"
+      },
+      {
+        "elapsed": 0.28575,
+        "raw": [
+          [
+            "soup.begin",
+            0,
+            0,
+            0
+          ],
+          [
+            "soup.rule_plan",
+            2.692e-05,
+            2.496e-05,
+            2.596e-05
+          ],
+          [
+            "soup.ash_plan",
+            0.0001303,
+            0.00012856,
+            0.00012948
+          ],
+          [
+            "soup.ship_plan",
+            0.00040443,
+            0.00040252,
+            0.00040354
+          ],
+          [
+            "soup.workers",
+            0.00726995,
+            0.00719662,
+            0.00718438
+          ],
+          [
+            "soup.pipeline.begin",
+            0.00741677,
+            0.00729526,
+            0.00728358
+          ],
+          [
+            "soup.on_view.begin",
+            0.15674316,
+            0.15653103,
+            0.15621583
+          ],
+          [
+            "soup.on_view.end",
+            0.21315809,
+            0.23117781,
+            0.19705494
+          ],
+          [
+            "soup.on_view.begin",
+            0.21337367,
+            0.23139375,
+            0.19727092
+          ],
+          [
+            "soup.on_view.end",
+            0.24597734,
+            0.27241274,
+            0.21324325
+          ],
+          [
+            "soup.on_view.begin",
+            0.24628518,
+            0.2725713,
+            0.21340173
+          ],
+          [
+            "soup.on_view.end",
+            0.28176282,
+            0.30774162,
+            0.23148362
+          ],
+          [
+            "soup.on_view.begin",
+            0.28184939,
+            0.30782717,
+            0.23156958
+          ],
+          [
+            "soup.on_view.end",
+            0.2853364,
+            0.31126605,
+            0.23500086
+          ],
+          [
+            "soup.pipeline.end",
+            0.28538842,
+            0.31129026,
+            0.23502549
+          ],
+          [
+            "soup.after_stop",
+            0.28547623,
+            0.31131192,
+            0.23504426
+          ]
+        ],
+        "signature": "d5576271794e81d00dcd4a6f1353c59b5405d543ad9ae70e1a0adb3822a94c69"
+      },
+      {
+        "elapsed": 0.225679,
+        "raw": [
+          [
+            "soup.begin",
+            0,
+            0,
+            0
+          ],
+          [
+            "soup.rule_plan",
+            4.539e-05,
+            4.449e-05,
+            4.469e-05
+          ],
+          [
+            "soup.ash_plan",
+            0.00016309,
+            0.00016234,
+            0.00016256
+          ],
+          [
+            "soup.ship_plan",
+            0.00049435,
+            0.00049386,
+            0.00049397
+          ],
+          [
+            "soup.workers",
+            0.00557766,
+            0.00557703,
+            0.00557692
+          ],
+          [
+            "soup.pipeline.begin",
+            0.00570321,
+            0.00570192,
+            0.00570204
+          ],
+          [
+            "soup.on_view.begin",
+            0.14271692,
+            0.14283371,
+            0.14247174
+          ],
+          [
+            "soup.on_view.end",
+            0.17962855,
+            0.21594006,
+            0.17885994
+          ],
+          [
+            "soup.on_view.begin",
+            0.1798462,
+            0.21616034,
+            0.17908001
+          ],
+          [
+            "soup.on_view.end",
+            0.20241436,
+            0.25771092,
+            0.19827417
+          ],
+          [
+            "soup.on_view.begin",
+            0.2026055,
+            0.25785896,
+            0.19842245
+          ],
+          [
+            "soup.on_view.end",
+            0.2229683,
+            0.29581956,
+            0.21799971
+          ],
+          [
+            "soup.on_view.begin",
+            0.22303998,
+            0.29589076,
+            0.21807101
+          ],
+          [
+            "soup.on_view.end",
+            0.22531083,
+            0.29856876,
+            0.22034174
+          ],
+          [
+            "soup.pipeline.end",
+            0.22534888,
+            0.2986063,
+            0.22037956
+          ],
+          [
+            "soup.after_stop",
+            0.22544959,
+            0.29862993,
+            0.22040295
+          ]
+        ],
+        "signature": "d5576271794e81d00dcd4a6f1353c59b5405d543ad9ae70e1a0adb3822a94c69"
+      }
+    ],
+    "G4": [
+      {
+        "elapsed": 0.2867,
+        "raw": [
+          [
+            "gun.begin",
+            0,
+            0,
+            0
+          ],
+          [
+            "gun.available",
+            9.662e-05,
+            5.064e-05,
+            5.131e-05
+          ],
+          [
+            "gun.rule_plan",
+            0.00014692,
+            6.453e-05,
+            6.52e-05
+          ],
+          [
+            "gun.ship_plan",
+            0.00055315,
+            0.00046367,
+            0.00046419
+          ],
+          [
+            "gun.screen.begin",
+            0.00057361,
+            0.00047255,
+            0.00047329
+          ],
+          [
+            "gun.screen.end",
+            0.18859061,
+            0.17580598,
+            0.17554272
+          ],
+          [
+            "gun.checkpoint.end",
+            0.19430164,
+            0.18151703,
+            0.18125357
+          ],
+          [
+            "gun.verify.begin",
+            0.19433999,
+            0.18155241,
+            0.18129006
+          ],
+          [
+            "gun.verify.end",
+            0.28660349,
+            0.27366019,
+            0.22680238
+          ],
+          [
+            "gun.end",
+            0.28670299,
+            0.27375894,
+            0.22690149
+          ]
+        ],
+        "signature": "d7776d6fb73b48752dc1e7cfd7e4ea43389e0d6a6d35b33e32b754ce27cfd9c3"
+      },
+      {
+        "elapsed": 0.2675,
+        "raw": [
+          [
+            "gun.begin",
+            0,
+            0,
+            0
+          ],
+          [
+            "gun.available",
+            9.196e-05,
+            3.017e-05,
+            3.122e-05
+          ],
+          [
+            "gun.rule_plan",
+            0.00012355,
+            4.822e-05,
+            4.918e-05
+          ],
+          [
+            "gun.ship_plan",
+            0.00066232,
+            0.00056929,
+            0.00056996
+          ],
+          [
+            "gun.screen.begin",
+            0.00071478,
+            0.00059124,
+            0.00059237
+          ],
+          [
+            "gun.screen.end",
+            0.17407836,
+            0.15627021,
+            0.15610446
+          ],
+          [
+            "gun.checkpoint.end",
+            0.17971325,
+            0.16183928,
+            0.16167337
+          ],
+          [
+            "gun.verify.begin",
+            0.17977728,
+            0.16185386,
+            0.16168898
+          ],
+          [
+            "gun.verify.end",
+            0.26734869,
+            0.2491707,
+            0.2060023
+          ],
+          [
+            "gun.end",
+            0.26750259,
+            0.24927042,
+            0.20610238
+          ]
+        ],
+        "signature": "d7776d6fb73b48752dc1e7cfd7e4ea43389e0d6a6d35b33e32b754ce27cfd9c3"
+      },
+      {
+        "elapsed": 0.2029,
+        "raw": [
+          [
+            "gun.begin",
+            0,
+            0,
+            0
+          ],
+          [
+            "gun.available",
+            3.583e-05,
+            3.408e-05,
+            3.466e-05
+          ],
+          [
+            "gun.rule_plan",
+            4.659e-05,
+            4.468e-05,
+            4.539e-05
+          ],
+          [
+            "gun.ship_plan",
+            0.00035485,
+            0.00035358,
+            0.00035397
+          ],
+          [
+            "gun.screen.begin",
+            0.00039219,
+            0.0003905,
+            0.00039105
+          ],
+          [
+            "gun.screen.end",
+            0.1532179,
+            0.15304368,
+            0.15276067
+          ],
+          [
+            "gun.checkpoint.end",
+            0.15776066,
+            0.15758669,
+            0.15730328
+          ],
+          [
+            "gun.verify.begin",
+            0.1578088,
+            0.15763246,
+            0.15735001
+          ],
+          [
+            "gun.verify.end",
+            0.20278777,
+            0.24597414,
+            0.20159474
+          ],
+          [
+            "gun.end",
+            0.2028886,
+            0.24607536,
+            0.20169507
+          ]
+        ],
+        "signature": "d7776d6fb73b48752dc1e7cfd7e4ea43389e0d6a6d35b33e32b754ce27cfd9c3"
+      },
+      {
+        "elapsed": 0.2009,
+        "raw": [
+          [
+            "gun.begin",
+            0,
+            0,
+            0
+          ],
+          [
+            "gun.available",
+            3.745e-05,
+            3.628e-05,
+            3.677e-05
+          ],
+          [
+            "gun.rule_plan",
+            4.801e-05,
+            4.653e-05,
+            4.723e-05
+          ],
+          [
+            "gun.ship_plan",
+            0.00036572,
+            0.00036483,
+            0.00036528
+          ],
+          [
+            "gun.screen.begin",
+            0.00038856,
+            0.00038727,
+            0.00038784
+          ],
+          [
+            "gun.screen.end",
+            0.15086287,
+            0.15086438,
+            0.15058208
+          ],
+          [
+            "gun.checkpoint.end",
+            0.15528143,
+            0.155282,
+            0.1549999
+          ],
+          [
+            "gun.verify.begin",
+            0.1553265,
+            0.15532578,
+            0.15504407
+          ],
+          [
+            "gun.verify.end",
+            0.20076203,
+            0.24473058,
+            0.19969661
+          ],
+          [
+            "gun.end",
+            0.20087514,
+            0.24484458,
+            0.19981103
+          ]
+        ],
+        "signature": "d7776d6fb73b48752dc1e7cfd7e4ea43389e0d6a6d35b33e32b754ce27cfd9c3"
+      },
+      {
+        "elapsed": 0.1944,
+        "raw": [
+          [
+            "gun.begin",
+            0,
+            0,
+            0
+          ],
+          [
+            "gun.available",
+            3.913e-05,
+            3.765e-05,
+            3.834e-05
+          ],
+          [
+            "gun.rule_plan",
+            4.593e-05,
+            4.417e-05,
+            4.502e-05
+          ],
+          [
+            "gun.ship_plan",
+            0.00039343,
+            0.00039243,
+            0.00039294
+          ],
+          [
+            "gun.screen.begin",
+            0.00041881,
+            0.00041724,
+            0.00041801
+          ],
+          [
+            "gun.screen.end",
+            0.14349955,
+            0.14360564,
+            0.14330058
+          ],
+          [
+            "gun.checkpoint.end",
+            0.14770022,
+            0.14780654,
+            0.14750117
+          ],
+          [
+            "gun.verify.begin",
+            0.14774011,
+            0.14784388,
+            0.14753948
+          ],
+          [
+            "gun.verify.end",
+            0.19426981,
+            0.23858105,
+            0.19316197
+          ],
+          [
+            "gun.end",
+            0.19439869,
+            0.23871106,
+            0.19329211
+          ]
+        ],
+        "signature": "d7776d6fb73b48752dc1e7cfd7e4ea43389e0d6a6d35b33e32b754ce27cfd9c3"
+      }
+    ]
+  }
+}

@@ -1,0 +1,402 @@
+{
+  "actual_resident_chained_gpu_log": "samples 0 mode None R24CHAIN waves=0 events=0 edits=0 transfers=0 fallbacks=0\nCPU replay 38 handoffs / 0.040192s / 4590 objects only (not benchmark)\nsamples 0 mode 0 R24CHAIN waves=15038 events=230 edits=208 transfers=241 fallbacks=0\nCPU replay 38 handoffs / 0.999614s / 4590 objects only (not benchmark)\nR24CHAIN_GPU launches=241 successful=241 capacity=0 H2D=4923594 D2H=5085778\nsamples 0 mode 3 R24CHAIN waves=2774 events=55 edits=50 transfers=84 fallbacks=28\nCPU replay 38 handoffs / 0.373585s / 4590 objects only (not benchmark)\nR24CHAIN_GPU launches=84 successful=84 capacity=0 H2D=1036040 D2H=1129070\nsamples 0 mode -50 R24CHAIN waves=2605 events=70 edits=66 transfers=86 fallbacks=19\nCPU replay 38 handoffs / 0.399311s / 4590 objects only (not benchmark)\nR24CHAIN_GPU launches=86 successful=86 capacity=0 H2D=946310 D2H=1024584\nsamples 1 mode None R24CHAIN waves=0 events=0 edits=0 transfers=0 fallbacks=0\nCPU replay 38 handoffs / 0.087588s / 4590 objects only (not benchmark)\nsamples 1 mode 0 R24CHAIN waves=15038 events=230 edits=208 transfers=241 fallbacks=0\nCPU replay 38 handoffs / 0.882717s / 4590 objects only (not benchmark)\nR24CHAIN_GPU launches=241 successful=241 capacity=0 H2D=4923594 D2H=5085778\nsamples 1 mode 3 R24CHAIN waves=2774 events=55 edits=50 transfers=84 fallbacks=28\nCPU replay 38 handoffs / 0.438099s / 4590 objects only (not benchmark)\nR24CHAIN_GPU launches=84 successful=84 capacity=0 H2D=1036040 D2H=1129070\nsamples 1 mode -50 R24CHAIN waves=2605 events=70 edits=66 transfers=86 fallbacks=19\nCPU replay 38 handoffs / 0.436116s / 4590 objects only (not benchmark)\nR24CHAIN_GPU launches=86 successful=86 capacity=0 H2D=946310 D2H=1024584\nIn file included from /content/golx_t4_benchmark/isolated-resident-oracle/tests/resident24/control24.hpp:2,\n                 from /content/golx_t4_benchmark/resident-native-chain-actual/chain.cpp:1:\n/content/golx_t4_benchmark/isolated-resident-oracle/tests/resident24/state24.hpp: In member function âvoid r24::State<C>::apply_rows(int, const r24::Update&, bool)â:\n/content/golx_t4_benchmark/isolated-resident-oracle/tests/resident24/state24.hpp:75:9: warning: this âifâ clause does not guard... [-Wmisleading-indentation]\n   75 |         if(!(o.flags&15u))return;auto& a=t[i];\n      |         ^~\n/content/golx_t4_benchmark/isolated-resident-oracle/tests/resident24/state24.hpp:75:34: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the âifâ\n   75 |         if(!(o.flags&15u))return;auto& a=t[i];\n      |                                  ^~~~\n/content/golx_t4_benchmark/isolated-resident-oracle/tests/resident24/state24.hpp: In member function âvoid r24::State<C>::flags(r24::u8)â:\n/content/golx_t4_benchmark/isolated-resident-oracle/tests/resident24/state24.hpp:80:9: warning: this âifâ clause does not guard... [-Wmisleading-indentation]\n   80 |         if(!ne)return;bool b1=f&1,b2=f&2,b3=f&4,b4=f&8;\n      |         ^~\n/content/golx_t4_benchmark/isolated-resident-oracle/tests/resident24/state24.hpp:80:23: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the âifâ\n   80 |         if(!ne)return;bool b1=f&1,b2=f&2,b3=f&4,b4=f&8;\n      |                       ^~~~\n/content/golx_t4_benchmark/isolated-resident-oracle/tests/resident24/control24.hpp: In function âbool r24::actual_peel(const State<C>&, const Track*, int, int, bool&)â:\n/content/golx_t4_benchmark/isolated-resident-oracle/tests/resident24/control24.hpp:75:17: warning: this âifâ clause does not guard... [-Wmisleading-indentation]\n   75 |                 if(o.x<edge.x0)edge.x0=o.x;if(o.y<edge.y0)edge.y0=o.y;\n      |                 ^~\n/content/golx_t4_benchmark/isolated-resident-oracle/tests/resident24/control24.hpp:75:44: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the âifâ\n   75 |                 if(o.x<edge.x0)edge.x0=o.x;if(o.y<edge.y0)edge.y0=o.y;\n      |                                            ^~\n/content/golx_t4_benchmark/isolated-resident-oracle/tests/resident24/control24.hpp:76:17: warning: this âifâ clause does not guard... [-Wmisleading-indentation]\n   76 |                 if(o.x>edge.x1)edge.x1=o.x;if(o.y>edge.y1)edge.y1=o.y;}}\n      |                 ^~\n/content/golx_t4_benchmark/isolated-resident-oracle/tests/resident24/control24.hpp:76:44: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the âifâ\n   76 |                 if(o.x>edge.x1)edge.x1=o.x;if(o.y>edge.y1)edge.y1=o.y;}}\n      |                                            ^~\n/content/golx_t4_benchmark/isolated-resident-oracle/tests/resident24/control24.hpp: In function âr24::Gate r24::pre(const State<C>&, const Control&)â:\n/content/golx_t4_benchmark/isolated-resident-oracle/tests/resident24/control24.hpp:107:5: warning: this âifâ clause does not guard... [-Wmisleading-indentation]\n  107 |     if(c.limit-c.at<4)return Gate::tail;return Gate::run;\n      |     ^~\n/content/golx_t4_benchmark/isolated-resident-oracle/tests/resident24/control24.hpp:107:41: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the âifâ\n  107 |     if(c.limit-c.at<4)return Gate::tail;return Gate::run;\n      |                                         ^~~~~~\n/content/golx_t4_benchmark/isolated-resident-oracle/tests/resident24/replay.cpp: In function âint main(int, char**)â:\n/content/golx_t4_benchmark/isolated-resident-oracle/tests/resident24/replay.cpp:40:5: warning: this âifâ clause does not guard... [-Wmisleading-indentation]\n   40 |     if(argc<2)return 2;cuda::load(argv[1]);\n      |     ^~\n/content/golx_t4_benchmark/isolated-resident-oracle/tests/resident24/replay.cpp:40:24: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the âifâ\n   40 |     if(argc<2)return 2;cuda::load(argv[1]);\n      |                        ^~~~\n",
+  "actual_resident_runtime": "[golx soup] rule=B3/S23 sym=C1 seed=gpubench_b3s23_ backend=gpu soups=100000 threads=2 elapsed=4.4510s rate=22466.7 soups/s\n  stage_a_stabilized=30164 stage_b_promoted=69836 total_objects=1875364 unique_apgcodes=2825\n      639345  xs4_33\n      330939  xs6_696\n      254362  xp2_7\n      191854  xq4_153\n       94033  xs7_2596\n       89591  xs5_253\n       66247  xs6_356\n       55845  xp2_s01110szw222\n       23025  xp2_1110s\n       19713  xs4_252\nGOLX_R24_BATCH groups=182 jobs=6778 accepted_waves=395525 capacity=3 H2D=11878640 D2H=23522188 evolve_ms=2079.608 driver_ms=2367.628\nGOLX_R24_BATCH groups=188 jobs=7060 accepted_waves=417557 capacity=2 H2D=12386176 D2H=24187052 evolve_ms=2080.252 driver_ms=2388.438\n",
+  "bounded_components_actual_t4": {
+    "after": "/content/golx_t4_benchmark/gun-window-components/golx-on",
+    "backend": "gpu",
+    "before": "/content/golx_t4_benchmark/gun-window-components/golx-off",
+    "cases": {
+      "G4_gun_INT_soup": {
+        "engine_s": {
+          "after": 0.227,
+          "before": 0.2047,
+          "speedup": 0.9017621145374449
+        },
+        "trials": {
+          "after": [
+            {
+              "engine_s": 0.227,
+              "wall_s": 0.4298532009997871
+            },
+            {
+              "engine_s": 0.2276,
+              "wall_s": 0.38549381899974833
+            },
+            {
+              "engine_s": 0.1985,
+              "wall_s": 0.3324287330005973
+            }
+          ],
+          "before": [
+            {
+              "engine_s": 0.2223,
+              "wall_s": 0.43111800200040307
+            },
+            {
+              "engine_s": 0.2047,
+              "wall_s": 0.3548353579999457
+            },
+            {
+              "engine_s": 0.2037,
+              "wall_s": 0.34265136099929805
+            }
+          ]
+        },
+        "wall_s": {
+          "after": 0.38549381899974833,
+          "before": 0.3548353579999457,
+          "speedup": 0.9204696431207302
+        }
+      },
+      "G5_gun_B3S23_soup": {
+        "engine_s": {
+          "after": 1.5644,
+          "before": 1.5199,
+          "speedup": 0.9715545896190233
+        },
+        "trials": {
+          "after": [
+            {
+              "engine_s": 2.0463,
+              "wall_s": 2.2071925700001884
+            },
+            {
+              "engine_s": 1.5644,
+              "wall_s": 1.704225948000385
+            },
+            {
+              "engine_s": 1.4758,
+              "wall_s": 1.6133972479992735
+            }
+          ],
+          "before": [
+            {
+              "engine_s": 2.1083,
+              "wall_s": 2.303818395000235
+            },
+            {
+              "engine_s": 1.47,
+              "wall_s": 1.6059510570003113
+            },
+            {
+              "engine_s": 1.5199,
+              "wall_s": 1.6550457430003007
+            }
+          ]
+        },
+        "wall_s": {
+          "after": 1.704225948000385,
+          "before": 1.6550457430003007,
+          "speedup": 0.9711422038504995
+        }
+      },
+      "G6_gun_B3S23_reaction": {
+        "engine_s": {
+          "after": 0.7713,
+          "before": 0.7012,
+          "speedup": 0.9091144820433036
+        },
+        "trials": {
+          "after": [
+            {
+              "engine_s": 0.7713,
+              "wall_s": 0.9293345460000637
+            },
+            {
+              "engine_s": 0.9561,
+              "wall_s": 1.128516019000017
+            },
+            {
+              "engine_s": 0.6473,
+              "wall_s": 0.7834034070001508
+            }
+          ],
+          "before": [
+            {
+              "engine_s": 0.6731,
+              "wall_s": 0.8139516900000672
+            },
+            {
+              "engine_s": 0.9056,
+              "wall_s": 1.0705907299998216
+            },
+            {
+              "engine_s": 0.7012,
+              "wall_s": 0.8437367010001253
+            }
+          ]
+        },
+        "wall_s": {
+          "after": 0.9293345460000637,
+          "before": 0.8437367010001253,
+          "speedup": 0.9078934003170775
+        }
+      }
+    },
+    "quick": false,
+    "threads": 2,
+    "warmup": 1
+  },
+  "exact_memo_flag_parity": {
+    "G4-flags-0.bin": true,
+    "G4-flags-1.bin": true,
+    "G5-flags-0.bin": true,
+    "G5-flags-1.bin": true,
+    "G6-flags-0.bin": true,
+    "G6-flags-1.bin": true,
+    "G6-seeds.bin": true
+  },
+  "exact_memo_full_actual": {
+    "after": "/content/golx_t4_benchmark/exact-negative-memo/golx-on",
+    "backend": "gpu",
+    "before": "/content/golx_t4_benchmark/exact-negative-memo/golx-off",
+    "cases": {
+      "G4_gun_INT_soup": {
+        "engine_s": {
+          "after": 0.1871,
+          "before": 0.1889,
+          "speedup": 1.0096205237840727
+        },
+        "trials": {
+          "after": [
+            {
+              "engine_s": 0.1842,
+              "wall_s": 0.3170128769997973
+            },
+            {
+              "engine_s": 0.1856,
+              "wall_s": 0.3182481990006636
+            },
+            {
+              "engine_s": 0.1871,
+              "wall_s": 0.31995401400035917
+            },
+            {
+              "engine_s": 0.1927,
+              "wall_s": 0.3257908320001661
+            },
+            {
+              "engine_s": 0.1889,
+              "wall_s": 0.320954009000161
+            }
+          ],
+          "before": [
+            {
+              "engine_s": 0.1937,
+              "wall_s": 0.32705798000006325
+            },
+            {
+              "engine_s": 0.1889,
+              "wall_s": 0.32145509099973424
+            },
+            {
+              "engine_s": 0.1894,
+              "wall_s": 0.32231489600053465
+            },
+            {
+              "engine_s": 0.1841,
+              "wall_s": 0.3160652049991768
+            },
+            {
+              "engine_s": 0.1805,
+              "wall_s": 0.31374979700012773
+            }
+          ]
+        },
+        "wall_s": {
+          "after": 0.31995401400035917,
+          "before": 0.32145509099973424,
+          "speedup": 1.004691539826637
+        }
+      },
+      "G5_gun_B3S23_soup": {
+        "engine_s": {
+          "after": 1.6497,
+          "before": 1.4564,
+          "speedup": 0.8828271806995212
+        },
+        "trials": {
+          "after": [
+            {
+              "engine_s": 1.6497,
+              "wall_s": 1.8016133000000991
+            },
+            {
+              "engine_s": 2.1835,
+              "wall_s": 2.3303325939996284
+            },
+            {
+              "engine_s": 1.5095,
+              "wall_s": 1.6444773500006704
+            },
+            {
+              "engine_s": 1.5262,
+              "wall_s": 1.6609299559995634
+            },
+            {
+              "engine_s": 2.0567,
+              "wall_s": 2.2195936159996563
+            }
+          ],
+          "before": [
+            {
+              "engine_s": 1.4778,
+              "wall_s": 1.6117285259997516
+            },
+            {
+              "engine_s": 1.4564,
+              "wall_s": 1.5981761659995755
+            },
+            {
+              "engine_s": 1.4514,
+              "wall_s": 1.5860397469996315
+            },
+            {
+              "engine_s": 1.4515,
+              "wall_s": 1.5885738169999968
+            },
+            {
+              "engine_s": 1.4613,
+              "wall_s": 1.5963539049998872
+            }
+          ]
+        },
+        "wall_s": {
+          "after": 1.8016133000000991,
+          "before": 1.5963539049998872,
+          "speedup": 0.8860691164967528
+        }
+      },
+      "G6_gun_B3S23_reaction": {
+        "engine_s": {
+          "after": 0.6383,
+          "before": 0.644,
+          "speedup": 1.0089299702334327
+        },
+        "trials": {
+          "after": [
+            {
+              "engine_s": 0.6544,
+              "wall_s": 0.7899629579997054
+            },
+            {
+              "engine_s": 0.6462,
+              "wall_s": 0.7803004870002042
+            },
+            {
+              "engine_s": 0.6383,
+              "wall_s": 0.7723533510006746
+            },
+            {
+              "engine_s": 0.6378,
+              "wall_s": 0.7730492460004825
+            },
+            {
+              "engine_s": 0.6354,
+              "wall_s": 0.7697162710001066
+            }
+          ],
+          "before": [
+            {
+              "engine_s": 0.644,
+              "wall_s": 0.7796782129998974
+            },
+            {
+              "engine_s": 0.6854,
+              "wall_s": 0.8194175049993646
+            },
+            {
+              "engine_s": 0.6254,
+              "wall_s": 0.7617801209999016
+            },
+            {
+              "engine_s": 0.6569,
+              "wall_s": 0.7918774049994681
+            },
+            {
+              "engine_s": 0.6357,
+              "wall_s": 0.770349506000457
+            }
+          ]
+        },
+        "wall_s": {
+          "after": 0.7730492460004825,
+          "before": 0.7796782129998974,
+          "speedup": 1.0085750901817847
+        }
+      }
+    },
+    "quick": false,
+    "threads": 2,
+    "warmup": 1
+  },
+  "native_batch_oracles": "sample 0 level 0 fail 0 CPU replay 38 handoffs / 0.040300s / 4590 objects only (not benchmark)\nsample 0 level 32 fail 0 GOLX_R24_BATCH groups=9 jobs=154 accepted_waves=9435 capacity=0 H2D=293952 D2H=566988 evolve_ms=153.882 driver_ms=158.514\nCPU replay 38 handoffs / 0.479959s / 4590 objects only (not benchmark)\nsample 0 level 8 fail 0 GOLX_R24_BATCH groups=5 jobs=40 accepted_waves=1860 capacity=0 H2D=167384 D2H=155140 evolve_ms=41.159 driver_ms=43.094\nCPU replay 38 handoffs / 0.242611s / 4590 objects only (not benchmark)\nsample 1 level 0 fail 0 CPU replay 38 handoffs / 0.062829s / 4590 objects only (not benchmark)\nsample 1 level 32 fail 0 GOLX_R24_BATCH groups=9 jobs=154 accepted_waves=9435 capacity=0 H2D=293952 D2H=566988 evolve_ms=91.281 driver_ms=95.355\nCPU replay 38 handoffs / 0.303953s / 4590 objects only (not benchmark)\nsample 1 level 8 fail 0 GOLX_R24_BATCH groups=5 jobs=40 accepted_waves=1860 capacity=0 H2D=167384 D2H=155140 evolve_ms=41.035 driver_ms=42.835\nCPU replay 38 handoffs / 0.259257s / 4590 objects only (not benchmark)\n",
+  "real_resident24_full_g1": {
+    "after": "/content/golx_t4_benchmark/resident24-prod-candidate/golx-on",
+    "backend": "gpu",
+    "before": "/content/golx_t4_benchmark/resident24-prod-candidate/golx-off",
+    "cases": {
+      "G1_soup_B3S23": {
+        "engine_s": {
+          "after": 4.018069,
+          "before": 2.550172,
+          "speedup": 0.6346760097947547
+        },
+        "trials": {
+          "after": [
+            {
+              "engine_s": 3.940102,
+              "wall_s": 4.1095522939995135
+            },
+            {
+              "engine_s": 4.49354,
+              "wall_s": 4.651618850000887
+            },
+            {
+              "engine_s": 3.916873,
+              "wall_s": 4.092914161999943
+            },
+            {
+              "engine_s": 4.605671,
+              "wall_s": 4.760194742999374
+            },
+            {
+              "engine_s": 4.018069,
+              "wall_s": 4.223191668999789
+            }
+          ],
+          "before": [
+            {
+              "engine_s": 2.437637,
+              "wall_s": 2.635828250000486
+            },
+            {
+              "engine_s": 2.463808,
+              "wall_s": 2.6653839749997132
+            },
+            {
+              "engine_s": 2.574879,
+              "wall_s": 2.792641967998861
+            },
+            {
+              "engine_s": 2.605767,
+              "wall_s": 2.8114043599998695
+            },
+            {
+              "engine_s": 2.550172,
+              "wall_s": 2.7696002530010446
+            }
+          ]
+        },
+        "wall_s": {
+          "after": 4.223191668999789,
+          "before": 2.7696002530010446,
+          "speedup": 0.6558073774702702
+        }
+      }
+    },
+    "quick": false,
+    "threads": 2,
+    "warmup": 1
+  }
+}
