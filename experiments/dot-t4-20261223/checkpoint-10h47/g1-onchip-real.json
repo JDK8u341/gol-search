@@ -1,0 +1,75 @@
+{
+  "onchip_native_oracle": {
+    "onchip-batch": "sample 0 level 0 fail 0 CPU replay 38 handoffs / 0.054665s / 4590 objects only (not benchmark)\nsample 0 level 32 fail 0 GOLX_R24_BATCH groups=9 jobs=154 accepted_waves=9435 capacity=0 H2D=293952 D2H=566988 evolve_ms=91.239 driver_ms=95.448\nCPU replay 38 handoffs / 0.409493s / 4590 objects only (not benchmark)\nsample 0 level 8 fail 0 GOLX_R24_BATCH groups=5 jobs=40 accepted_waves=1860 capacity=0 H2D=167384 D2H=155140 evolve_ms=27.569 driver_ms=29.261\nCPU replay 38 handoffs / 0.240583s / 4590 objects only (not benchmark)\nsample 1 level 0 fail 0 CPU replay 38 handoffs / 0.060188s / 4590 objects only (not benchmark)\nsample 1 level 32 fail 0 GOLX_R24_BATCH groups=9 jobs=154 accepted_waves=9435 capacity=0 H2D=293952 D2H=566988 evolve_ms=61.517 driver_ms=65.499\nCPU replay 38 handoffs / 0.281758s / 4590 objects only (not benchmark)\nsample 1 level 8 fail 0 GOLX_R24_BATCH groups=5 jobs=40 accepted_waves=1860 capacity=0 H2D=167384 D2H=155140 evolve_ms=27.287 driver_ms=29.050\nCPU replay 38 handoffs / 0.251498s / 4590 objects only (not benchmark)\n",
+    "onchip-meta": "405 exact sparse-resident traces (1/2/7/17/42 four-step waves, ordered metadata and both planes)\nGOLX_R24_DEVICE waves_checked=15038 native_tile_evals=246212 capacity_pre=0 capacity_device=0\nCPU replay 38 handoffs / 1.305198s / 4590 objects only (not benchmark)\n"
+  },
+  "onchip_stats": "[golx soup] rule=B3/S23 sym=C1 seed=gpubench_b3s23_ backend=gpu soups=100000 threads=2 elapsed=2.5228s rate=39638.4 soups/s\n  stage_a_stabilized=30164 stage_b_promoted=69836 total_objects=1875364 unique_apgcodes=2825\n      639345  xs4_33\n      330939  xs6_696\n      254362  xp2_7\n      191854  xq4_153\n       94033  xs7_2596\n       89591  xs5_253\n       66247  xs6_356\n       55845  xp2_s01110szw222\n       23025  xp2_1110s\n       19713  xs4_252\nGOLX_R24_BATCH groups=135 jobs=7206 accepted_waves=432465 capacity=4 H2D=12571264 D2H=24996848 evolve_ms=919.546 driver_ms=1132.386\nGOLX_R24_BATCH groups=126 jobs=7013 accepted_waves=409127 capacity=3 H2D=12291972 D2H=24256280 evolve_ms=915.135 driver_ms=1124.728\n",
+  "real_onchip_g1_full": {
+    "after": "/content/golx_t4_benchmark/r24-onchip-actual-g1/golx-on",
+    "backend": "gpu",
+    "before": "/content/golx_t4_benchmark/r24-onchip-actual-g1/golx-off",
+    "cases": {
+      "G1_soup_B3S23": {
+        "engine_s": {
+          "after": 2.566225,
+          "before": 2.519296,
+          "speedup": 0.9817128272072791
+        },
+        "trials": {
+          "after": [
+            {
+              "engine_s": 2.600354,
+              "wall_s": 2.778581346001374
+            },
+            {
+              "engine_s": 2.525446,
+              "wall_s": 2.6883354609999515
+            },
+            {
+              "engine_s": 2.577375,
+              "wall_s": 2.7581211119995714
+            },
+            {
+              "engine_s": 2.474997,
+              "wall_s": 2.638590488000773
+            },
+            {
+              "engine_s": 2.566225,
+              "wall_s": 2.736635343000671
+            }
+          ],
+          "before": [
+            {
+              "engine_s": 2.371223,
+              "wall_s": 2.570129535999513
+            },
+            {
+              "engine_s": 3.583297,
+              "wall_s": 3.8012803210003767
+            },
+            {
+              "engine_s": 2.519296,
+              "wall_s": 2.741710323998632
+            },
+            {
+              "engine_s": 2.337206,
+              "wall_s": 2.537378663000709
+            },
+            {
+              "engine_s": 3.776536,
+              "wall_s": 3.9408179780002683
+            }
+          ]
+        },
+        "wall_s": {
+          "after": 2.736635343000671,
+          "before": 2.741710323998632,
+          "speedup": 1.00185446008031
+        }
+      }
+    },
+    "quick": false,
+    "threads": 2,
+    "warmup": 1
+  }
+}

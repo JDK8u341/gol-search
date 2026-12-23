@@ -1,0 +1,400 @@
+{
+  "colab_cpu_isa": {
+    "flags": {
+      "avx2": true,
+      "avx512_vpopcntdq": false,
+      "avx512bw": true,
+      "avx512dq": true,
+      "avx512f": true,
+      "avx512vl": true,
+      "bmi2": true,
+      "popcnt": true
+    },
+    "kernel": "6.6.159+",
+    "model": "Intel(R) Xeon(R) CPU @ 2.00GHz"
+  },
+  "g2_native_handoff_meta": [
+    "G2_PERIODIC 128 17 3232",
+    "G2_PERIODIC 256 0 12",
+    "{\"records\": 135, \"hist\": {\"64x2\": 31, \"128x1\": 21, \"128x2\": 4, \"256x2\": 79}, \"bytes\": 11180, \"raw\": 617588, \"sha256\": \"876bbb48624f12ecd735cf1bd46900e788b92654a5a926f237588eaab0f5b314\"}"
+  ],
+  "g6_exact_state_and_history_groups": [
+    "G6_CA_CHECKPOINT_FILTER seeds=37840 hits=595 nonempty=595 empty=0 invalid=0",
+    "G6_CA_CHECKPOINT_GROUP same_absolute_state unique=311 duplicates=284 max=109",
+    "G6_CA_CHECKPOINT_GROUP same_absolute_state_and_population unique=436 duplicates=159 max=10",
+    "G6_CA_CHECKPOINT_GROUP same_translated_state unique=311 duplicates=284 max=109",
+    "G6_CA_CHECKPOINT_GROUP same_translated_state_and_population unique=436 duplicates=159 max=10"
+  ],
+  "parking_all6_same_binary": {
+    "after": "/content/golx_t4_benchmark/v2-park-host-waits/golx-on",
+    "backend": "gpu",
+    "before": "/content/golx_t4_benchmark/v2-park-host-waits/golx-off",
+    "cases": {
+      "G1_soup_B3S23": {
+        "engine_s": {
+          "after": 2.436793,
+          "before": 2.941784,
+          "speedup": 1.2072359039114113
+        },
+        "trials": {
+          "after": [
+            {
+              "engine_s": 2.446211,
+              "wall_s": 2.6618862170016655
+            },
+            {
+              "engine_s": 2.423599,
+              "wall_s": 2.638299967000421
+            },
+            {
+              "engine_s": 2.436793,
+              "wall_s": 2.657212128999163
+            },
+            {
+              "engine_s": 2.420045,
+              "wall_s": 2.6330209269999614
+            },
+            {
+              "engine_s": 2.499777,
+              "wall_s": 2.726281941999332
+            }
+          ],
+          "before": [
+            {
+              "engine_s": 2.386226,
+              "wall_s": 2.588556990000143
+            },
+            {
+              "engine_s": 2.941784,
+              "wall_s": 3.1513732179992076
+            },
+            {
+              "engine_s": 3.214749,
+              "wall_s": 3.4447768600002746
+            },
+            {
+              "engine_s": 2.404021,
+              "wall_s": 2.6152692460000253
+            },
+            {
+              "engine_s": 3.590845,
+              "wall_s": 3.8221408229983354
+            }
+          ]
+        },
+        "wall_s": {
+          "after": 2.657212128999163,
+          "before": 3.1513732179992076,
+          "speedup": 1.1859697551456572
+        }
+      },
+      "G2_soup_INT_tlife": {
+        "engine_s": {
+          "after": 0.246731,
+          "before": 0.246045,
+          "speedup": 0.9972196440658045
+        },
+        "trials": {
+          "after": [
+            {
+              "engine_s": 0.246214,
+              "wall_s": 0.4507404089999909
+            },
+            {
+              "engine_s": 0.255536,
+              "wall_s": 0.46273612799996044
+            },
+            {
+              "engine_s": 0.246731,
+              "wall_s": 0.456101153000418
+            },
+            {
+              "engine_s": 0.242991,
+              "wall_s": 0.4458244689994899
+            },
+            {
+              "engine_s": 0.257527,
+              "wall_s": 0.45776743500027806
+            }
+          ],
+          "before": [
+            {
+              "engine_s": 0.256836,
+              "wall_s": 0.4603956080009084
+            },
+            {
+              "engine_s": 0.240789,
+              "wall_s": 0.44557118299962895
+            },
+            {
+              "engine_s": 0.246045,
+              "wall_s": 0.4553605439996318
+            },
+            {
+              "engine_s": 0.240528,
+              "wall_s": 0.43990695899992716
+            },
+            {
+              "engine_s": 0.257403,
+              "wall_s": 0.45762837900110753
+            }
+          ]
+        },
+        "wall_s": {
+          "after": 0.456101153000418,
+          "before": 0.4553605439996318,
+          "speedup": 0.9983762176527856
+        }
+      },
+      "G3_soup_INT_semiexp": {
+        "engine_s": {
+          "after": 0.703541,
+          "before": 0.742356,
+          "speedup": 1.055170913990798
+        },
+        "trials": {
+          "after": [
+            {
+              "engine_s": 1.154734,
+              "wall_s": 1.4969365059987467
+            },
+            {
+              "engine_s": 0.872937,
+              "wall_s": 1.1488822620012797
+            },
+            {
+              "engine_s": 0.685801,
+              "wall_s": 0.8870586160010134
+            },
+            {
+              "engine_s": 0.703541,
+              "wall_s": 0.9008270009999251
+            },
+            {
+              "engine_s": 0.640712,
+              "wall_s": 0.826927001000513
+            }
+          ],
+          "before": [
+            {
+              "engine_s": 0.751955,
+              "wall_s": 1.0475775949998933
+            },
+            {
+              "engine_s": 0.742356,
+              "wall_s": 1.0071225440005946
+            },
+            {
+              "engine_s": 0.762761,
+              "wall_s": 0.9744486110012076
+            },
+            {
+              "engine_s": 0.659702,
+              "wall_s": 0.8669237470003281
+            },
+            {
+              "engine_s": 0.646381,
+              "wall_s": 0.8342740919997595
+            }
+          ]
+        },
+        "wall_s": {
+          "after": 0.9008270009999251,
+          "before": 0.9744486110012076,
+          "speedup": 1.0817266910511807
+        }
+      },
+      "G4_gun_INT_soup": {
+        "engine_s": {
+          "after": 0.195,
+          "before": 0.1937,
+          "speedup": 0.9933333333333334
+        },
+        "trials": {
+          "after": [
+            {
+              "engine_s": 0.1885,
+              "wall_s": 0.3213604219999979
+            },
+            {
+              "engine_s": 0.1885,
+              "wall_s": 0.32979555900055857
+            },
+            {
+              "engine_s": 0.195,
+              "wall_s": 0.32715047300007427
+            },
+            {
+              "engine_s": 0.1969,
+              "wall_s": 0.3298667620001652
+            },
+            {
+              "engine_s": 0.224,
+              "wall_s": 0.38417455200033146
+            }
+          ],
+          "before": [
+            {
+              "engine_s": 0.1932,
+              "wall_s": 0.3267069250014174
+            },
+            {
+              "engine_s": 0.1937,
+              "wall_s": 0.3267784270010452
+            },
+            {
+              "engine_s": 0.1905,
+              "wall_s": 0.3226165960004437
+            },
+            {
+              "engine_s": 0.2333,
+              "wall_s": 0.3736312640012329
+            },
+            {
+              "engine_s": 0.2502,
+              "wall_s": 0.4011396340010833
+            }
+          ]
+        },
+        "wall_s": {
+          "after": 0.32979555900055857,
+          "before": 0.3267784270010452,
+          "speedup": 0.9908515081019988
+        }
+      },
+      "G5_gun_B3S23_soup": {
+        "engine_s": {
+          "after": 1.4558,
+          "before": 1.4535,
+          "speedup": 0.9984201126528369
+        },
+        "trials": {
+          "after": [
+            {
+              "engine_s": 1.4514,
+              "wall_s": 1.5858183499985898
+            },
+            {
+              "engine_s": 1.4459,
+              "wall_s": 1.581060532000265
+            },
+            {
+              "engine_s": 2.3054,
+              "wall_s": 2.443766770000366
+            },
+            {
+              "engine_s": 1.5712,
+              "wall_s": 1.7121022460014501
+            },
+            {
+              "engine_s": 1.4558,
+              "wall_s": 1.5899748980009463
+            }
+          ],
+          "before": [
+            {
+              "engine_s": 1.4511,
+              "wall_s": 1.5863871929996094
+            },
+            {
+              "engine_s": 1.4663,
+              "wall_s": 1.6008303070011607
+            },
+            {
+              "engine_s": 1.4535,
+              "wall_s": 1.5876562989997183
+            },
+            {
+              "engine_s": 1.4625,
+              "wall_s": 1.596596817000318
+            },
+            {
+              "engine_s": 1.4402,
+              "wall_s": 1.574877822000417
+            }
+          ]
+        },
+        "wall_s": {
+          "after": 1.5899748980009463,
+          "before": 1.5876562989997183,
+          "speedup": 0.9985417386122617
+        }
+      },
+      "G6_gun_B3S23_reaction": {
+        "engine_s": {
+          "after": 0.6578,
+          "before": 0.6509,
+          "speedup": 0.9895104895104895
+        },
+        "trials": {
+          "after": [
+            {
+              "engine_s": 0.6589,
+              "wall_s": 0.7967574419999437
+            },
+            {
+              "engine_s": 0.6578,
+              "wall_s": 0.7936805700010154
+            },
+            {
+              "engine_s": 0.9384,
+              "wall_s": 1.092340712000805
+            },
+            {
+              "engine_s": 0.6313,
+              "wall_s": 0.7683725450006023
+            },
+            {
+              "engine_s": 0.6508,
+              "wall_s": 0.7861356579996936
+            }
+          ],
+          "before": [
+            {
+              "engine_s": 0.6509,
+              "wall_s": 0.7857632510003896
+            },
+            {
+              "engine_s": 0.8274,
+              "wall_s": 0.984152159999212
+            },
+            {
+              "engine_s": 0.9437,
+              "wall_s": 1.0882534540014603
+            },
+            {
+              "engine_s": 0.6385,
+              "wall_s": 0.7748468950012466
+            },
+            {
+              "engine_s": 0.6477,
+              "wall_s": 0.7850688050002645
+            }
+          ]
+        },
+        "wall_s": {
+          "after": 0.7936805700010154,
+          "before": 0.7857632510003896,
+          "speedup": 0.9900245523200654
+        }
+      }
+    },
+    "quick": false,
+    "threads": 2,
+    "warmup": 1
+  },
+  "parking_all_native_oracles": {
+    "mock": "PASS: per-stream ordering, reuse, reset, and all three asynchronous failure/drain paths\n",
+    "native0": "PASS 745472 device writes, 182 ordered async copies across two independent reusable fences\n",
+    "native1": "PASS 745472 device writes, 182 ordered async copies across two independent reusable fences\n"
+  },
+  "parking_reason_bytes": {
+    "G4-flags-0.bin": true,
+    "G4-flags-1.bin": true,
+    "G5-flags-0.bin": true,
+    "G5-flags-1.bin": true,
+    "G6-flags-0.bin": true,
+    "G6-flags-1.bin": true,
+    "G6-seeds.bin": true
+  }
+}
