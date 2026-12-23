@@ -1,0 +1,49 @@
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index 5b6ebca..a25e927 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -7362,6 +7362,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+         double trace_callback = 0.0, trace_deferred = 0.0;
+         double trace_dedup = 0.0, trace_gpu_screen = 0.0, trace_encode = 0.0, trace_merge = 0.0;
+         uint64_t trace_n_deferred = 0, trace_n_unique = 0, trace_types[3]{};
++        std::array<std::atomic<uint64_t>, 6> trace_class_n{}, trace_class_ns{};
+         auto flush_deferred_ash = [&]() {
+             SoupHostTraceTimer deferred_timer(trace_phases ? &trace_deferred : nullptr);
+             size_t total_def = 0;
+@@ -7427,6 +7428,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+ 
+             if (!todo_cpu.empty()) {
+                 auto encode_one = [&](WorkerContext& ctx, uint32_t u) {
++                    const auto start = trace_phases ? TraceClock::now() : TraceClock::time_point{};
+                     if (is_patho[u] == 2u) {
+                         const Pattern2D& p = *unique_ptrs[u];
+                         const std::string w = encode_wechsler(p, rule.sym);
+@@ -7437,6 +7439,16 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+                         unique_codes[u] = ctx.ash_cache.get_or_encode(
+                             *unique_ptrs[u], rule, &compiled, max_p);
+                     }
++                    if (trace_phases) {
++                        const auto& code = unique_codes[u];
++                        const int g = is_patho[u] == 2 ? 0 : code == "PATHOLOGICAL" ? 1 :
++                            code.starts_with("xs") ? 2 : code.starts_with("xp2_") ? 3 :
++                            code.starts_with("xp") ? 4 : 5;
++                        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                            TraceClock::now() - start).count();
++                        trace_class_n[g].fetch_add(1, std::memory_order_relaxed);
++                        trace_class_ns[g].fetch_add(ns, std::memory_order_relaxed);
++                    }
+                 };
+                 if (todo_cpu.size() < 16 || n_threads == 1) {
+                     for (uint32_t u : todo_cpu) {
+@@ -7572,6 +7584,11 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+                 "n=%llu unique=%llu unknown=%llu pathological=%llu still=%llu\n", trace_dedup, trace_gpu_screen,
+                 trace_encode, trace_merge, (unsigned long long)trace_n_deferred, (unsigned long long)trace_n_unique,
+                 (unsigned long long)trace_types[0], (unsigned long long)trace_types[1], (unsigned long long)trace_types[2]);
++            const char* class_names[] = {"verified_still", "unknown_pathological", "unknown_still",
++                "unknown_p2", "unknown_osc", "unknown_other"};
++            for (int c = 0; c < 6; ++c) std::fprintf(stderr,
++                "GOLX_SOUP_TRACE deferred_class %s n=%llu worker_s=%.6f\n", class_names[c],
++                (unsigned long long)trace_class_n[c].load(), 1e-9 * trace_class_ns[c].load());
+             const char* kinds[] = {"settled", "periodic_gt2", "cpu_continue"};
+             for (unsigned i = 0; i < 12; ++i) {
+                 uint64_t n = 0; double sec = 0.0;
