@@ -1,0 +1,61 @@
+diff --git a/src/cuda/soup_cuda.cu b/src/cuda/soup_cuda.cu
+index 7a2ccb0..e811e50 100644
+--- a/src/cuda/soup_cuda.cu
++++ b/src/cuda/soup_cuda.cu
+@@ -2946,7 +2946,14 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+             }
+         }
+ 
+-        if (ray_failed) {
++        // The CPU's non-P2 stopping checks have their own phase and
++        // schedule, anchored to the original 256 handoff. An apparent
++        // advance to a bigger border (or to a limit) cannot reproduce
++        // these checks, even if its Life cells are physically exact.
++        // Accept only a certified period <= 2 or empty terminal; for
++        // every other outcome, replay the SAME original CPU handoff.
++        const bool proved_terminal = !border_512 && (p2_eq || empty_512);
++        if (ray_failed || (tracked && !proved_terminal)) {
+             // Recovery uses the two immutable 256-square handoff phases
+             // and the ORIGINAL 256-coordinate tracks, not the unchecked
+             // 512 state. No counts have been emitted for this item.
+@@ -3107,8 +3114,7 @@ __global__ __launch_bounds__(128, 6) void stage_b3_512_kernel(const uint4* __res
+             s_item_slot = atomicAdd(&d_counts->n_b3_items, 1u);
+             s_payload_off = (nrows > 0u) ? atomicAdd(&d_counts->n_b3_u512, nrows * mult) : 0u;
+             d_b3_headers[s_item_slot] = GpuSoupCompactHeader{
+-                soup_local_idx, out_flags, gen, mn, mx, s_payload_off,
+-                need_prev ? meta.peeled_off : 0u, need_prev ? meta.peeled_cnt : 0u};
++                soup_local_idx, out_flags, gen, mn, mx, s_payload_off};
+         }
+         __syncthreads();
+ 
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index 7d9b960..73af6a7 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -5623,7 +5623,7 @@ struct WorkerContext {
+ 
+     void attach_gpu_peeled_gliders_24(FastSparseGrid24& g,
+                                       const cuda::GpuSoupChunkView& view,
+-                                      const cuda::GpuSoupCompactHeader& h, int coordinate_shift = 0) {
++                                      const cuda::GpuSoupCompactHeader& h) {
+         if (h.peeled_cnt == 0u || !view.peeled_ships ||
+             h.peeled_off + h.peeled_cnt > view.n_peeled_ships) {
+             return;
+@@ -5632,8 +5632,7 @@ struct WorkerContext {
+         for (uint32_t i = 0u; i < h.peeled_cnt; ++i) {
+             const cuda::GpuExportedShip& es = view.peeled_ships[h.peeled_off + i];
+             g.peeled_gliders.push_back(PeeledGlider{
+-                static_cast<int64_t>(es.x0) + coordinate_shift,
+-                static_cast<int64_t>(es.y0) + coordinate_shift,
++                static_cast<int64_t>(es.x0), static_cast<int64_t>(es.y0),
+                 es.dx, es.dy, es.gen_peeled, 0u, 0u});
+         }
+     }
+@@ -7049,7 +7048,6 @@ struct WorkerContext {
+                         if (use_tile24) {
+ #if defined(__GNUC__) || defined(__clang__)
+                             stage_b_grid24.load_512x512(src_cur, src_prev, h.min_y, h.max_y, h.gen, soup_idx);
+-                            attach_gpu_peeled_gliders_24(stage_b_grid24, view, h, 128);
+                             run_stage_b_grid24();
+ #endif
+                         } else {
