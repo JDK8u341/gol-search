@@ -1,0 +1,144 @@
+diff --git a/src/engines/soup_engine.cpp b/src/engines/soup_engine.cpp
+index 73af6a7..b4067b6 100644
+--- a/src/engines/soup_engine.cpp
++++ b/src/engines/soup_engine.cpp
+@@ -10,6 +10,8 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstdint>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <mutex>
+@@ -3070,7 +3072,23 @@ inline bool eval_tile24_4gen_inplace_4ymm_avx2(Tile24& __restrict t,
+ // Per-Worker State & Zero-Allocation Bitboard Component Extraction
+ // =============================================================================
+ 
++// Opt-in diagnostics. Worker timers are elapsed time on each worker and may
++// overlap across workers (and with GPU execution); they are not engine time.
++struct SoupHostTraceTimer {
++    using Clock = std::chrono::steady_clock;
++    double* slot;
++    Clock::time_point start;
++    explicit SoupHostTraceTimer(double* out) : slot(out), start(out ? Clock::now() : Clock::time_point{}) {}
++    ~SoupHostTraceTimer() {
++        if (slot) *slot += std::chrono::duration<double>(Clock::now() - start).count();
++    }
++};
++
+ struct WorkerContext {
++    bool trace_host = std::getenv("GOLX_SOUP_PHASE_TRACE") != nullptr;
++    std::array<uint64_t, 12> trace_items{};
++    std::array<double, 12> trace_item_sec{};
++    double trace_grid24 = 0.0, trace_extract24 = 0.0, trace_bb = 0.0, trace_pat = 0.0, trace_drain = 0.0;
+     const SoupConfig& cfg;
+     const RuleSpec& rule;
+     const CompiledRule& compiled;
+@@ -3280,6 +3298,7 @@ struct WorkerContext {
+     inline void classify_or_defer_bb64(uint64_t bb, int w, int h,
+                                        uint64_t soup_idx, bool is_sample,
+                                        bool verified_p2_stable) {
++        SoupHostTraceTimer trace_timer(trace_host ? &trace_bb : nullptr);
+         if (!defer_unknown_ash || verified_p2_stable) {
+             const uint32_t cid = classify_bb64(bb, w, h, verified_p2_stable ? 1u : 0u, 2, 0, 0);
+             record_code_id(cid, soup_idx, is_sample);
+@@ -3315,6 +3334,7 @@ struct WorkerContext {
+     inline void classify_or_defer_pat(const Pattern2D& pat,
+                                       uint64_t soup_idx, bool is_sample,
+                                       bool verified_p2_stable = false) {
++        SoupHostTraceTimer trace_timer(trace_host ? &trace_pat : nullptr);
+         if (!defer_unknown_ash || verified_p2_stable ||
+             pat.width > 128 || pat.height > 128 || pat.cells.empty()) {
+             record_code_id(classify_pattern_slow(pat), soup_idx, is_sample);
+@@ -4302,6 +4322,7 @@ struct WorkerContext {
+     }
+ 
+     void extract_fast_comps_24(const FastSparseGrid24& g, bool use_r1 = false, uint64_t* out_blocks = nullptr, uint64_t* out_blinkers = nullptr) {
++        SoupHostTraceTimer trace_timer(trace_host ? &trace_extract24 : nullptr);
+         fast_comps.clear();
+         comp_pats_used = 0;
+         int64_t min_x = 0, min_y = 0, max_x = 0, max_y = 0;
+@@ -6277,6 +6298,7 @@ struct WorkerContext {
+     }
+ 
+     void run_stage_b_grid24() {
++        SoupHostTraceTimer trace_timer(trace_host ? &trace_grid24 : nullptr);
+         FastSparseGrid24& g = stage_b_grid24;
+         while (g.in_use) {
+             const int rem_gens = cfg.max_gen - g.total_gen();
+@@ -6867,6 +6889,20 @@ struct WorkerContext {
+             const size_t end = std::min(total, start + kBatch);
+             for (size_t pos = start; pos < end; ++pos) {
+                 const size_t idx = order ? order[pos] : pos;
++                double* trace_dst = nullptr;
++                if (trace_host) {
++                    const size_t stage = (idx >= n_a) + (idx >= n_a + n_b) + (idx >= n_a + n_b + n_b2);
++                    const uint32_t f = stage == 0 ? view.a_headers[idx].flags :
++                        stage == 1 ? view.b_headers[idx - n_a].flags :
++                        stage == 2 ? view.b2_headers[idx - n_a - n_b].flags :
++                                     view.b3_headers[idx - n_a - n_b - n_b2].flags;
++                    const uint32_t promoted = cuda::GPU_SOUP_PROMOTE_CPU_64 | cuda::GPU_SOUP_PROMOTE_CPU_128 |
++                                              cuda::GPU_SOUP_PROMOTE_CPU_256 | cuda::GPU_SOUP_PROMOTE_CPU_512;
++                    const unsigned kind = (f & promoted) ? 2u : ((f & cuda::GPU_SOUP_PERIODIC_GT2) ? 1u : 0u);
++                    ++trace_items[3 * stage + kind];
++                    trace_dst = &trace_item_sec[3 * stage + kind];
++                }
++                SoupHostTraceTimer item_timer(trace_dst);
+                 if (idx < n_a) {
+                     const cuda::GpuSoupCompactHeader& h = view.a_headers[idx];
+                     const uint64_t soup_idx = view.base_soup_idx + h.local_idx;
+@@ -7062,6 +7098,7 @@ struct WorkerContext {
+                 }
+             }
+         }
++        SoupHostTraceTimer drain_timer(trace_host ? &trace_drain : nullptr);
+         if (use_tile24) {
+             drain_stage_b_pool24(true);
+         } else {
+@@ -7308,7 +7345,10 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+ 
+         bool gpu_ok = false;
+ 
++        const bool trace_phases = workers[0]->trace_host;
++        double trace_callback = 0.0, trace_deferred = 0.0;
+         auto flush_deferred_ash = [&]() {
++            SoupHostTraceTimer deferred_timer(trace_phases ? &trace_deferred : nullptr);
+             size_t total_def = 0;
+             for (const auto& w : workers) total_def += w->deferred_ash.size();
+             if (total_def == 0) return;
+@@ -7413,6 +7453,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+         };
+         try {
+             auto on_view = [&](const cuda::GpuSoupChunkView& view) {
++                SoupHostTraceTimer callback_timer(trace_phases ? &trace_callback : nullptr);
+                 workers[0]->stage_a_stabilized += view.empty_stage_a;
+                 workers[0]->stage_b_promoted += view.empty_stage_b;
+                 for (int s = 0; s < cuda::GpuAshStripPlan::kNumShapes; ++s) {
+@@ -7494,6 +7535,26 @@ SoupResult run_soup_search(const SoupConfig& cfg,
+         }
+         stop_pool();
+ 
++        if (trace_phases) {
++            std::fprintf(stderr, "GOLX_SOUP_TRACE callback_wall=%.6f deferred_within_callback=%.6f\n",
++                         trace_callback, trace_deferred);
++            const char* kinds[] = {"settled", "periodic_gt2", "cpu_continue"};
++            for (unsigned i = 0; i < 12; ++i) {
++                uint64_t n = 0; double sec = 0.0;
++                for (const auto& w : workers) { n += w->trace_items[i]; sec += w->trace_item_sec[i]; }
++                std::fprintf(stderr, "GOLX_SOUP_TRACE %ux%u %s n=%llu worker_s=%.6f\n",
++                    64u << (i / 3), 64u << (i / 3), kinds[i % 3], static_cast<unsigned long long>(n), sec);
++            }
++            double grid24 = 0, extract24 = 0, bb = 0, pat = 0, drain = 0;
++            for (const auto& w : workers) {
++                grid24 += w->trace_grid24; extract24 += w->trace_extract24;
++                bb += w->trace_bb; pat += w->trace_pat; drain += w->trace_drain;
++            }
++            std::fprintf(stderr, "GOLX_SOUP_TRACE nested_worker_s grid24=%.6f extract24=%.6f "
++                                 "classify_bb=%.6f classify_pat=%.6f finish_pools=%.6f\n",
++                         grid24, extract24, bb, pat, drain);
++        }
++
+         if (gpu_ok) {
+             for (const auto& wptr : workers) {
+                 const WorkerContext& ctx = *wptr;
