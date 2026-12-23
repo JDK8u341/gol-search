@@ -1,0 +1,311 @@
+diff --git a/src/cuda/resident24/pool24.cu b/src/cuda/resident24/pool24.cu
+--- a/src/cuda/resident24/pool24.cu
++++ b/src/cuda/resident24/pool24.cu
+@@ -3,6 +3,7 @@
+ // fallback. No persistent cache of results/inputs across independent searches.
+ #include "resident_wave.cuh"
+ #include "onchip24.cuh"
++#include "half12_frontier.cuh"
+ #include "wire24.hpp"
+ #include <algorithm>
+ #include <chrono>
+@@ -25,6 +26,9 @@
+ }
+ template<bool Plane,bool Order=false> __global__ void wire_run(BatchState*s,Work*w,Execution*e,const Wire*h,int limit,Pause*p,bool filtered){
+     int i=blockIdx.x,slot=h[i].slot;onchip_span<Plane,Order>(s[slot],e[slot],limit,p+i,w+slot,filtered);
++}
++__global__ void h12_run(BatchState*s,H12Work*w,Execution*e,const Wire*h,int limit,Pause*p,bool filtered,H12Stats*stats){
++    int i=blockIdx.x,slot=h[i].slot;h12span(s[slot],e[slot],limit,p+i,w[slot],filtered,stats);
+ }
+ __global__ void wire_pack(const BatchState* state,const BatchState* before,const Execution* e,Wire*h,const Pause*pa,u32*chunks){
+     int i=blockIdx.x,tid=threadIdx.x;Wire&z=h[i];const int slot=z.slot;const auto&g=state[slot];const auto&old=before[slot];const auto&p=pa[i];
+@@ -53,12 +57,15 @@
+     for(int j=threadIdx.x;j<n;j+=blockDim.x)linear[start+j]=chunks[i*maxwords+j];
+ }
+ struct Pool {
++    H12Work* hw=nullptr;H12Stats* hs=nullptr;bool half12=false;
+     int slots;bool bad=false,stats=false,planes=false,order=false,filtered_wake=false;cudaStream_t stream=nullptr;cudaEvent_t ka=nullptr,kb=nullptr,ready=nullptr;
+     BatchState*s=nullptr,*before=nullptr,*mir=nullptr;Work*w=nullptr;Execution*e=nullptr;Wire*h=nullptr,*hh=nullptr;
+     Pause*p=nullptr;u32 *din=nullptr,*dout=nullptr,*chunks=nullptr,*hostin=nullptr,*hostout=nullptr;
+     unsigned long long calls=0,jobs=0,fails=0,rounds=0,h2d=0,d2h=0,assist_checks=0,assist_units=0,added_tracks=0;double kt=0,ct=0;
+-    Pool(int n):slots(n){const char*mode=std::getenv("GOLX_GPU_RESIDENT24_PLANES");planes=mode&&std::atoi(mode)>0;const char*om=std::getenv("GOLX_GPU_RESIDENT24_ORDER");order=om&&std::atoi(om)>0;const char*fw=std::getenv("GOLX_GPU_RESIDENT24_WAKE");filtered_wake=fw&&std::atoi(fw)>0;}
+-    ~Pool(){if(stats&&calls)std::fprintf(stderr,"GOLX_R24_BATCH groups=%llu jobs=%llu accepted_waves=%llu capacity=%llu H2D=%llu D2H=%llu evolve_ms=%.3f driver_ms=%.3f\n",calls,jobs,rounds,fails,h2d,d2h,kt,ct);
++    Pool(int n):slots(n){const char* h12=std::getenv("GOLX_R24_HALF12");half12=h12&&std::atoi(h12)>0;const char*mode=std::getenv("GOLX_GPU_RESIDENT24_PLANES");planes=mode&&std::atoi(mode)>0;const char*om=std::getenv("GOLX_GPU_RESIDENT24_ORDER");order=om&&std::atoi(om)>0;const char*fw=std::getenv("GOLX_GPU_RESIDENT24_WAKE");filtered_wake=fw&&std::atoi(fw)>0;}
++    ~Pool(){
++      if(hs&&stream){H12Stats v{};if(cudaMemcpy(&v,hs,sizeof(v),cudaMemcpyDeviceToHost)==cudaSuccess)std::fprintf(stderr,"GOLX_R24_HALF12 native=%llu exact=%llu safety=%llu first_cells=%llu second_cells=%llu\n",v.native_waves,v.fast_waves,v.safety_waves,v.first_cells,v.second_cells);}
++      if(hw)cudaFree(hw);if(hs)cudaFree(hs);if(stats&&calls)std::fprintf(stderr,"GOLX_R24_BATCH groups=%llu jobs=%llu accepted_waves=%llu capacity=%llu H2D=%llu D2H=%llu evolve_ms=%.3f driver_ms=%.3f\n",calls,jobs,rounds,fails,h2d,d2h,kt,ct);
+       if(stats&&added_tracks)std::fprintf(stderr,"GOLX_R24_EDITS full_two_phase_tracks=%llu\n",added_tracks);
+       if(stats&&assist_checks)std::fprintf(stderr,"GOLX_R24_ASSIST GPU_wait_checks=%llu useful_quanta=%llu\n",assist_checks,assist_units);
+       if(stream)cudaStreamSynchronize(stream);if(ready)cudaEventDestroy(ready);if(ka)cudaEventDestroy(ka);if(kb)cudaEventDestroy(kb);
+@@ -71,7 +78,7 @@
+       if(!ck(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking)))return false;
+       if(stats&&(!ck(cudaEventCreate(&ka))||!ck(cudaEventCreate(&kb))))return false;
+       mir=new(std::nothrow) BatchState[slots];const size_t heap=size_t(maxwords)*slots;
+-      return mir&&dev(&s,slots)&&dev(&before,slots)&&dev(&w,slots)&&dev(&e,slots)&&dev(&h,slots)&&dev(&p,slots)&&dev(&din,heap)&&dev(&dout,heap)&&dev(&chunks,heap)&&pinned(&hh,slots)&&pinned(&hostin,heap)&&pinned(&hostout,heap);}
++      return (!half12||dev(&hw,slots))&&(!half12||!std::getenv("GOLX_R24_HALF12_STATS")||(dev(&hs,1)&&ck(cudaMemsetAsync(hs,0,sizeof(H12Stats),stream))))&&mir&&dev(&s,slots)&&dev(&before,slots)&&dev(&w,slots)&&dev(&e,slots)&&dev(&h,slots)&&dev(&p,slots)&&dev(&din,heap)&&dev(&dout,heap)&&dev(&chunks,heap)&&pinned(&hh,slots)&&pinned(&hostin,heap)&&pinned(&hostout,heap);}
+     bool wait_header(R24NativeProgress progress,void*cookie){
+       if(!progress)return ck(cudaStreamSynchronize(stream));
+       if(!ready&&!ck(cudaEventCreateWithFlags(&ready,cudaEventDisableTiming|cudaEventBlockingSync)))return false;
+@@ -95,7 +102,8 @@
+       if(!ck(cudaMemcpyAsync(h,hh,n*sizeof(Wire),cudaMemcpyHostToDevice,stream))||!ck(cudaMemcpyAsync(din,hostin,total*4,cudaMemcpyHostToDevice,stream)))return false;
+       wire_load<<<n,Block24,0,stream>>>(s,before,e,h,din);if(!ck(cudaGetLastError()))return false;
+       if(stats&&!ck(cudaEventRecord(ka,stream)))return false;
+-      if(order)wire_run<true,true><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p,filtered_wake);
++      if(half12)h12_run<<<n,Block24,0,stream>>>(s,hw,e,h,wave_limit,p,filtered_wake,hs);
++      else if(order)wire_run<true,true><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p,filtered_wake);
+       else if(planes)wire_run<true><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p,filtered_wake);
+       else wire_run<false><<<n,Block24,0,stream>>>(s,w,e,h,wave_limit,p,filtered_wake);if(!ck(cudaGetLastError()))return false;
+       if(stats&&!ck(cudaEventRecord(kb,stream)))return false;
+diff --git a/src/cuda/resident24/half12_frontier.cuh b/src/cuda/resident24/half12_frontier.cuh
+new file mode 100644
+--- /dev/null
++++ b/src/cuda/resident24/half12_frontier.cuh
+@@ -0,0 +1,199 @@
++#pragma once
++#include "onchip24.cuh"
++namespace r24{
++// Included inside namespace r24 after the existing on-chip functions.
++// A macrocell index is four times its native tile ID plus its 12x12 quadrant.
++constexpr int H12N=4*cap;
++struct H12Cell { u32 row[12],stamp,cls; };
++struct H12Work { H12Cell a[H12N],b[H12N];u16 dirty[2][H12N]; };
++struct H12Shared {u32 mask[(H12N+31)/32],evBits[(cap+31)/32];u16 jobs[H12N];int n,dn[2],bad[2],integrity,cold;};
++struct H12Stats {unsigned long long native_waves,fast_waves,safety_waves,first_cells,second_cells;};
++__device__ __forceinline__ u32 h12edge(u32 v,int y){
++    if(!v)return 0u;const bool n=y<2,s=y>=10,w=(v&3u)!=0,e=(v&3072u)!=0;
++    return 256u|(n&&w)|(u32(n)<<1)|(u32(n&&e)<<2)|(u32(w)<<3)|(u32(e)<<4)|(u32(s&&w)<<5)|(u32(s)<<6)|(u32(s&&e)<<7);
++}
++__device__ __forceinline__ int h12nei(const Onchip&s,int q,int dx,int dy){
++    if(q<0)return -1;int i=q>>2,x=(q&1)+dx,y=((q>>1)&1)+dy;
++    int nx=x<0?-1:x>1,ny=y<0?-1:y>1;
++    if(nx||ny){int d=ny<0?nx+1:ny>0?nx+6:nx<0?3:4;i=s.meta[i].n[d];}
++    return i<0?-1:(4*i+((y&1)<<1)+(x&1));
++}
++__device__ __forceinline__ u32 h12base(const Tile*t,int q,int y){
++    if(q<0)return 0u;int i=q>>2,yy=12*((q>>1)&1)+y,x=4+12*(q&1);
++    return ((t[i].row[yy+4]>>x)&4095u)|(((t[i].prev[yy]>>x)&4095u)<<16);
++}
++template<bool Second> __device__ __forceinline__ u32 h12source(const Tile*t,const H12Work&w,int q,int y,u32 stamp){
++    if(q<0)return 0u;if constexpr(Second){const auto&c=w.a[q];if(c.stamp==stamp)return c.row[y];}
++    return h12base(t,q,y);
++}
++template<bool Second> __device__ __forceinline__ u32 h12window(const Onchip&s,const Tile*t,const H12Work&w,int q,int lane,u32 stamp){
++    if(q<0)return 0u;const int yy=lane-2,dy=yy<0?-1:(yy>=12),iy=yy-dy*12;
++    const int at=h12nei(s,q,0,dy),left=h12nei(s,q,-1,dy),right=h12nei(s,q,1,dy);
++    const u32 a=h12source<Second>(t,w,left,iy,stamp),b=h12source<Second>(t,w,at,iy,stamp),c=h12source<Second>(t,w,right,iy,stamp);
++    return ((a>>10)&3u)|((b&4095u)<<2)|((c&3u)<<14);
++}
++__device__ __forceinline__ u32 h12step(u32 c,int lane){
++    u32 n=__shfl_up_sync(full,c,1,16),s=__shfl_down_sync(full,c,1,16);return life(lane?n:0u,c,lane<15?s:0u);
++}
++template<bool Second> __device__ __forceinline__ void h12queue(const Onchip&s,H12Shared&h,const H12Work&w){
++    const int tid=threadIdx.x;for(int i=tid;i<(H12N+31)/32;i+=blockDim.x)h.mask[i]=0;
++    if(!tid)h.n=0;__syncthreads();
++    const int source=Second?0:1,n=h.dn[source];
++    for(int i=tid;i<n;i+=blockDim.x){const int q=w.dirty[source][i];const u32 bits=(Second?w.a[q].cls:w.b[q].cls)&511u;
++        atomicOr(h.mask+(q>>5),u32(1)<<unsigned(q&31));unsigned nb=bits&255u;
++        while(nb){int d=__ffs(nb)-1;nb&=nb-1;int k=h12nei(s,q,dx(d),dy(d));
++            if(k<0)atomicExch(&h.bad[Second?1:0],1);else atomicOr(h.mask+(k>>5),u32(1)<<unsigned(k&31));}
++    }
++    __syncthreads();
++    if(h.bad[Second?1:0])return;
++    for(int i=tid;i<(4*s.nt+31)/32;i+=blockDim.x){u32 m=h.mask[i];if(m){int out=atomicAdd(&h.n,__popc(m));while(m){int v=__ffs(m)-1;m&=m-1;h.jobs[out++]=u16(32*i+v);}}}
++    if(!tid)h.dn[1-source]=0;
++    __syncthreads();
++}
++template<bool Second> __device__ __forceinline__ void h12calc(const Onchip&s,H12Shared&h,Tile*t,H12Work&w,u32 stamp){
++    const int lane=threadIdx.x&31,r=lane&15,warp=threadIdx.x>>5,nw=blockDim.x>>5;
++    for(int base=warp*4;base<h.n;base+=4*nw){
++        const int i=base+2*(lane>>4);int q0=i<h.n?h.jobs[i]:-1,q1=i+1<h.n?h.jobs[i+1]:-1;
++        u32 a=h12window<Second>(s,t,w,q0,r,stamp)|(h12window<Second>(s,t,w,q1,r,stamp)<<16);
++        const u32 b=h12step(a,r),c=h12step(b,r);const bool interior=r>=2&&r<14;const int y=r-2;
++        u32 cls[2]={0,0};
++        #pragma unroll
++        for(int k=0;k<2;k++){const int q=k?q1:q0;if(q<0||!interior)continue;const int shift=2+16*k;
++            const u32 odd=(b>>shift)&4095u,even=(c>>shift)&4095u,old=h12source<Second>(t,w,q,y,stamp),d1=odd^(old>>16),d2=even^(old&4095u),any=d1|d2;
++            const int px=4+12*(q&1),py=4+12*((q>>1)&1)+y;
++            cls[k]=h12edge(d2,y)|(u32(d1!=0)<<9)|(u32(d2!=0)<<10)|(rim(any<<px,py)<<11);
++            H12Cell& dest=Second?w.b[q]:w.a[q];dest.row[y]=even|(odd<<16);
++            if constexpr(Second){int parent=q>>2;if(!(h.evBits[parent>>5]&(u32(1)<<(parent&31)))&&dest.row[y]!=h12base(t,q,y))atomicExch(&h.integrity,1);}
++        }
++        #pragma unroll
++        for(int d=8;d;d>>=1){cls[0]|=__shfl_down_sync(full,cls[0],d,16);cls[1]|=__shfl_down_sync(full,cls[1],d,16);}
++        if(r==0){
++            #pragma unroll
++            for(int k=0;k<2;k++){int q=k?q1:q0;if(q<0)continue;H12Cell& dest=Second?w.b[q]:w.a[q];dest.cls=cls[k];dest.stamp=stamp;
++              if(cls[k]&256u){int j=atomicAdd(&h.dn[Second?1:0],1);w.dirty[Second?1:0][j]=u16(q);}}
++        }
++    }
++    __syncthreads();
++}
++__device__ __forceinline__ void h12restore(Onchip&s,H12Work&w,Tile*t,int j,int l,u32 stamp){
++    const int id=s.ev[j];SMeta&m=s.meta[id];const bool inside=l>=4&&l<28;
++    u32 out=0,prev=0,flags=0,dr=0;
++    if(inside){int y=l-4,iy=y%12,sub=4*id+2*(y/12);for(int k=0;k<2;k++){const int q=sub+k;
++        auto&a=w.a[q];auto&b=w.b[q];bool pa=a.stamp==stamp,pb=b.stamp==stamp;
++        u32 v=pb?b.row[iy]:pa?a.row[iy]:h12base(t,q,iy),sh=4+12*k;
++        out|=(v&4095u)<<sh;prev|=(v>>16)<<sh;
++        const u32 ca=pa?a.cls:0,cb=pb?b.cls:0;
++        flags|=((ca>>9)&3u)|(((cb>>9)&3u)<<2);dr|=((ca|cb)>>11)&255u;
++    }}
++    const bool changed=__any_sync(full,flags!=0u);if(changed&&inside){t[id].row[l]=(t[id].row[l]&~Core)|out;t[id].prev[l-4]=prev;}
++    u32 f=flags|(u32(prev!=0)<<4),summary=dr|(rim(out,l)<<8)|(rim(out|prev,l)<<16)|(f<<24),pop=__popc(out);
++    #pragma unroll
++    for(int d=16;d;d>>=1){summary|=__shfl_down_sync(full,summary,d);pop+=__shfl_down_sync(full,pop,d);}
++    if(!l){f=summary>>24;auto&z=s.delta[j];z.pop=u16(pop);z.flags=u8(f);z.diff_rim=u8(summary);z.cur_rim=u8(summary>>8);
++       if(changed){m.prev_nz=bool(f&16u)||(j<(s.ne&~1)&&pop);m.rim=u8(summary>>16);}}
++}
++__device__ __forceinline__ void h12seed(H12Shared&h,H12Work&w,int id,u32 stamp,Tile&a,SMeta&m,Transition&o,int l,bool paired){
++    u32 a0=a.row[l],b=warp_step(a0,l),c=warp_step(b,l),d=warp_step(c,l),e=warp_step(d,l);
++    bool inside=l>=4&&l<28;u32 mask=inside?Core:0,prev=inside?a.prev[l-4]:0;
++    u32 d1=(b^prev)&mask,d2=(c^a0)&mask,d3=(d^b)&mask,d4=(e^c)&mask;u32 z=d1|d2|d3|d4;
++    u32 ztop=0,zbot=0;
++    if(inside){int ry=(l-4)%12;u32 k=h12edge((d4>>4)&4095u,ry)|(h12edge((d4>>16)&4095u,ry)<<16);if(l<16)ztop=k;else zbot=k;}
++    #pragma unroll
++    for(int st=16;st;st>>=1){ztop|=__shfl_down_sync(full,ztop,st);zbot|=__shfl_down_sync(full,zbot,st);}
++    if(!l){for(int k=0;k<4;k++){int q=4*id+k;u32 cs=((k<2?ztop:zbot)>>(16*(k&1)))&511u;w.b[q].stamp=stamp;w.b[q].cls=cs;if(cs&256u){int p=atomicAdd(&h.dn[1],1);w.dirty[1][p]=u16(q);}}}
++    d&=mask;e&=mask;u32 flags=unsigned(d1!=0)|(unsigned(d2!=0)<<1)|(unsigned(d3!=0)<<2)|(unsigned(d4!=0)<<3)|(unsigned(d!=0)<<4);
++    u32 summary=rim(z,l)|(rim(e,l)<<8)|(rim(d|e,l)<<16)|(flags<<24);u32 pop=__popc(e);
++    #pragma unroll
++    for(int k=16;k;k>>=1){summary|=__shfl_down_sync(full,summary,k);pop+=__shfl_down_sync(full,pop,k);}
++    // All input halos across this wave are now frozen; no other warp reads
++    // a neighbor here. Write the result in place, without materializing 48
++    // full row words in global scratch before rereading them.
++    bool changed=__any_sync(full,z!=0);if(changed&&inside){a.row[l]=(a0&~Core)|e;a.prev[l-4]=d;}
++    if(!l){flags=summary>>24;o.pop=u16(pop);o.flags=u8(flags);o.diff_rim=u8(summary);o.cur_rim=u8(summary>>8);
++        if(changed){m.prev_nz=bool(flags&16u)||(paired&&pop);m.rim=u8(summary>>16);}}
++}
++__device__ __forceinline__ void h12wave(Onchip&s,Tile*data,bool filtered_wake,H12Shared&h,H12Work&w,H12Stats*stats){
++    int tid=threadIdx.x,warp=tid>>5,lane=tid&31,stride=blockDim.x>>5;
++    wake_prefix(s,data,filtered_wake);
++    __syncthreads();if(s.overflow)return;
++    for(int first=0;first<s.na;first+=chunk_tiles){int end=min(s.na,first+chunk_tiles);
++        for(int j=first+warp;j<end;j+=stride){const int id=s.q[s.side][j];auto&m=s.meta[id];
++            bool use=m.pop||m.prev_nz;if(m.dirty){u32 v=srefreshed(s,data,id,lane);s.window[j-first][lane]=v;
++                if(!use){if(m.dirty&0x18){int nz=__popc(__ballot_sync(full,v!=0));
++                    use=nz>=3||(nz==2&&__any_sync(full,(v&(v-1))!=0))||(nz==1&&__any_sync(full,__popc(v)>=3));}
++                    else use=m.nz&&__any_sync(full,v!=0);}}
++            if(!lane)s.eligible[j]=use;
++        }
++        // Every thread read before any thread refreshes a shared 32-bit
++        // word. Across windows, already-updated cached halo bits never
++        // enter another tile's core, so the next window may read safely.
++        __syncthreads();
++        for(int j=first+warp;j<end;j+=stride){int id=s.q[s.side][j];auto&m=s.meta[id];
++            if(m.dirty)data[id].row[lane]=s.window[j-first][lane];
++            __syncwarp(full);
++            if(!lane){m.dirty=0;m.queued=0;if(!s.eligible[j])m.active=0;}}
++        __syncthreads();
++    }
++    if(!tid)for(int j=0;j<s.na;++j)if(s.eligible[j])s.ev[s.ne++]=s.q[s.side][j];
++    __syncthreads();
++    const u32 stamp=u32(s.rounds)+1u;int n1=0,n2=0;
++    for(int k=tid;k<(cap+31)/32;k+=blockDim.x)h.evBits[k]=0;if(!tid)h.bad[0]=h.bad[1]=h.integrity=0;__syncthreads();
++    for(int k=tid;k<s.ne;k+=blockDim.x){int id=s.ev[k];atomicOr(h.evBits+(id>>5),u32(1)<<(id&31));}
++    __syncthreads();
++    if(!h.cold){
++      h12queue<false>(s,h,w);if(!h.bad[0]){n1=h.n;h12calc<false>(s,h,data,w,stamp);}
++      if(!h.bad[0]){h12queue<true>(s,h,w);if(!h.bad[1]){n2=h.n;h12calc<true>(s,h,data,w,stamp);}}
++    }
++    const bool plain=h.cold||h.bad[0]||h.bad[1]||h.integrity;
++    if(plain){
++      if(!tid)h.dn[1]=0;__syncthreads();
++      for(int j=warp;j<s.ne;j+=stride){int id=s.ev[j];h12seed(h,w,id,stamp,data[id],s.meta[id],s.delta[j],lane,j<(s.ne&~1));}
++    }else{
++      for(int j=warp;j<s.ne;j+=stride)h12restore(s,w,data,j,lane,stamp);
++    }
++    if(!tid){if(stats){if(plain){if(h.cold)atomicAdd(&stats->native_waves,1ull);else atomicAdd(&stats->safety_waves,1ull);}else{atomicAdd(&stats->fast_waves,1ull);atomicAdd(&stats->first_cells,(unsigned long long)n1);atomicAdd(&stats->second_cells,(unsigned long long)n2);}}h.cold=0;}
++    __syncthreads();
++    if(!tid){u8 f=0;for(int j=0;j<s.ne&&!s.overflow;j+=2){int i=s.ev[j],k=j+1<s.ne?int(s.ev[j+1]):-1;
++        auto&a=s.delta[j];u8 m=swm(s,i,a),n=k<0?0:swm(s,k,s.delta[j+1]);f|=a.flags;scommit(s,data,i,a,m);
++        if(k>=0&&!s.overflow){f|=s.delta[j+1].flags;scommit(s,data,k,s.delta[j+1],n);}}
++        if(s.ne){bool b1=f&1,b2=f&2,b3=f&4,b4=f&8;if(s.last_b4&&!b1)s.last_odd=true;else if(b1&&!b2)s.last_odd=false;
++            else if(b2&&!b3)s.last_odd=true;else if(b3&&!b4)s.last_odd=false;s.last_b4=b4;}
++        s.na=s.nn;s.side^=1;}
++    // Caller executes post-wave control on the same thread as ordered commit,
++    // then one block barrier makes both sets of changes visible.
++}
++
++template<class E,class P> __device__ __forceinline__ void h12span(State<cap>&g,E&e,int bound,P*out,H12Work&hw,bool filtered_wake,H12Stats*stats=nullptr){
++    __shared__ Onchip s; __shared__ H12Shared h;const int tid=threadIdx.x;
++    for(int i=tid;i<H12N;i+=blockDim.x){hw.a[i].stamp=0;hw.b[i].stamp=0;}
++    if(!tid){h.dn[0]=h.dn[1]=0;h.cold=1;}
++    if(!tid){s.nt=g.nt;s.na=g.na;s.ne=s.nn=s.rounds=s.side=0;s.live=g.live;s.overflow=g.overflow;
++        s.last_odd=g.last_odd;s.last_b4=g.last_b4;s.c=e.c;s.count=e.ntracks;s.after=false;s.why=Gate::run;}
++    for(int i=tid;i<hash_slots;i+=blockDim.x)s.index[i]=0;
++    for(int i=tid;i<g.na;i+=blockDim.x)s.q[0][i]=g.active[i];
++    for(int i=tid;i<g.nt;i+=blockDim.x){s.parity[i]=0;auto&a=g.t[i];auto&m=s.meta[i];
++        m.x=a.x;m.y=a.y;for(int d=0;d<8;++d)m.n[d]=short(a.nbr[d]);m.pop=a.pop;m.nz=a.nz;m.dirty=a.dirty;m.rim=a.rim;m.active=a.active;m.queued=a.queued;m.prev_nz=a.prev_nz;}
++    for(int i=tid;i<e.ntracks&&i<track_cap;i+=blockDim.x)s.tracks[i]=e.tracks[i];
++    __syncthreads();
++    if(!tid){for(int i=0;i<s.nt;++i)index_insert(s,i);
++        s.why=s.count>track_cap?Gate::capacity:pre(readview(s,g.t),s.c);}
++    __syncthreads();
++    while(s.why==Gate::run&&s.rounds<bound){
++        h12wave(s,g.t,filtered_wake,h,hw,stats);
++        if(!tid){if(s.overflow)s.why=Gate::capacity;else{++s.rounds;s.c.at+=4;s.c.hist[s.c.count++&31]=s.live;
++            auto cv=readview(s,g.t);s.why=post(cv,s.c,s.tracks,s.count);
++            if(s.why==Gate::possible_peel&&s.c.device_peel){OnchipErase erase{s,g.t};
++                if(device_peel(cv,s.c,s.tracks,s.count,track_cap,erase)){h.cold=1;s.why=Gate::run;}}
++            if(s.why!=Gate::run)s.after=true;else if(s.rounds<bound)s.why=pre(readview(s,g.t),s.c);}}
++        __syncthreads();
++    }
++    if(!tid){out->rounds=s.rounds;out->why=s.why;out->post=s.after;g.overflow=s.overflow;g.nt=s.nt;g.na=s.na;g.nn=s.nn;g.ne=s.ne;
++        g.live=s.live;g.last_b4=s.last_b4;g.last_odd=s.last_odd;e.c=s.c;
++        for(int j=e.ntracks;j<s.count&&j<track_cap;++j)e.tracks[j]=s.tracks[j];e.ntracks=s.count;}
++    for(int i=tid;i<s.na;i+=blockDim.x)g.active[i]=s.q[s.side][i];
++    for(int i=tid;i<s.ne;i+=blockDim.x)g.eval[i]=s.ev[i];
++    for(int i=tid;i<s.nt;i+=blockDim.x){auto&a=g.t[i];const auto&m=s.meta[i];
++        a.x=m.x;a.y=m.y;for(int d=0;d<8;++d)a.nbr[d]=m.n[d];a.pop=m.pop;a.nz=m.nz;a.dirty=m.dirty;a.rim=m.rim;a.active=m.active;a.queued=m.queued;a.prev_nz=m.prev_nz;}
++}
++
++} // namespace r24
+diff --git a/tests/resident24_batch/check_half12.py b/tests/resident24_batch/check_half12.py
+new file mode 100644
+--- /dev/null
++++ b/tests/resident24_batch/check_half12.py
+@@ -0,0 +1,44 @@
++"""Unscored synthetic and all actual multi-wave prefixes against native V5. No transfers.
++python tests/resident24_batch/check_half12.py CANDIDATE_ROOT REFERENCE_ROOT OUT in_runtime_handoff.gz [nvcc] [--compile-only]
++"""
++from pathlib import Path
++import sys,os,subprocess,shutil,re
++cand,ref,out,handoff=(Path(s).resolve() for s in sys.argv[1:5]);nvcc=sys.argv[5] if len(sys.argv)>5 else 'nvcc';co='--compile-only' in sys.argv
++here=Path(__file__).parent; orig=ref/'tests/resident24_batch/native_reference';src=out/'src';src.mkdir(parents=True,exist_ok=True)
++for f in ('check_actual_gpu.py','replay.cpp'):shutil.copyfile(orig/f,src/f)
++for f in ('state24.hpp','resident_wave.cuh','control24.hpp','order24.hpp','onchip24.cuh','half12_frontier.cuh'):shutil.copyfile(cand/'src/cuda/resident24'/f,src/f)
++kern='''#pragma once
++#include "resident_wave.cuh"
++#include "half12_frontier.cuh"
++namespace r24{
++struct OracleExec {Control c;Track tracks[track_cap];int ntracks;};
++struct OraclePause {int rounds;Gate why;bool post;};
++extern "C" __global__ void r24_test_advance(State<cap>*states,H12Work*w,int n,int bound,int*done,const int*bounds=nullptr,H12Stats*st=nullptr){
++ const int i=blockIdx.x;if(i>=n)return;__shared__ OracleExec ex;__shared__ OraclePause p;
++ if(!threadIdx.x){ex.c=Control{};ex.c.limit=ex.c.check=ex.c.force=INT_MAX;ex.ntracks=0;}__syncthreads();
++ h12span(states[i],ex,bounds?bounds[i]:bound,&p,w[i],true,st);if(!threadIdx.x)done[i]=p.rounds;}
++}
++'''
++(src/'h12oracle.cuh').write_text(kern)
++syn=(orig/'test_resident.cu').read_text().replace('#include "resident_wave.cu"','#include "h12oracle.cuh"').replace('r24::Work*w', 'r24::H12Work*w')
++(src/'test_resident.cu').write_text(syn)
++device=(orig/'device_wave_compare.cu').read_text().replace('#include "resident_wave.cu"', '#include "h12oracle.cuh"').replace('r24::Work*work', 'r24::H12Work*work').replace('sizeof(r24::Work)', 'sizeof(r24::H12Work)')
++device=device.replace('int* done=nullptr;', 'int* done=nullptr,*bounds=nullptr;r24::H12Stats*stat=nullptr;')
++device=device.replace('~Bench(){cudaFree(dev);','''~Bench(){if(stat){r24::H12Stats ss{};if(cudaMemcpy(&ss,stat,sizeof(ss),cudaMemcpyDeviceToHost)!=cudaSuccess||!ss.fast_waves||!ss.first_cells||!ss.second_cells){std::fprintf(stderr,"missing positive H12 differential coverage\\n");std::abort();}std::fprintf(stderr,"GOLX_H12_ORACLE seeded=%llu fast_prefix_waves=%llu safety=%llu first_cells=%llu second_cells=%llu\\n",ss.native_waves,ss.fast_waves,ss.safety_waves,ss.first_cells,ss.second_cells);}cudaFree(stat);cudaFree(bounds);cudaFree(dev);''')
++device=device.replace('check(cudaMalloc(&b.dev,16*sizeof(R)),"states");','''check(cudaMalloc(&b.bounds,16*sizeof(int)),"bounds");check(cudaMalloc(&b.stat,sizeof(r24::H12Stats)),"positive counters");check(cudaMemset(b.stat,0,sizeof(r24::H12Stats)),"counter init");check(cudaMalloc(&b.dev,16*sizeof(R)),"states");''')
++device=device.replace('check(cudaMemcpy(b.dev,inputs,n*sizeof(R),cudaMemcpyHostToDevice),"H2D");', '''int lens[16];int start=0;
++    for(int i=0;i<n;i++){if(i){const auto&a=expected[i-1];const auto&g=inputs[i];if(a.nt!=g.nt||a.na!=g.na||a.live!=g.live||a.last_odd!=g.last_odd||a.last_b4!=g.last_b4||std::memcmp(a.t,g.t,g.nt*sizeof(r24::Tile))||std::memcmp(a.active,g.active,g.na*2))start=i;}lens[i]=i-start+1;b.host[i]=inputs[start];}
++    check(cudaMemcpy(b.bounds,lens,n*sizeof(int),cudaMemcpyHostToDevice),"prefix input");check(cudaMemcpy(b.dev,b.host.data(),n*sizeof(R),cudaMemcpyHostToDevice),"H2D");''')
++device=device.replace('b.work,n,1,b.done);','b.work,n,1,b.done,b.bounds,b.stat);').replace('counts[i]!=1','counts[i]!=lens[i]')
++device=device.replace('if(g.overflow){++*capacity;continue;}', 'if(g.overflow){++*capacity;fail(-1,"unexpected overflow within admitted prefix");}')
++(src/'device_wave_compare.cu').write_text(device)
++kit=Path(shutil.which(nvcc)or nvcc).resolve().parent.parent;ld=['-L'+str(p) for p in (kit/'lib64',kit/'lib',kit/'targets/x86_64-linux/lib') if p.exists()]
++subprocess.run([nvcc,*ld,'-std=c++17','-O3','-arch=sm_75',str(src/'test_resident.cu'),'-o',str(out/'synthetic')],check=True)
++if not co:subprocess.run([out/'synthetic'],check=True)
++subprocess.run([sys.executable,src/'check_actual_gpu.py',ref,out/'real',handoff,nvcc]+(['--compile-only'] if co else []),check=True)
++
++if not co:
++    log=(out/'real/result.txt').read_text()
++    m=re.search(r'GOLX_H12_ORACLE seeded=(\d+) fast_prefix_waves=(\d+) safety=(\d+) first_cells=(\d+) second_cells=(\d+)',log)
++    assert m and all(int(m[i]) for i in (1,2,4,5)), 'no positive real-data fast-path coverage'
++    print(m[0],flush=True)
