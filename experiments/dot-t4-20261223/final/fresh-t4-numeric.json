@@ -1,0 +1,201 @@
+{
+  "scope": "sanitized numerical aggregates from a single newly allocated physical T4 final acceptance; no source states, user/runtime identifiers, raw arrays, or logs exported",
+  "completed_date_utc": "2026-12-24",
+  "hardware": {
+    "gpu": "NVIDIA Tesla T4",
+    "memory_MiB": 15360,
+    "driver": "580.82.07",
+    "CUDA": "13.0.88",
+    "gpu_architecture": 75,
+    "host_compiler": "GNU 13.3.0",
+    "vcpu_count": 2
+  },
+  "source": {
+    "historical_commit": "43ba3424e6068da274bbb5109c30456d09a62c42",
+    "corrected_reference_tree": "d1fc68da4342f30e86ead408799b5f1123556bf4",
+    "corrected_reference_files": 73,
+    "reference_elf_sha256": "ed7237f14d478c0fa760531b84727ab2dd0164e4d04769f5c1386a7d430a4bf3",
+    "candidate_tree": "584741bb35981d1de7b1fb9bc691072d327f5d16",
+    "candidate_measured_files": 194,
+    "candidate_elf_sha256": "39e304ffc4358692ef4df0a650d7350531dff64cb0598196647e68726a07ab75",
+    "verified_v15_archive": "382ac4818af0ecc262bf9e30182244be208c02d1",
+    "launcher_pin": "a70a1ae4d0fcca49ce20df8f07e89b916c2aa14d",
+    "launcher_sha256": "788dbf800aafebfa36a432d234fbba7a6fc0069c067fef01bae76272835c081e",
+    "common_corrections_sha256": [
+      "1f088574683dbd652eb95704af0b5acda3ae3624fb25f4ae93f7f3e4ba3ad335",
+      "f170ebe41c0c82ff42e0b8427efab7060d4a48f9fb19e3c5a3a28692effc6625",
+      "3c9e10324a4f0c01b225db591aacc3fd943ed99de23dd751cc1a9b46ace8a47e"
+    ],
+    "benchmark_sha256": "4abd1b86bc958c5ba2555145dfa73d31405b787357403e55e63ebdc4ed4506d1"
+  },
+  "protocol": {
+    "release": true,
+    "resident_candidate_build": true,
+    "reference_resident": false,
+    "threads": 2,
+    "backend": "gpu",
+    "warmup_pairs_per_case": 1,
+    "measured_pairs_per_case": 5,
+    "completed_cases": 6,
+    "total_measured_fresh_processes": 60,
+    "total_warmup_processes": 12,
+    "no_case_selection": true,
+    "scope": "unchanged original G1-G6 compare_revisions.py, all same normalized output, same launcher wrapping both arms; cold process, medians before/after; not uncorrected reference",
+    "arguments": [
+      "--backend",
+      "gpu",
+      "--threads",
+      "2",
+      "--warmup",
+      "1",
+      "--trials",
+      "5",
+      "--require-speedups"
+    ],
+    "shared_golx_environment": {
+      "GOLX_EXPERIMENTAL_OR48": "1",
+      "GOLX_GPU_FIXED_PROBE": "1",
+      "GOLX_GPU_FIXED_WIDE": "1",
+      "GOLX_GPU_PARK_WAITS": "1",
+      "GOLX_GPU_PRODUCER_PREFIX": "1",
+      "GOLX_GPU_R24_CPU64": "1",
+      "GOLX_GPU_RESIDENT24": "192",
+      "GOLX_GPU_RESIDENT24_ASSIST": "1",
+      "GOLX_GPU_RESIDENT24_PEEL": "1",
+      "GOLX_GPU_RESIDENT24_REFILL": "1",
+      "GOLX_GPU_RESIDENT24_WAKE": "1",
+      "GOLX_GPU_SOUP_FLEET": "1",
+      "GOLX_GPU_SOUP_PHASE_ATLAS": "1",
+      "GOLX_GPU_SOUP_SPARSE48": "1",
+      "GOLX_GUN_ADAPTIVE_ROWS": "1",
+      "GOLX_GUN_CLI_SINGLE_QUEUE": "1",
+      "GOLX_GUN_COMPACT_MOTION": "1",
+      "GOLX_GUN_FLIGHT": "1",
+      "GOLX_GUN_FLIGHT_MIXED": "1",
+      "GOLX_GUN_REACTION_CP_MEMO": "1",
+      "GOLX_GUN_STREAM_SPLICE": "1",
+      "GOLX_GUN_WIDE_WITNESS": "1",
+      "GOLX_SOUP_CLI_PREPROBE_TWO_QUEUES": "1"
+    },
+    "ambient_external_cuda_overrides": false
+  },
+  "correctness": {
+    "baseline_ctest": "6/6",
+    "candidate_ctest": "26/26",
+    "complete_real_GPU_screen_and_ordered_seed_vectors": 7,
+    "complete_real_GPU_user_override_vectors": 7,
+    "matched_full_original_and_held_out_cohorts": 15,
+    "fully_indexed_original_and_holdout_samples": 310000,
+    "ordinary_sample_slots": 300,
+    "all_original_normalized_outputs_exact": true,
+    "rare_public_outcome_object_counts": [
+      13,
+      24,
+      83
+    ],
+    "rare_scope": "fresh complete indexed equality and known literal census checks; prior source-identical V15 deterministic device boundary and native path proof retained separately, not a claim to newly observe all rare natural width routes"
+  },
+  "official": {
+    "cases": [
+      {
+        "case": "G1",
+        "before_engine_s": 3.861446,
+        "after_engine_s": 1.300344,
+        "engine_ratio": 2.969557286379604,
+        "before_wall_s": 4.1380389859996285,
+        "after_wall_s": 1.4631826409995483,
+        "wall_ratio": 2.8281083099597173,
+        "paired_engine_ratio_median": 2.8114299098255064,
+        "paired_wall_ratio_median": 2.6229586575229087,
+        "engine_target": 5,
+        "target_met": false
+      },
+      {
+        "case": "G2",
+        "before_engine_s": 0.754039,
+        "after_engine_s": 0.129345,
+        "engine_ratio": 5.829672581081604,
+        "before_wall_s": 0.9957417460000215,
+        "after_wall_s": 0.2567949739996038,
+        "wall_ratio": 3.8775749014525407,
+        "paired_engine_ratio_median": 6.0497352374839535,
+        "paired_wall_ratio_median": 3.8527619303275142,
+        "engine_target": 6,
+        "target_met": false
+      },
+      {
+        "case": "G3",
+        "before_engine_s": 8.904627,
+        "after_engine_s": 0.788191,
+        "engine_ratio": 11.297549705591665,
+        "before_wall_s": 9.171167814999535,
+        "after_wall_s": 1.056245831000524,
+        "wall_ratio": 8.682796699242058,
+        "paired_engine_ratio_median": 11.303286023831193,
+        "paired_wall_ratio_median": 8.884229676069916,
+        "engine_target": 10,
+        "target_met": true
+      },
+      {
+        "case": "G4",
+        "before_engine_s": 1.0174,
+        "after_engine_s": 0.1647,
+        "engine_ratio": 6.1772920461445056,
+        "before_wall_s": 1.1597163779997572,
+        "after_wall_s": 0.2065775080000094,
+        "wall_ratio": 5.613952792961877,
+        "paired_engine_ratio_median": 6.13308223477715,
+        "paired_wall_ratio_median": 5.509841207944485,
+        "engine_target": 6,
+        "target_met": true
+      },
+      {
+        "case": "G5",
+        "before_engine_s": 23.3216,
+        "after_engine_s": 1.4976,
+        "engine_ratio": 15.572649572649572,
+        "before_wall_s": 23.5287077819994,
+        "after_wall_s": 1.6554525430001377,
+        "wall_ratio": 14.212855500743547,
+        "paired_engine_ratio_median": 15.61591120563605,
+        "paired_wall_ratio_median": 14.209880058775234,
+        "engine_target": 15,
+        "target_met": true
+      },
+      {
+        "case": "G6",
+        "before_engine_s": 8.467,
+        "after_engine_s": 0.6951,
+        "engine_ratio": 12.180981153790821,
+        "before_wall_s": 8.695027427000241,
+        "after_wall_s": 0.8538996130000669,
+        "wall_ratio": 10.182727916284417,
+        "paired_engine_ratio_median": 12.311092577147623,
+        "paired_wall_ratio_median": 10.356033460151078,
+        "engine_target": 10,
+        "target_met": true
+      }
+    ],
+    "engine_geom": 7.822769036051749,
+    "wall_geom": 6.527622295382379,
+    "geom_target": 8,
+    "gate_returncode": 1,
+    "misses": [
+      "G1",
+      "G2",
+      "geometric mean"
+    ],
+    "target_pass": false
+  },
+  "receipts_sha256": {
+    "fresh_official_raw_numeric": "72291df90e06953b7d224e3528173237733b07908700c078769ea3292786b82d",
+    "fresh_timing_only_complete_receipt": "b0c9782f38f19fd666f01f24659fdad5ced7c84849323496198f4f68b3da98aa",
+    "fresh_qa_numeric": "84a7f740bf83be8352b9a2508c719cdfb06eb7313bc2507b962dd4760b94b850"
+  },
+  "release": {
+    "dedicated_runtime_disconnected_and_deleted": true,
+    "subsequent_connect_state": "Reconnect T4; target absent in active sessions",
+    "notebook_saved_with_complete_receipt": true,
+    "no_additional_allocation": true
+  }
+}
