@@ -9,9 +9,9 @@
 `golx` is a production-grade C++20 / CUDA multi-rule cellular automaton search suite and library covering Conway's Game of Life (`B3/S23`), arbitrary outer-totalistic Life-like rules (`B.../S...`), full Hensel **Isotropic Non-Totalistic (INT)** rules (all 102 isotropic orbit classes across neighbor counts `0..8`), Golly **512-entry 3×3 Moore (`MAP`)** rules, and **128-hex LUTs** — compiled **at runtime without binary recompilation** on both **CPU (AVX-512 / AVX2 / scalar)** and **NVIDIA CUDA GPUs (`-DGOLX_ENABLE_CUDA=ON`)**.
 
 Instead of relying on a single monolithic solver, `golx` adopts a **two-layer hybrid architecture**:
-1. **Shared Multi-Rule Compiler, Bit-Sliced Algebra & CUDA Layer (`rules/` + `core/` + `solver/` + `cuda/`)**: Runtime 3-tier SIMD kernel synthesizer (`B3S23Fast`, `TotalisticBS`, `IntPatch` / `Robdd3Lut`), universal PTX `lop3.b32` `GpuRulePlan` (zero-spill bank-conflict-free dynamic shared-memory `s_regs` with compile-time stride specialization, 100 KiB SM shared-memory carveout on Ada Lovelace, and `Lut512Fallback`), lazy `262K`-entry $O(3^9)$ tri-state arc-consistency LUT (`TriRuleTables::tri_ac`), prime-implicant / Tseitin-CNF encoder, `BatchGrid8x64`, `SparseTileGrid`, and `MiniCDCL`.
+1. **Shared Multi-Rule Compiler, Bit-Sliced Algebra & CUDA Layer (`rules/` + `core/` + `solver/` + `cuda/`)**: Runtime 3-tier SIMD kernel synthesizer (`B3S23Fast`, `TotalisticBS`, `IntPatch` / `Robdd3Lut`), universal PTX `lop3.b32` `GpuRulePlan` (bank-conflict-aware dynamic shared-memory `s_regs` with compile-time stride specialization, 100 KiB SM shared-memory carveout on Ada Lovelace, and `Lut512Fallback`), lazy `262K`-entry $O(3^9)$ tri-state arc-consistency LUT (`TriRuleTables::tri_ac`), prime-implicant / Tseitin-CNF encoder, `BatchGrid8x64`, `SparseTileGrid`, and `MiniCDCL`.
 2. **Four Specialized Search Engines (`engines/`)**:
-   - **`golx soup`** (*`apgsearch`/`apgmera` class*): L1-resident 8-way AVX-512 / 4-way AVX2 batch-SIMD soup evolution with `FastSparseGrid24`/`48`, exact 1-cell Moore halo separation, `FastAshCache`, Catagolue `hashsoup` parity, and an **extreme 4-stage (`64² → 128² → 256² → 512²`) persistent work-stealing CUDA GPU+CPU pipeline** (`--gpu`, `--backend gpu|auto`, `--gpu-baseline`) featuring warp-shuffle register-resident `128²`/`256²` kernels, deterministic multi-ship rim peeling + seamless `FastSparseGrid24` handoff, GPU 8-shape ash stripping, 128-bit grid-hash periodicity detection, and a 4-stage GPU ash-period & still-life screener across `B/S`, all 102 `INT` classes, `MAP`, and `128-hex` rules with automatic CPU fallback.
+   - **`golx soup`** (*`apgsearch`/`apgmera` class*): L1-resident 8-way AVX-512 / 4-way AVX2 batch-SIMD soup evolution with `FastSparseGrid24`/`48`, exact 1-cell Moore halo separation, `FastAshCache`, Catagolue `hashsoup` parity, and an **4-stage (`64² → 128² → 256² → 512²`) persistent work-stealing CUDA GPU+CPU pipeline** (`--gpu`, `--backend gpu|auto`, `--gpu-baseline`) featuring warp-shuffle register-resident `128²`/`256²` kernels, deterministic multi-ship rim peeling + seamless `FastSparseGrid24` handoff, GPU 8-shape ash stripping, 128-bit grid-hash periodicity detection, and a 4-stage GPU ash-period & still-life screener across `B/S`, all 102 `INT` classes, `MAP`, and `128-hex` rules with automatic CPU fallback.
    - **`golx ship`** (*`ikpx2` class*): Word-parallel `TriStateLookahead` solver with explicit sheared oblique/diagonal 3×3 predecessor mapping, exact `P`-phase oblique partial seeding (`almost.rle` / Sir Robin resume), lockless Zobrist frontier nogood cache, adaptive widening, incremental `MiniCDCL` escalation, Bandit adaptive routing, and best-partial export (`--partial-out`, `--show-partials`).
    - **`golx react`** (*`dr`/`drift` class*): Bit-sliced differential wavefront drifter (`64×64` & `128×128`), word-parallel ternary `RuleAccel`, 4-tier zero-sort bitmask MRV branching, classic `dr` stdin / `drift.cfg` / RLE / LifeHistory parsing, `MiniCDCL` finite background completion (`--complete 1`), and **CPU + GPU batch XOR-delta catalyst search** (`--mode catalyst --gpu`).
    - **`golx gun`**: High-performance **CPU & CUDA GPU periodic glider/spaceship gun search** across `--mode soup` (`hashsoup` or `splitmix64` PRNG) and `--mode reaction` (input active core + catalyst library or rule-filtered perturbation catalog), paired with a **zero-false-positive 3-cycle + outward multi-ship verifier** (`golx verify --gun` and `tests/verify_results.py --mode gun`).
@@ -25,7 +25,7 @@ Instead of relying on a single monolithic solver, `golx` adopts a **two-layer hy
 | **Runtime Multi-Rule CPU + GPU Compiler** | Parses `B/S`, INT (all 102 Hensel classes), Golly `MAP...`, and 128-hex LUTs; compiles to AVX-512 / AVX2 / scalar and CUDA PTX `lop3.b32` (`GpuRulePlan`) without recompilation. |
 | **Seamless CUDA Acceleration & CPU Fallback** | `--gpu` and `--backend <cpu|gpu|auto>` accelerate `soup`, `gun`, and `react --mode catalyst`; builds cleanly with `-DGOLX_ENABLE_CUDA=OFF` and falls back cleanly to CPU when CUDA is absent at runtime (`drifter` and `ship` run natively on CPU). |
 | **Glider Gun Search & Strict Verification** | `golx gun` (`--mode soup` & `--mode reaction`) discovers verified periodic guns on `B3/S23`, `INT`, `MAP`, and `128-hex` rules; `golx verify --gun` and `tests/verify_results.py --mode gun` enforce 3-cycle stream additivity and outward multi-ship clearance. |
-| **100% Rule Legality & Paired Bilingual Docs** | Independent zero-dependency Python oracle (`tests/verify_results.py`) verifies `soup`, `ship`, `react`, `gun`, and strict EN/ZH markdown pairing (`--check-repo`). |
+| **Independent Rule Verification & Paired Bilingual Docs** | Independent zero-dependency Python oracle (`tests/verify_results.py`) verifies `soup`, `ship`, `react`, `gun`, and strict EN/ZH markdown pairing (`--check-repo`). |
 
 ---
 
@@ -45,7 +45,7 @@ bash scripts/build.sh -DGOLX_ENABLE_CUDA=OFF
 # Or build with CUDA GPU acceleration enabled (SM 75;80;86;89 by default):
 bash scripts/build.sh -DGOLX_ENABLE_CUDA=ON
 
-# 3. Run C++ unit & integration tests (4/4 targets incl. test_cuda_and_gun)
+# 3. Run C++ unit & integration tests (available targets depend on build options)
 ctest --test-dir build --output-on-failure
 
 # 4. Run independent Python verifier self-test & repo hygiene check
@@ -194,9 +194,33 @@ GOL_DESKTOP_PROGRESS=1 ./build/golx rule-info --rule B3/S23
 
 ## 5. Testing, Benchmarks & Further Documentation
 
-1. **Unit & Integration Tests**: `ctest --test-dir build --output-on-failure` (or `build_win` on Windows) runs `4/4` test suites (`test_rules`, `test_core_solver`, `test_engines`, `test_cuda_and_gun`), covering exhaustive 512-mask GPU-vs-CPU parity across all 102 INT classes / `MAP` / `128-hex`, `hashsoup` parity, `soup` / `catalyst` / `gun` parity, `almost.rle` / Sir Robin oblique resume, and non-CUDA CPU fallback.
+### Qualified T4 optimization profile (fresh final acceptance)
+
+The standalone profile `scripts/run_qualified_t4.sh` opts into all features of the qualified V15 configuration; ordinary CLI and library defaults are unchanged. On Linux x86-64 with CUDA:
+
+```bash
+cmake -S . -B build-t4 -DCMAKE_BUILD_TYPE=Release -DGOLX_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DGOLX_EXPERIMENTAL_RESIDENT24=ON
+cmake --build build-t4 -j2
+scripts/run_qualified_t4.sh ./build-t4/golx soup --backend gpu --rule B3/S23 --sym C1 -s gpubench_b3s23_ -n 100000 --max-gen 25000 --threads 2
+```
+
+The wrapper preserves explicit environment values (including `0` and empty values); eligibility checks and fallbacks remain in the engine. The wrapper does not force a backend or change CUDA connection settings. The integrated V15 engine and actual profile wrapper were rebuilt and independently measured on a fresh Colab T4. All six full outputs matched the corrected historical reference.
+
+| Case | Target | Prior V14 | Prior V15 | Final fresh T4 |
+| :--- | ---: | ---: | ---: | ---: |
+| G1 B3/S23 Life C1, 100k random soups | 5× | 3.088× | 2.310× | 2.970× |
+| G2 tLife C1, 50k random soups | 6× | 5.429× | **6.423×** | 5.830× |
+| G3 semi-explosive INT, 2k random soups | 10× | **10.999×** | **10.238×** | **11.298×** |
+| G4 tLife gun soup, 32,768 candidates | 6× | **6.190×** | 5.914× | **6.177×** |
+| G5 Life gun soup, 32,768 candidates | 15× | **16.290×** | **15.532×** | **15.573×** |
+| G6 Life gun reaction, partial Gosper input | 10× | **11.276×** | **13.336×** | **12.181×** |
+| Geometric mean | 8× | 7.708× | 7.556× | 7.823× |
+
+All three runs use the same three correctness corrections in the historical reference and pass their recorded correctness gates. The final fresh run has the best qualified full-suite geometric mean (7.823×), with 4/6 individual targets met: G1, G2 and the 8× geometric mean remain below target. The best per-case observations come from different runs, not a measured combined speed record. V15 includes V14 plus the exact phase atlas, whose G2-specific improvement was 1.0856× (paired median, 9/9). See [full T4 evidence and reproduction](docs/BENCHMARKS.md#fresh-t4-acceptance), [architecture](docs/ALGORITHM.md#qualified-soup-paths), and the [separate CPU comparison](docs/BENCHMARKS.md#external-cpu-comparison). No direct comparison to an uncorrected historical executable is claimed.
+
+1. **Unit & Integration Tests**: `ctest --test-dir build --output-on-failure` (or `build_win` on Windows) runs all configured suites, including rules, core solver, engines, CUDA/gun and supplemental correctness tests, covering exhaustive 512-mask GPU-vs-CPU parity across all 102 INT classes / `MAP` / `128-hex`, `hashsoup` parity, `soup` / `catalyst` / `gun` parity, `almost.rle` / Sir Robin oblique resume, and non-CUDA CPU fallback.
 2. **Independent Oracle Verification**: `python3 tests/verify_results.py --self-test` and `--check-repo` validate the zero-C++-dependency Python verifier and strict EN/ZH markdown pairing. [Revision comparison](docs/BENCHMARKS.md#revision-comparison) covers CPU and CUDA searches and checks outputs and screening counts.
-3. **Measured RTX 4060 GPU Benchmark Highlights (`python scripts/run_benchmarks.py --mode gpu-bench`)**:
+3. **Historical RTX 4060 GPU Benchmark Highlights (`python scripts/run_benchmarks.py --mode gpu-bench`)**:
    Measured on **AMD Ryzen 7 8745H** (`T=8`, AVX-512) + **NVIDIA GeForce RTX 4060 Laptop GPU** (`8188 MiB`, SM `8.9`, CUDA `12.8`) with 3-trial medians and 100% `verify_results.py` pass:
    - **`golx soup` (`--gpu` vs. 8-thread CPU & `--gpu-baseline`)**:
      - `B3/S23` (`100k`, `max_gen=25000`): **`108,302.2 soups/s`** (`0.923s`, peak `117,090.3`) — **`2.628x`** vs 8-thread CPU, **`41.29x`** vs `--gpu-baseline` (also fixing baseline's odd-phase bug);

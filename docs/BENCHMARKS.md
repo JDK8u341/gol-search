@@ -9,7 +9,7 @@
 To guarantee objective, fair, and reproducible speed comparisons against state-of-the-art Game of Life searchers (`apgmera`/`apgluxe`, `ikpx2`, `dr`, and `drift`) as well as CUDA GPU vs. CPU evaluations, all benchmarks follow strict controls:
 1. **Identical Hardware & Equal CPU Threads**: Every CPU-vs-CPU comparison runs on the exact same machine and OS environment (WSL2 Ubuntu 22.04 LTS, or a dedicated clean cloud instance when local host CPU load is present) at matching thread counts (`T=1` single-thread and `T=2`/`T=8` multi-thread where supported).
 2. **Apples-to-Apples Task & Output Parity**:
-   - **`soup` (`B1`–`B2`)**: Identical Catagolue `hashsoup` seeds, `C1` symmetry, and offline `apgluxe` flags (`-t <T> -i 1 -L 1`). Stage A glider peeling is disabled by default (`allow_glider_peeling = false`).
+   - **`soup` (`B1`–`B2`)**: Identical Catagolue `hashsoup` seeds, `C1` symmetry, and offline `apgluxe` flags (see the historical harness; current upstream uses `-t 1 -v 0 -p T -L 1`). Initial states match, but native period bounds and object grouping may differ; see the external CPU comparison below. Stage A glider peeling is disabled by default (`allow_glider_peeling = false`).
    - **`ship` (`B3`–`B5`)**: Identical velocity, symmetry (`even` / `odd` / `c1`), width range, and stopping criterion (time to first/K spaceships or full width exhaustion).
    - **`react` (`B6`–`B7`)**: Equal `max-changed`, `size`, and `symmetry` constraints. Speed parity against `dr`/`drift` (which emit partial backgrounds) uses `--complete 0`, while `--complete 1` is benchmarked and independently verified separately for full standalone validity.
 3. **CUDA GPU Benchmarks Separated from CPU Parity**: GPU acceleration (`--gpu`, `--gpu-baseline`, `--backend gpu`) is benchmarked in its own `--mode gpu-bench` suite against both multi-threaded CPU (`--threads T_max`) and the legacy `soup_cuda_baseline.cu` prototype, and is never mixed into CPU-vs-CPU parity tables.
@@ -114,7 +114,7 @@ python3 scripts/compare_revisions.py --before old/golx --after new/golx --backen
 
 Add `--require-speedups` to a full G1–G6 command to check the engine time targets. The six GPU thresholds are 5×, 6×, 10×, 6×, 15× and 10× with an 8× geometric mean. The CPU targets are 1.5× on G1, a 2× geometric mean and at most a 5% increase in time on any other case. This option requires at least one warm-up and five timed pairs. A missed performance target returns a nonzero exit code after the report is saved. A result mismatch stops the comparison immediately. Independent validation, GPU versus eight CPU threads on the same revision, and endurance testing are separate checks.
 
-#### GPU comparison on a Colab T4
+#### Historical GPU comparison on a Colab T4 (before the three census corrections)
 
 `43ba342` versus `859ba0f` on a T4 with 2 vCPUs and 2 threads, SM 75. Speedups use the median of five timed runs per build. Geometric means across the six workloads were **4.11×** in the engine and **3.67×** end to end. These are same-device revision comparisons. Wall time includes process startup and file output.
 
@@ -128,6 +128,65 @@ Add `--require-speedups` to a full G1–G6 command to check the engine time targ
 | `G6_gun_B3S23_reaction` | 8.9984 | 1.1535 | 7.80× | 7.04× |
 
 G4–G6 produced 189, 688 and 595 screened candidates and 47, 0 and 6 records in both versions. All 688 G5 source indices and reason flags also matched. Cloud timing varied. An earlier run of `5b86731` on the same instance gave 1.79× on G1 and is excluded from this table. Across both builds, device-wide sampling every 350 ms recorded peaks of 651 MiB and 100% GPU utilization.
+
+<a id="qualified-t4"></a>
+
+#### Qualified V14/V15 T4 trials (matching corrected semantics)
+
+These are two **separate** physical Release SM75 measurements on a Colab Tesla T4 (15 GiB, 2 vCPUs, 2 workers). Both use historical `43ba342` **with the same three correctness corrections**: motion-envelope cache metadata, bounded P3-plus-stationary companion separation, and bounded joint-clock separation. The uncorrected historical table above is a different comparison; it is retained as historical evidence, not a rankable score against the corrected runs.
+
+| Case | Target | V14 old → new engine seconds | V14 engine | V14 wall | V15 old → new engine seconds | V15 engine | V15 wall |
+| :--- | ---: | :--- | ---: | ---: | :--- | ---: | ---: |
+| G1 | 5× | 4.118134 → 1.333456 | 3.088316× | 2.890777× | 3.512357 → 1.520601 | 2.309848× | 2.182320× |
+| G2 | 6× | 0.754372 → 0.138960 | 5.428699× | 3.633645× | 0.794587 → 0.123709 | **6.423033×** | 4.010965× |
+| G3 | 10× | 8.887934 → 0.808061 | **10.999088×** | 8.791636× | 8.188729 → 0.799867 | **10.237613×** | 8.381968× |
+| G4 | 6× | 0.9650 → 0.1559 | **6.189865×** | 5.557836× | 0.9917 → 0.1677 | 5.913536× | 5.361530× |
+| G5 | 15× | 23.4965 → 1.4424 | **16.289864×** | 14.828675× | 22.3316 → 1.4378 | **15.531785×** | 14.141131× |
+| G6 | 10× | 8.0265 → 0.7118 | **11.276342×** | 9.511695× | 8.6618 → 0.6495 | **13.336105×** | 11.008881× |
+| Geometric mean | 8× | — | 7.707677× | — | — | 7.555618× | — |
+
+Each used one warm-up pair and five alternating measured pairs per case, with the original engine timer and separate fresh-process wall clock. Each meets four of six targets, and the all-target check returns 1. Per-case fastest **observed speedup** in these two qualified runs is V14 for G1/G3/G4/G5 and V15 for G2/G6. There is no benchmark-name dispatch or mixed-version geometric mean. Variation in old and new elapsed times between runs is real: neither lower absolute elapsed nor a higher ratio on an ineligible case proves a causal gain. V15 is exactly V14 plus an optional rule-gated host phase atlas; only its G2 benefit is established by a balanced 9-pair comparison (1.085551× median paired engine ratio, 9/9, and 1.048557× paired wall). G1/G3 had zero active atlas lookups; gun code was unchanged.
+
+Source/evidence (frozen before any later integration):
+
+- [V14 exact source `b2e1f852`](https://github.com/JDK8u341/gol-search/commit/b2e1f852ba25a0f17fd0816983cf3d77d0708a2e), canonical source tree `899fa024daef7c79fed77d6e13fbd617ba9de538`; [actual report](https://github.com/JDK8u341/gol-search/blob/46a6a5aa0a09e50be76cc15bcd551f340c1cb0b3/experiments/dot-t4-20261223/v14/QUALIFIED-T4.md) and [file/flag manifest](https://github.com/JDK8u341/gol-search/blob/46a6a5aa0a09e50be76cc15bcd551f340c1cb0b3/experiments/dot-t4-20261223/v14/qualified-t4-source-manifest.json).
+- [V15 actual report/reproduction](https://github.com/JDK8u341/gol-search/blob/382ac4818af0ecc262bf9e30182244be208c02d1/experiments/dot-t4-20261223/v15/QUALIFIED-T4.md), [V14→V15 patch](https://github.com/JDK8u341/gol-search/blob/382ac4818af0ecc262bf9e30182244be208c02d1/experiments/dot-t4-20261223/v15/qualified-t4-source.patch) and [file/flag manifest](https://github.com/JDK8u341/gol-search/blob/382ac4818af0ecc262bf9e30182244be208c02d1/experiments/dot-t4-20261223/v15/qualified-t4-source-manifest.json); actual canonical source tree `584741bb35981d1de7b1fb9bc691072d327f5d16`. This archive commit contains evidence, not a V15 production-root checkout.
+
+The actual V15 passed 26 CTests, both seven-stream sets, 15 deterministic original/held-out cohorts (310,000 indexed soups + 300 ordinary sample slots), matching full normalized outputs for all six cases and 85 device/ISA witnesses, including native first-stop/phase, capacity and mixed-source lost-reply replay. One missing naturally occurring held-out route was covered by a separate constructive true-device boundary test, not by repeated attempts to pass the natural schedule. The same corrected historical reference was used for both.
+See the [correctness notes](ash-motion-envelope-correctness.md), [P3](P3_STATIONARY_COMPANIONS.md), [joint clocks](JOINT_CLOCK_CENSUS.md); their bounded admission is **not** a universal proof of phase-independent census for other classes.
+
+**Current integration:** exact V15 engine code retains the native optional controls. To select the measured settings, build with the explicit Linux SM75 CUDA/resident option and use `scripts/run_qualified_t4.sh ./build-t4/golx ...` as in the README. For a new paired comparison use the archive recipes with **both** sides corrected, the complete shared environment as listed in the manifest (do not substitute selective benchmark toggles), and no ambient CUDA queue overrides. Keep the normal engine and process timing scopes, run the original complete G1–G6 suite, and retain all results, even a failed target. The fresh acceptance of the integrated engine and actual launcher is reported separately below. No result is inferred for other hardware. The [bounded next-backend study](https://github.com/JDK8u341/gol-search/blob/aa1a0de4cd8e749246cd394a49a6cbbf181d8ec8/experiments/dot-t4-20261223/v14/G1-NEXT-BACKEND-FEASIBILITY.md) explains why current G1 incremental experiments do not close the gap.
+
+
+<a id="fresh-t4-acceptance"></a>
+
+#### Fresh acceptance of the final integrated profile (2026-12-24)
+
+A **new Colab Tesla T4** run independently rebuilt the exact V15 production tree and the matching triple-corrected old43 reference. Both sides received the identical profile through the actual launcher (23 measured GOLX environment settings, no additional CUDA queue settings). Linux x86-64, SM75, 15,360 MiB GPU, driver 580.82.07, NVCC 13.0.88, GNU 13.3.0, 2 vCPUs and 2 workers.
+
+| Case and original workload | Target | Engine before → after (s) | Official engine speedup | Process-wall before → after (s) | Wall speedup |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| G1: B3/S23 C1, 100k soups, 25k generations cap | 5× | 3.861446 → 1.300344 | 2.969557× | 4.138039 → 1.463183 | 2.828108× |
+| G2: tLife (`B3/S2-i34q`) C1, 50k soups, 25k cap | 6× | 0.754039 → 0.129345 | 5.829673× | 0.995742 → 0.256795 | 3.877575× |
+| G3: `B2e3-jnqr8/S234cijrty` C1, 2k soups, 1k cap | 10× | 8.904627 → 0.788191 | **11.297550×** | 9.171168 → 1.056246 | 8.682797× |
+| G4: tLife gun soup, D2_+1, 32,768 candidates | 6× | 1.0174 → 0.1647 | **6.177292×** | 1.159716 → 0.206578 | 5.613953× |
+| G5: B3/S23 gun soup, C1, 32,768 candidates | 15× | 23.3216 → 1.4976 | **15.572650×** | 23.528708 → 1.655453 | 14.212856× |
+| G6: B3/S23 Gosper-component reaction search, C1 | 10× | 8.4670 → 0.6951 | **12.180981×** | 8.695027 → 0.853900 | 10.182728× |
+| Geometric mean | 8× | — | **7.822769×** | — | 6.527622× |
+
+The official score divides before/after medians after one warm-up pair and five alternating **fresh-process** timed pairs per case (60 timed observations plus 12 warm-ups), with the original engine timing scope and separate process-wall timing; CUDA context creation is not moved outside these measurements. All six complete normalized outputs matched. Four of six individual targets passed, but G1 and G2 missed and the geometric mean is below 8×; the harness returned 1. G2's median of paired ratios is 6.049735×, which is **not** the official 5.829673× score (approximately 3.67 ms additional reduction needed). The 7.822769× is the best observed complete qualified suite to date, not a mixed-version score. The earlier V15 G2 result remains separately qualified but is not substituted for the fresh G2 measurement.
+
+Before timing, the new device run passed 6/6 historical and 26/26 final CTests, both seven-vector GPU verification sets and all 15 original/held-out cohorts (310,000 indexed inputs plus 300 ordinary sample slots). Full maps, including the previously disputed 13/24/83-object soups, matched. This fresh run does not claim that all rare admissible routes naturally occurred; the exact same V15 engine source already has the recorded real-device route and rollback witnesses above.
+
+**Immutable acceptance evidence.** [Final report](https://github.com/JDK8u341/gol-search/blob/027214e758ab55cb1faa72c7d16c8de92083d85e/experiments/dot-t4-20261223/final/FRESH-T4-ACCEPTANCE.md) · [full-precision aggregate JSON](https://github.com/JDK8u341/gol-search/blob/027214e758ab55cb1faa72c7d16c8de92083d85e/experiments/dot-t4-20261223/final/fresh-t4-numeric.json).
+
+**Source and reproduction.** Exact 194-path V15 engine tree `584741bb35981d1de7b1fb9bc691072d327f5d16`; triple-corrected old43 tree `d1fc68da4342f30e86ead408799b5f1123556bf4`. The launcher `scripts/run_qualified_t4.sh` SHA-256 is `788dbf800aafebfa36a432d234fbba7a6fc0069c067fef01bae76272835c081e`. The frozen prior V15 manifest and patch above reconstruct the candidate and its corrected reference, not the uncorrected baseline. Build using the explicit CUDA/SM75/resident Release options in the README. On an equivalent host, with no overriding environment settings, apply the same profile to the entire unchanged comparison (OLD43_3FIX and FINAL are absolute executable paths):
+
+```sh
+scripts/run_qualified_t4.sh python3 scripts/compare_revisions.py --before OLD43_3FIX --after FINAL --backend gpu --threads 2 --warmup 1 --trials 5 --require-speedups --report OUT.json
+```
+
+The [exact acceptance launcher](https://github.com/JDK8u341/gol-search/blob/a70a1ae4d0fcca49ce20df8f07e89b916c2aa14d/experiments/dot-t4-20261223/final/run_qualified_t4.sh) matches the repository script; the original comparison harness SHA-256 is `4abd1b86bc958c5ba2555145dfa73d31405b787357403e55e63ebdc4ed4506d1`. The harness supplies the original seeds and search limits, including the G4/G5 512/2048 screen/evolution caps and the G6 256/1024 caps. Neither executable is benchmark-name dispatched. The fresh measured binary SHA-256 digests are old43 `ed7237f14d478c0fa760531b84727ab2dd0164e4d04769f5c1386a7d430a4bf3` and final `39e304ffc4358692ef4df0a650d7350531dff64cb0598196647e68726a07ab75`. Fresh raw official report SHA-256 `72291df90e06953b7d224e3528173237733b07908700c078769ea3292786b82d`; timing-only receipt `b0c9782f38f19fd666f01f24659fdad5ced7c84849323496198f4f68b3da98aa`; QA receipt `84a7f740bf83be8352b9a2508c719cdfb06eb7313bc2507b962dd4760b94b850`. The timing receipt is retained in the benchmark notebook; no input boards or raw per-seed results need to be exported. Different toolchains or devices need their own measurements.
 
 #### Windows CPU comparison
 
@@ -148,9 +207,9 @@ The baseline is `43ba342`. G1–G6 used `5b86731` and I1–I6 used `859ba0f`. On
 | `I5_drifter_semiexp` | 0.0186 | 0.0120 | 1.55× | 1.10× |
 | `I6_drifter_B3` | 0.0208 | 0.0187 | 1.11× | 1.02× |
 
-**Scope of validation.** With 2,048 soups seeded by `gpubench_b3s23_`, multithreaded CPU runs produced both 38,890 and 38,891 objects on the baseline and the candidate. G1 therefore uses one thread in the table. Repeated two-thread runs with 100,000 soups gave 1,875,363 or 1,875,364 objects in both builds. After excluding time and throughput, the three distinct complete outputs across six candidate runs were all present among four outputs across 22 baseline runs. Two-thread runs still lack repeatability. G3 retains the baseline GPU convention of counting the even generation. In a separate ten-sample check, the independent Python verifier used the opposite period-two phase at indices 2, 4 and 5. The two executables agreed on those samples. The independent verification discrepancy remains.
+**Scope of validation.** With 2,048 soups seeded by `gpubench_b3s23_`, multithreaded CPU runs produced both 38,890 and 38,891 objects on the baseline and the candidate. G1 therefore uses one thread in the table. Repeated two-thread runs with 100,000 soups gave 1,875,363 or 1,875,364 objects in both builds. After excluding time and throughput, the three distinct complete outputs across six candidate runs were all present among four outputs across 22 baseline runs. Those two historical builds lacked two-thread repeatability on this cohort; this is not a test of the three later corrections. G3 retained the baseline GPU convention of counting the even generation. In a separate ten-sample check, the independent Python verifier used the opposite period-two phase at indices 2, 4 and 5. The two executables agreed on those samples. The independent verification discrepancy remains.
 
-## 6. Verified GPU & Glider Gun Benchmark Results (`--mode gpu-bench`)
+## 6. Historical GPU & Glider Gun Benchmark Results (`--mode gpu-bench`)
 
 All measurements in this section were produced directly by `python scripts/run_benchmarks.py --mode gpu-bench` (`results/gpu_bench/gpu_benchmark_results.json`) using native Windows `build_win\golx.exe` (`-DGOLX_ENABLE_CUDA=ON`, `clang++ 22.1.8` + `nvcc 12.8.93`) on **AMD Ryzen 7 8745H** (`threads_max=8`, AVX-512) + **NVIDIA GeForce RTX 4060 Laptop GPU** (`8188 MiB`, Compute Capability `8.9`, Driver `621.01`). Every CPU and GPU configuration ran `3` timed trials (reporting median throughput and elapsed time), and `--gpu-baseline` ran `1` timed trial.
 
@@ -248,3 +307,37 @@ All measurements below were recorded on clean commit `aee53cb` after full build 
 2. **Oblique Partial Resume & Best-Partial Verification (Commit `5391e1b`)**:
    - Regression tests `#6` and `#7` in `tests/test_engines.cpp` permanently verify `P`-phase oblique seeding on both complete **Sir Robin** (`p=6 (1,2) pop=293`, tested under both `(-1,-2)c/6` and `(2,1)c/6`) and unfinished `almost.rle` (`best_partial_depth >= 65`, resuming search without false exhaustion).
    - Use `--partial-out <path>` and `--show-partials` to export/inspect the deepest partial frontier in open-width or time-limited runs while keeping `--json <path>` strictly compatible with `verify_results.py --mode ship`.
+
+---
+
+<a id="external-cpu-comparison"></a>
+
+## 8. Same-input CPU comparison (V14, external engines; different census conventions)
+
+Separate CPU-only results on an Intel Xeon Platinum 8573C cloud host (9 logical CPUs available; pinned 1/2 workers, AVX-512/VPOPCNTDQ, GCC 14.2). All three generators agreed cell for cell for the same 100,000 C1 seed boards (`gpubench_b3s23_` + decimal ordinal, rule B3/S23, fixed translation only for older APG). GOLX uses `--max-gen 25000`; APG uses its native stabilization/retry and broader pseudo-object decomposition. Both APG versions are from the same project lineage, not independent algorithm families.
+
+| Program | 20k one-worker median process seconds (3 trials) | soup/s | Objects / labels |
+| :--- | ---: | ---: | ---: |
+| GOLX V14 | 3.973048 | 5,033.92 | 375,359 / 1,098 |
+| [Official apgsearch 5.43](https://gitlab.com/apgoucher/apgmera/-/tree/2237ebe0c91b3304e7814c52589bdc0979139e93) | 3.488078 | 5,733.82 | 436,608 / 49 |
+| [Archived offline apgluxe 4.2](https://github.com/AlephAlpha/apgluxe_offline/tree/a501ae0e54b42e6013f29498278f658ba5f8fb27) | 13.472870 | 1,484.46 | 436,608 / 49 |
+
+APG5 is 1.139× faster than GOLX at 20k; GOLX is 3.391× faster than APG4. Each program's census was stable across its three timed runs and warmup. At 100k, **one observation** each (not repeated medians):
+
+| Program | 1-worker soup/s | 2-worker soup/s | Objects / labels |
+| :--- | ---: | ---: | ---: |
+| GOLX V14 | 4,984.39 | 8,307.93 | 1,875,377 / 2,818 |
+| APG5 | 6,226.65 | 9,363.90 | 2,182,688 / 74 |
+| APG4 | 1,458.94 | 2,591.47 | 2,182,290 / 74 |
+
+APG5 is 1.249× and 1.127× faster than V14 in these single- and dual-worker observations. Full native ash search is not output-equivalent: in the 20k GOLX output, `xp2_s01110szw222` (11,213 occurrences) and `xp2_1110s` (4,616) are respectively four and two independent blinkers. Independent literal evolution of each part proved the complete two-phase disjoint unions; replacing these two compound labels with primitive parts would add 54,084 blinker counts and 38,255 objects. That explains much of the count difference, not necessarily every discrepancy, and cannot justify declaring one census universally correct. APG5's native full 3D separation also differs from this project's deliberately narrow corrected rules. These are practical same-input search throughputs, not identical-task/output ratios; no T4 vs CPU cross-hardware ratios.
+
+An independent **evolution-only** comparison on the same CPU (single worker, 2,000 16×16 C1 soups, exactly 1,024 unbounded generations, isolated world per soup, full coordinate enumeration, three fresh timed runs after warmup) checked all outputs byte for byte:
+
+| Engine | Median wall (s) | soup/s |
+| :--- | ---: | ---: |
+| GOLX SparseTileGrid | 0.448783 | 4,456.50 |
+| [Golly 5.1](https://golly.sourceforge.io/) QuickLife | 1.720908 | 1,162.18 |
+| Golly 5.1 HashLife | 4.643496 | 430.71 |
+
+The Golly link is its project site; the source is the [5.1 tarball](https://downloads.sourceforge.net/project/golly/golly/golly-5.1/golly-5.1-src.tar.gz), SHA-256 `13de772c74c998abf374bc7455fd966e46270a0e72d7bab7f0a8cb333d1d9c3f`. Neither Golly row measures stabilization or ash census. The fixed-generation output SHA-256 is `ae099b3f6757b8529822a76a1ad5ba14c475eeb1962fe5983735de26e49fd907`. A verifiable LEAP search engine was not identified; no result is invented. The source snapshots and test settings are not a benchmark of the newly integrated profile.

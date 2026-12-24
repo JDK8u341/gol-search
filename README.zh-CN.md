@@ -25,7 +25,7 @@
 | **运行时多规则 CPU + GPU 编译器** | 运行时解析 `B/S`、INT（全部 102 个 Hensel 类）、Golly `MAP...` 及 128 位十六进制 LUT，免重编译生成 AVX-512 / AVX2 / 标量与 CUDA PTX `lop3.b32`（`GpuRulePlan`）内核。 |
 | **无感 CUDA 加速与 CPU 回退** | `--gpu` 与 `--backend <cpu|gpu|auto>` 加速 `soup`、`gun` 与 `react --mode catalyst`；支持 `-DGOLX_ENABLE_CUDA=OFF` 编译及运行时无 GPU 自动回退 CPU（`drifter` 与 `ship` 原生运行于 CPU）。 |
 | **滑翔机枪搜索与严格防误报校验** | `golx gun`（`--mode soup` 与 `--mode reaction`）在 `B3/S23`、`INT`、`MAP` 与 `128-hex` 下发现经严格验证的周期枪；`golx verify --gun` 与 `tests/verify_results.py --mode gun` 强制验证 3 周期流可加性与向外多飞船无碰撞净空。 |
-| **100% 规则合法性与严格双语文档** | 独立零依赖 Python 验证器（`tests/verify_results.py`）校验 `soup`、`ship`、`react`、`gun` 以及严格成对的中英文 `.md` 规范（`--check-repo`）。 |
+| **独立规则验证与严格双语文档** | 独立零依赖 Python 验证器（`tests/verify_results.py`）校验 `soup`、`ship`、`react`、`gun` 以及严格成对的中英文 `.md` 规范（`--check-repo`）。 |
 
 ---
 
@@ -45,7 +45,7 @@ bash scripts/build.sh -DGOLX_ENABLE_CUDA=OFF
 # 或启用 CUDA GPU 加速编译（默认架构 SM 75;80;86;89）：
 bash scripts/build.sh -DGOLX_ENABLE_CUDA=ON
 
-# 3. 运行 C++ 单元与集成测试（全部 4 个测试目标，含 test_cuda_and_gun）
+# 3. 运行 C++ 单元与集成测试（可用测试目标取决于构建配置）
 ctest --test-dir build --output-on-failure
 
 # 4. 运行独立 Python 验证器自检与仓库双语/洁净度检查
@@ -194,9 +194,33 @@ GOL_DESKTOP_PROGRESS=1 ./build/golx rule-info --rule B3/S23
 
 ## 5. 测试、基准评测与技术文档
 
-1. **单元与集成测试**：执行 `ctest --test-dir build --output-on-failure`（Windows 原生为 `build_win`）运行全部 `4/4` 测试套件（`test_rules`、`test_core_solver`、`test_engines`、`test_cuda_and_gun`），全面覆盖 102 类 INT / `MAP` / `128-hex` 512 掩码 GPU/CPU 逐位等价性、`hashsoup` 一致性、`soup` / `catalyst` / `gun` 等价性、`almost.rle` / Sir Robin 斜向续搜及非 CUDA CPU 回退。
+### T4 已验证的优化配置（最终独立设备验收）
+
+独立的 `scripts/run_qualified_t4.sh` 显式启用 V15 已验证配置的全部特性；普通 CLI 与库调用的默认行为不变。在 Linux x86-64 CUDA 环境：
+
+```bash
+cmake -S . -B build-t4 -DCMAKE_BUILD_TYPE=Release -DGOLX_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DGOLX_EXPERIMENTAL_RESIDENT24=ON
+cmake --build build-t4 -j2
+scripts/run_qualified_t4.sh ./build-t4/golx soup --backend gpu --rule B3/S23 --sym C1 -s gpubench_b3s23_ -n 100000 --max-gen 25000 --threads 2
+```
+
+脚本保留显式环境变量（包括 `0` 与空值）；引擎自身仍依据适用条件选择路径并正常回退。脚本不强制指定后端、不改 CUDA 连接设置。最终整合 V15 引擎及实际配置脚本已在新的 Colab T4 上独立重编译、实测。六项完整输出与同三项修正的历史对照完全一致。
+
+| 项目 | 目标 | 此前 V14 | 此前 V15 | 最终全新 T4 |
+| :--- | ---: | ---: | ---: | ---: |
+| G1 B3/S23 Life C1，10 万随机汤 | 5× | 3.088× | 2.310× | 2.970× |
+| G2 tLife C1，5 万随机汤 | 6× | 5.429× | **6.423×** | 5.830× |
+| G3 半爆炸 INT，2,000 随机汤 | 10× | **10.999×** | **10.238×** | **11.298×** |
+| G4 tLife 枪随机汤，32,768 候选 | 6× | **6.190×** | 5.914× | **6.177×** |
+| G5 Life 枪随机汤，32,768 候选 | 15× | **16.290×** | **15.532×** | **15.573×** |
+| G6 Life 枪反应，不完整 Gosper | 10× | **11.276×** | **13.336×** | **12.181×** |
+| 几何平均 | 8× | 7.708× | 7.556× | 7.823× |
+
+三次实测均在历史对照与候选中使用相同的三项正确性修正，通过各自记录中的正确性校验。最终全新测试的合格完整套件几何平均最高（7.823×），六项中四项达标：G1、G2 及 8× 几何平均尚未达标。不同轮次的单项最高纪录不构成某个合并版本的实测成绩。V15 在 V14 基础上增添精确相位查表，G2 独立配对中位数提升 1.0856×（9/9）。见 [T4 完整数据与复现](docs/BENCHMARKS.zh-CN.md#fresh-t4-acceptance)、[架构](docs/ALGORITHM.zh-CN.md#qualified-soup-paths)及[独立 CPU 对照](docs/BENCHMARKS.zh-CN.md#external-cpu-comparison)。不将未修正历史版本与此处数据混算。
+
+1. **单元与集成测试**：执行 `ctest --test-dir build --output-on-failure`（Windows 原生为 `build_win`）运行所配置的规则、核心求解器、各引擎、CUDA/枪及补充正确性测试套件，全面覆盖 102 类 INT / `MAP` / `128-hex` 512 掩码 GPU/CPU 逐位等价性、`hashsoup` 一致性、`soup` / `catalyst` / `gun` 等价性、`almost.rle` / Sir Robin 斜向续搜及非 CUDA CPU 回退。
 2. **独立外部验证**：`python3 tests/verify_results.py --self-test` 与 `--check-repo` 校验零 C++ 依赖验证器与严格中英文成对文档规范。 [新旧版本对照测试](docs/BENCHMARKS.zh-CN.md#revision-comparison)覆盖 CPU 和 CUDA 搜索，并核对输出与筛选计数。
-3. **RTX 4060 GPU 实测基准亮点（`python scripts/run_benchmarks.py --mode gpu-bench`）**：
+3. **历史 RTX 4060 GPU 实测基准亮点（`python scripts/run_benchmarks.py --mode gpu-bench`）**：
    实测硬件为 **AMD Ryzen 7 8745H**（`T=8`，AVX-512）+ **NVIDIA GeForce RTX 4060 Laptop GPU**（`8188 MiB`，SM `8.9`，CUDA `12.8`），3 次计时取中位数且 100% 通过 `verify_results.py`：
    - **`golx soup`（`--gpu` vs. 8 线程 CPU 与 `--gpu-baseline`）**：
      - `B3/S23`（`100k`，`max_gen=25000`）：**`108,302.2 soups/s`**（`0.923s`，峰值 `117,090.3`）—— 相对 8 线程 CPU **`2.628x`**、相对 `--gpu-baseline` **`41.29x`**（同时修复旧版基线奇相位漏检缺陷）；

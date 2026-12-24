@@ -1,6 +1,17 @@
 // Modified for Gol Desktop: opt-in progress counters.
 #include "golx/progress.hpp"
 #include "golx/engines/soup_engine.hpp"
+#include "../cuda/soup_pipeline_topology.hpp"
+#include "packed_soup_components.hpp"
+#include "center_orbit_tile48.hpp"
+#include "orbit_forest.hpp"
+#include "soup_phase_atlas.hpp"
+#include <cstdlib>
+#if defined(GOLX_HAS_RESIDENT24)
+#include "../cuda/resident24/wire24.hpp"
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -13,6 +24,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <memory>
 #include <string_view>
@@ -28,6 +40,7 @@
 #include "golx/common/hashsoup.hpp"
 #include "golx/core/apgcode.hpp"
 #include "golx/core/bit_sim.hpp"
+#include "soup_joint_clock.hpp"
 #include "golx/cuda/gpu_rule_plan.hpp"
 #include "golx/cuda/soup_cuda.hpp"
 
@@ -1237,6 +1250,11 @@ void eval_tile48_8gen_generic(const CompiledRule& compiled,
                               Tile48BatchOut& out) {
 #if defined(__GNUC__) || defined(__clang__)
     if constexpr (NLanes == 8) {
+        if (!is_b3s23 && cpu.avx512f && cpu.avx512bw && cpu.avx512dq && cpu.avx512vl &&
+            detail::center_orbit_toggle(compiled.orbit_table())) {
+            static const bool optin=[](){const char* e=std::getenv("GOLX_EXPERIMENTAL_OR48");return e && *e=='1';}();
+            if(optin){detail::center_orbit_tile48(in_c,in_r1,has_r1,count,out);return;}
+        }
         if (cpu.avx512f && cpu.avx512bw && cpu.avx512dq && cpu.avx512vl && cpu.avx512vpopcntdq) {
             if (is_b3s23) {
                 b3s23_eval_tile48_8gen_avx512(in_c, in_r1, has_r1, count, out);
@@ -3110,6 +3128,7 @@ struct WorkerContext {
         bool empty = false;
         uint8_t is_active = 1;
     };
+    detail::PackedSoupComponents packed_components;
     std::vector<RemTile48> rem_tiles_buf;
     std::vector<RemTile24> rem_tiles24_buf;
     std::vector<int32_t> rem_buckets_buf;
@@ -3154,6 +3173,9 @@ struct WorkerContext {
     std::vector<uint32_t> eval24_tids;
     std::vector<uint32_t> sleep24_tids;
 
+    // A compound id remains available for motion classification/cache checks.
+    // Only census recording expands it, for both total and per-soup counts.
+    std::vector<std::vector<uint32_t>> certified_parts;
     std::vector<std::string> id_to_code;
     std::unordered_map<std::string, uint32_t> code_to_id;
     std::vector<uint64_t> id_counts;
@@ -3202,6 +3224,8 @@ struct WorkerContext {
           bb_cache(4096),
           actual_samples(n_samples),
           sample_local_counts(static_cast<size_t>(n_samples)) {
+        const char* pa = std::getenv("GOLX_GPU_SOUP_PHASE_ATLAS");
+        use_phase_atlas = c.use_gpu && pa && *pa == '1' && detail::phase_atlas::supported(r);
         prehash_prefix = c.seed;
         if (!prehash_prefix.empty() && prehash_prefix.front() == '@') {
             prehash_prefix.erase(0, 1);
@@ -3226,10 +3250,41 @@ struct WorkerContext {
         id_to_code.push_back(code);
         id_counts.push_back(0);
         code_to_id.emplace(code, id);
+        const bool p3 = code.starts_with("xp3_");
+        const int joint_period = p3 ? 0 : soup_joint_clock::candidate_period(code);
+        if (p3 || joint_period) {
+            // Existing stationary P3+still convention is intentionally separate.
+            // Strict-proper joint children have smaller period and keep their
+            // own existing census convention when recursively interned.
+            const auto parts = p3 ? soup_p3_companions::p3_with_still_companions(code,compiled)
+                                  : soup_joint_clock::split(code,joint_period,compiled);
+            if (!parts.empty()) {
+                std::vector<uint32_t> leaves;
+                for (const auto& child : parts) {
+                    const uint32_t cid=intern_code(child);
+                    if (cid<certified_parts.size() && !certified_parts[cid].empty()) {
+                        const auto& more=certified_parts[cid];
+                        leaves.insert(leaves.end(),more.begin(),more.end());
+                    } else leaves.push_back(cid);
+                }
+                if (certified_parts.size()<=id) certified_parts.resize(size_t(id)+1);
+                certified_parts[id]=std::move(leaves);
+            }
+        }
         return id;
     }
 
+    inline void record_code_count(uint32_t id, uint64_t count) {
+        if (id<certified_parts.size() && !certified_parts[id].empty()) {
+            for (uint32_t leaf:certified_parts[id]) id_counts[leaf]+=count;
+        } else id_counts[id]+=count;
+    }
     inline void record_code_id(uint32_t id, uint64_t soup_idx, bool is_sample) {
+        if (id<certified_parts.size() && !certified_parts[id].empty()) {
+            for (uint32_t leaf:certified_parts[id]) record_atomic_id(leaf,soup_idx,is_sample);
+        } else record_atomic_id(id,soup_idx,is_sample);
+    }
+    inline void record_atomic_id(uint32_t id, uint64_t soup_idx, bool is_sample) {
         ++id_counts[id];
         if (is_sample) {
             auto& vec = sample_local_counts[static_cast<size_t>(soup_idx)];
@@ -3243,7 +3298,18 @@ struct WorkerContext {
         }
     }
 
+    bool use_phase_atlas = false;
+    std::array<uint32_t, std::size(detail::phase_atlas::names)> phase_atlas_ids{};
+
     uint32_t classify_pattern_slow(const Pattern2D& pat) {
+        if (use_phase_atlas) {
+            const int k = detail::phase_atlas::lookup(pat);
+            if (k >= 0) {
+                uint32_t& id1 = phase_atlas_ids[static_cast<unsigned>(k)];
+                if (!id1) id1 = 1u + intern_code(detail::phase_atlas::names[k]);
+                return id1 - 1;
+            }
+        }
         const int max_p = (cfg.max_gen >= 1024) ? 4096 : 1024;
         const std::string& code = ash_cache.get_or_encode(pat, rule, &compiled, max_p);
         return intern_code(code);
@@ -3281,7 +3347,10 @@ struct WorkerContext {
                                        uint64_t soup_idx, bool is_sample,
                                        bool verified_p2_stable) {
         if (!defer_unknown_ash || verified_p2_stable) {
-            const uint32_t cid = classify_bb64(bb, w, h, verified_p2_stable ? 1u : 0u, 2, 0, 0);
+            // This terminal-board observation asks for immediate classification,
+            // not a proof of this component's isolated period, drift or swept
+            // envelope. Populate those fields only after actual motion detection.
+            const uint32_t cid = classify_bb64(bb, w, h);
             record_code_id(cid, soup_idx, is_sample);
             return;
         }
@@ -3641,6 +3710,16 @@ struct WorkerContext {
         }
     }
 
+    template <int Words>
+    void classify_packed_components(const uint64_t* rows, int y0, int y1, uint64_t idx, bool verified_p2) {
+        const bool sample = idx < actual_samples;
+        packed_components.for_each<Words>(rows, y0, y1,
+            [&](int, int, int width, int height, uint64_t bb, const Pattern2D* p) {
+                if (p) classify_or_defer_pat(*p, idx, sample, verified_p2);
+                else classify_or_defer_bb64(bb, width, height, idx, sample, verified_p2);
+            });
+    }
+
     void extract_ash_256x256(const uint64_t* compact_rows,
                              int min_y,
                              int max_y,
@@ -3708,9 +3787,8 @@ struct WorkerContext {
             return;
         }
 
-        scratch_grid48.load_256x256(compact_rows, nullptr, min_y, max_y, 0, soup_idx);
-        extract_fast_comps_48(scratch_grid48);
-        finish_stage_b_grid(scratch_grid48, true, verified_p2_stable);
+        classify_packed_components<4>(compact_rows + static_cast<size_t>(real_y0 - min_y) * 4u,
+                                      real_y0, real_y1, soup_idx, verified_p2_stable);
     }
 
     void extract_ash_512x512(const uint64_t* compact_rows,
@@ -3777,9 +3855,8 @@ struct WorkerContext {
             return;
         }
 
-        scratch_grid48.load_512x512(compact_rows, nullptr, min_y, max_y, 0, soup_idx);
-        extract_fast_comps_48(scratch_grid48);
-        finish_stage_b_grid(scratch_grid48, true, verified_p2_stable);
+        classify_packed_components<8>(compact_rows + static_cast<size_t>(real_y0 - min_y) * 8u,
+                                      real_y0, real_y1, soup_idx, verified_p2_stable);
     }
 
 
@@ -5154,12 +5231,38 @@ struct WorkerContext {
         g.pop_hist[g.pop_count++ & 31] = g.live_pop;
     }
 
+    detail::forest::Cache orbit_forest_cache;
+    std::vector<detail::forest::Actor> forest_actors;
+    uint64_t forest_attempts=0,forest_accepts=0;
+    bool finish_certified_forest(FastSparseGrid48& g) {
+        static const bool enabled=[](){const char*e=std::getenv("GOLX_GPU_SOUP_FOREST");return e && *e=='1';}();
+        if(!enabled || !cfg.use_gpu || g.gen || !g.has_prev_odd || defer_unknown_ash ||
+           g.live_pop<1 || g.live_pop>96 || rule.lut[0])return false;
+        ++forest_attempts;
+        extract_fast_comps_48(g);
+        if(fast_comps.empty() || fast_comps.size()>20)return false;
+        forest_actors.clear();
+        for(const auto& fc:fast_comps){
+            if(!fc.is_8x8)return false;
+            auto orbit=orbit_forest_cache.get(fc.bb,compiled);
+            if(!orbit.p)return false;
+            detail::forest::Actor a{fc.min_x,fc.min_y,orbit};
+            for(const auto&prev:forest_actors)
+                if(!detail::forest::permanently_separate(prev,a))return false;
+            forest_actors.push_back(a);
+        }
+        ++forest_accepts;
+        finish_stage_b_grid(g,true);
+        return true;
+    }
+
     template <int NLanes>
     void step_stage_b_pool_once() {
         pool_pending.clear();
         for (int s = 0; s < kStageBPoolSize; ++s) {
             FastSparseGrid48& g = stage_b_pool[s];
             if (!g.in_use) continue;
+            if (finish_certified_forest(g)) continue;
             const int rem_gens = cfg.max_gen - g.total_gen();
             if (rem_gens <= 0 || g.active_tiles.empty() || g.live_pop == 0) {
                 finish_stage_b_grid(g, false);
@@ -5366,6 +5469,9 @@ struct WorkerContext {
 
             const int tg = g.total_gen();
             if (g.active_tiles.empty() || g.live_pop == 0 || tg >= cfg.max_gen) {
+#ifdef GOLX_VERIFY_SPARSE48
+                audit_sparse48(g,g.active_tiles.empty()||g.live_pop==0?1u:2u);
+#endif
                 finish_stage_b_grid(g, false);
                 continue;
             }
@@ -5376,6 +5482,9 @@ struct WorkerContext {
             }
 
             if (force_check || (tg >= g.next_check_gen && g.is_pop_periodic())) {
+#ifdef GOLX_VERIFY_SPARSE48
+                audit_sparse48(g,force_check?4u:3u);
+#endif
                 extract_fast_comps_48(g);
                 const int large_max_p = (force_check || tg >= 2048) ? 256 : 32;
                 if (check_fast_comps_stabilized(large_max_p)) {
@@ -6276,9 +6385,20 @@ struct WorkerContext {
         }
     }
 
+#ifdef GOLX_HAS_RESIDENT24
+    // Resume a device span exactly before or after its last native 4-generation
+    // wave. All authoritative mutation, classification and stopping logic stays here.
+    template<bool Single>
+    void run_stage_b_grid24_body(FastSparseGrid24& g,bool from_resident_post) {
+        bool done_single=false;
+        while (g.in_use && (!Single || !done_single)) {
+            done_single=true;
+            if (!from_resident_post) {
+#else
     void run_stage_b_grid24() {
         FastSparseGrid24& g = stage_b_grid24;
         while (g.in_use) {
+#endif
             const int rem_gens = cfg.max_gen - g.total_gen();
             if (rem_gens <= 0 || g.active_tiles.empty() || g.live_pop == 0) {
                 if (!g.peeled_gliders.empty() && !cfg.allow_glider_peeling && !has_gpu_peeled(g)) {
@@ -6330,6 +6450,10 @@ struct WorkerContext {
             g.has_prev_odd = true;
             g.pop_hist[g.pop_count++ & 31] = g.live_pop;
 
+#ifdef GOLX_HAS_RESIDENT24
+            }
+            from_resident_post=false;
+#endif
             const int tg = g.total_gen();
             if (!g.peeled_gliders.empty() && !cfg.allow_glider_peeling) {
                 if (tg >= cfg.max_gen) {
@@ -6494,6 +6618,160 @@ struct WorkerContext {
             }
         }
     }
+
+#ifdef GOLX_HAS_RESIDENT24
+    void run_stage_b_grid24(){run_stage_b_grid24_body<false>(stage_b_grid24,false);}
+    struct ResidentJob {
+        FastSparseGrid24 g;
+        std::unique_ptr<r24::BatchState> r;
+        r24::Control ctrl{};
+        std::vector<r24::Track> tracks;std::array<r24::Track,r24::T24> returned_tracks{};
+        bool fresh=true;
+    };
+    struct ResidentDeleter {void operator()(void*ptr)const{r24_pool_delete(ptr);}};
+    std::unique_ptr<void,ResidentDeleter> r24pool;
+    bool r24failed=false;
+    std::vector<ResidentJob> r24jobs;
+    // High-water index of the stable device slots allocated to this view stream.
+    size_t resident_pending = 0;
+    std::vector<size_t> resident_free;
+    size_t resident_partial_yields=0, resident_reused_slots=0;
+    uint64_t producer_applied=0,producer_waves=0,producer_crossed=0;
+    std::vector<r24::BatchArg> r24batch;
+
+    static void export_r24(ResidentJob&j) {
+        auto&g=j.g;if(!j.r) j.r=std::make_unique<r24::BatchState>();auto&r=*j.r;
+        r.overflow=false;r.nt=g.tiles.size();r.na=g.active_tiles.size();r.ne=r.nn=0;r.live=g.live_pop;r.last_b4=g.last_b4;r.last_odd=g.last_stab_odd;
+        for(int i=0;i<r.nt;++i){const auto&a=g.tiles[i];auto&v=r.t[i];v.x=a.tx;v.y=a.ty;v.pop=a.pop;v.nz=a.nbr_nz_mask;v.rim=a.rim_wm;v.dirty=a.dirty_mask;v.active=a.active;v.queued=a.queued;v.prev_nz=a.r1_nz;
+            std::copy_n(a.nbr,8,v.nbr);std::copy_n(a.row,32,v.row);std::copy_n(a.r1+4,24,v.prev);}
+        std::copy(g.active_tiles.begin(),g.active_tiles.end(),r.active);
+        j.tracks.clear();for(const auto&t:g.peeled_gliders)j.tracks.emplace_back(t.x0,t.y0,t.dx,t.dy,t.gen_peeled,t.m9,t.m25_r1);
+        auto&c=j.ctrl;c.at=g.total_gen();c.limit=0;c.count=g.pop_count;c.ray=g.next_ray_gen;c.peel=g.next_peel_gen;c.check=g.next_check_gen;c.force=g.unconditional_next;
+        c.peel_enabled=g.peel_enabled;std::copy(g.pop_hist.begin(),g.pop_hist.end(),c.hist);
+    }
+    static void import_r24(ResidentJob&j,int rounds) {
+        auto&g=j.g;auto&r=*j.r;auto&c=j.ctrl;const bool grew=size_t(r.nt)!=g.tiles.size();
+        g.tiles.resize(r.nt);
+        for(int i=0;i<r.nt;++i){auto&a=g.tiles[i];const auto&v=r.t[i];a.tx=v.x;a.ty=v.y;a.pop=v.pop;a.nbr_nz_mask=v.nz;a.rim_wm=v.rim;a.dirty_mask=v.dirty;
+            a.active=v.active;a.queued=v.queued;a.r1_nz=v.prev_nz;
+            std::copy_n(v.nbr,8,a.nbr);std::copy_n(v.row,32,a.row);std::fill_n(a.r1,4,0u);std::fill_n(a.r1+28,4,0u);std::copy_n(v.prev,24,a.r1+4);}
+        if(grew){size_t m=g.buckets.size();while(size_t(r.nt)*10>=m*6)m*=2;g.rehash(m);}
+        g.active_tiles.assign(r.active,r.active+r.na);g.next_active_tiles.clear();g.live_pop=r.live;g.last_b4=r.last_b4;g.last_stab_odd=r.last_odd;
+        g.gen=c.at-g.start_gen;if(rounds)g.has_prev_odd=true;g.pop_count=c.count;std::copy_n(c.hist,32,g.pop_hist.begin());
+        g.next_ray_gen=c.ray;g.next_peel_gen=c.peel;g.next_check_gen=c.check;g.unconditional_next=c.force;
+    }
+
+    // Only publish after the complete independent packet has passed bounds and
+    // tile-mask validation. j.g remains the authoritative original otherwise.
+    static bool import_produced_prefix(ResidentJob& j,const cuda::GpuSoupChunkView& v,
+                                      uint32_t raw,const cuda::GpuSoupCompactHeader& h,bool& after,r24::Gate& reason){
+        if(!v.read_prefix||!v.prefix_context)return false;
+        cuda::GpuProducedPrefix p{};p.view_count=v.n_b2_items;
+        if(!v.read_prefix(v.prefix_context,raw,h,p)||!p.header||!p.words)return false;
+        const auto&z=*static_cast<const r24::Wire*>(p.header);
+        if(z.why==r24::Gate::capacity || unsigned(z.why)>unsigned(r24::Gate::tail) || z.slot!=int(raw) || z.reset!=1 ||
+           z.nwords<=0 || z.nwords>r24::maxwords || z.rounds>1024 || int64_t(h.gen)+4ll*z.rounds!=z.ctl.at ||
+           z.rounds<0 || z.ntracks<0 || size_t(z.ntracks)+j.g.peeled_gliders.size()>r24::T24)return false;
+        if(!j.r)j.r=std::make_unique<r24::BatchState>();
+        // This packet is a full sparse image relative to default tiles, not a delta
+        // against an arbitrary prior resident slot. Never expose decoded scratch on failure.
+        j.r->nt=0;r24::Control c{};r24::BatchArg a{};a.state=j.r.get();a.ctl=&c;a.ntracks=int(j.g.peeled_gliders.size());
+        a.appended=j.returned_tracks.data();if(!r24::accept(a,z,p.words))return false;
+        // The native reset clears the count, not unused ring entries. These must
+        // remain byte-exact even when a short new soup inherits a previously used slot.
+        if(c.count<0||c.count!=a.rounds||c.at>c.limit || h.peeled_cnt!=j.g.peeled_gliders.size())return false;
+        for(int i=0;i<j.r->nt;i++)for(int k=0;k<8;k++){const int n=j.r->t[i].nbr[k];
+            if(n< -1||n>=j.r->nt||(n>=0&&j.r->t[n].nbr[7-k]!=i))return false;}
+        for(int k=std::min(c.count,32);k<32;++k)c.hist[k]=j.g.pop_hist[k];
+        j.ctrl=c;import_r24(j,a.rounds);
+        for(int i=0;i<a.added;i++){const auto&t=j.returned_tracks[i];
+            j.g.peeled_gliders.push_back({t.x,t.y,int8_t(t.dx),int8_t(t.dy),t.at,t.m9,t.m25});}
+        after=a.post;reason=a.why;return true;
+    }
+    struct R24Spare {
+        WorkerContext& w;
+        r24::BatchArg* jobs;int n,cursor=0;
+        uint64_t quanta=0,iterations=0,completed=0;
+        // Bound a quantum to 16 original native four-generation/control
+        // iterations. CPU-only mutations target ONLY the reserved tail:
+        // none is included in the in-flight prefix on the device. A lost
+        // reply cannot roll back this independent, already-accepted work.
+        static bool pump(void*opaque){
+            auto&v=*static_cast<R24Spare*>(opaque);int accepted=0,empty=0;
+            while(accepted<16 && empty<v.n){
+                int i=v.cursor++;if(v.cursor==v.n)v.cursor=0;
+                auto&g=v.w.r24jobs[v.jobs[i].slot].g;
+                if(!g.in_use){++empty;continue;}
+                empty=0;v.w.run_stage_b_grid24_body<true>(g,false);
+                ++accepted;v.completed+=!g.in_use;
+            }
+            if(accepted)++v.quanta;v.iterations+=accepted;return accepted!=0;
+        }
+    };
+    void drain_resident24(size_t count,int poolsize,size_t release_quota=0) {
+        // The scalar native path is cheaper than launching a short CUDA grid
+        // once only a few independent stragglers remain. This is a count of
+        // live independent jobs, never a seed or benchmark identifier.
+        constexpr int min_jobs=8;
+        auto fallback=[&](){for(size_t i=0;i<count;++i)if(r24jobs[i].g.in_use)run_stage_b_grid24_body<false>(r24jobs[i].g,false);};
+        if(count<min_jobs || r24failed){fallback();return;}
+        if(!r24pool)r24pool.reset(r24_pool_new(poolsize));
+        if(!r24pool){r24failed=true;fallback();return;}
+        const char*assist=std::getenv("GOLX_GPU_RESIDENT24_ASSIST");
+        const int requested=assist?std::atoi(assist):0;
+        const char*peel_flag=std::getenv("GOLX_GPU_RESIDENT24_PEEL");
+        const bool device_peel=peel_flag&&std::atoi(peel_flag)>0;
+        // Percentage of currently live independent soups available to the
+        // same CPU worker. They are not copied into the submitted GPU group;
+        // subsequent groups see any native changes via their ordinary deltas.
+        const int share=requested>0?(requested==1?35:std::clamp(requested,5,70)):0;
+        const bool count_stats=share&&std::getenv("GOLX_RESIDENT_STATS");
+        uint64_t native_q=0,native_iters=0,native_done=0;
+        struct LogSpare {bool enabled;uint64_t &q,&it,&done;
+            ~LogSpare(){if(enabled&&it)std::fprintf(stderr,"GOLX_R24_SPARE quanta=%llu iterations=%llu finished=%llu\n",
+                static_cast<unsigned long long>(q),static_cast<unsigned long long>(it),static_cast<unsigned long long>(done));}} log{count_stats,native_q,native_iters,native_done};
+        while(true){
+            // Every submitted slot has now been accepted or replayed natively.
+            // Yield full, unchanged survivors in their original slot IDs;
+            // only finished slots can accept a new independent soup.
+            if (release_quota) {
+                size_t vacancies=0;
+                for(size_t i=0;i<count;++i) vacancies+=!r24jobs[i].g.in_use;
+                if(vacancies>=release_quota) {
+                    resident_partial_yields+=vacancies<count;
+                    return;
+                }
+            }
+            r24batch.clear();
+            for(size_t i=0;i<count;++i){auto&j=r24jobs[i];auto&g=j.g;if(!g.in_use)continue;
+                if(g.active_tiles.empty()||!g.live_pop||cfg.max_gen-g.total_gen()<4||g.tiles.size()>r24::C24||g.active_tiles.size()>192||g.peeled_gliders.size()>r24::T24){
+                    run_stage_b_grid24_body<false>(g,false);continue;}
+                export_r24(j);j.ctrl.limit=cfg.max_gen;j.ctrl.allow=cfg.allow_glider_peeling;j.ctrl.device_peel=device_peel;
+                r24batch.push_back({int(i),j.fresh,j.r.get(),&j.ctrl,j.tracks.data(),int(j.tracks.size())});r24batch.back().appended=j.returned_tracks.data();
+            }
+            if(r24batch.size()<min_jobs){fallback();return;}
+            int width=int(r24batch.size());
+            const int reserved=share&&width>=2*min_jobs?std::min(width-min_jobs,(width*share+99)/100):0;
+            const int ngpu=width-reserved;
+            R24Spare spare{*this,r24batch.data()+ngpu,reserved};
+            bool ok=reserved?r24_pool_assist(r24pool.get(),r24batch.data(),ngpu,256,&R24Spare::pump,&spare)
+                            :r24_pool_call(r24pool.get(),r24batch.data(),ngpu,256);
+            native_q+=spare.quanta;native_iters+=spare.iterations;native_done+=spare.completed;
+            if(!ok){
+                // The submitted native checkpoints are untouched. Reserved CPU
+                // jobs retain their own exact progress, including completions.
+                r24failed=true;fallback();return;
+            }
+            for(int jgpu=0;jgpu<ngpu;++jgpu){auto&a=r24batch[jgpu];auto&j=r24jobs[a.slot];j.fresh=false;
+                if(a.why==r24::Gate::capacity){run_stage_b_grid24_body<false>(j.g,false);continue;}
+                import_r24(j,a.rounds);
+                for(int k=0;k<a.added;++k){const auto&t=j.returned_tracks[k];j.g.peeled_gliders.push_back({
+                    t.x,t.y,int8_t(t.dx),int8_t(t.dy),t.at,t.m9,t.m25});}
+                if(a.why!=r24::Gate::run)run_stage_b_grid24_body<true>(j.g,a.post);
+            }
+        }
+    }
+#endif
 #endif
 
     void drain_stage_b_pool24(bool drain_all) {
@@ -6850,23 +7128,104 @@ struct WorkerContext {
         }
     }
 
+#ifdef GOLX_VERIFY_SPARSE48
+    struct Audit48 {cuda::GpuSparse48Snapshot snap; int width;};
+    std::map<uint64_t,Audit48> s48audit; unsigned s48matched=0,s48bad=0,s48outside=0,s48types[5]{};
+    void audit_sparse48(const FastSparseGrid48&g,unsigned why){
+        auto it=s48audit.find(g.soup_idx);if(it==s48audit.end())return;
+        auto &v=it->second.snap;const int limit=it->second.width;std::vector<uint32_t> cells;bool outside=false;
+        for(const auto&t:g.tiles)for(int ly=0;ly<48;ly++){uint64_t b=t.rows[0][ly];while(b){const int x=t.tx*48+ctz64(b),y=t.ty*48+ly;b&=b-1;
+            outside|=x<0||y<0||x>=limit||y>=limit;cells.push_back(uint32_t(x+16384)|(uint32_t(y+16384)<<15)|(uint32_t(t.active)<<30));}}
+        std::sort(cells.begin(),cells.end());bool ok=v.kind==why&&v.at==g.total_gen()&&v.n==cells.size()&&v.n<=v.capacity;
+        if(ok){std::sort(v.cell,v.cell+v.n);ok=std::equal(cells.begin(),cells.end(),v.cell);}
+        if(ok){++s48matched;s48outside+=outside;++s48types[why];}else{++s48bad;std::fprintf(stderr,"SPARSE48_WRONG soup=%llu nativeGen=%d nativeWhy=%u pktGen=%d pktWhy=%u\n",(unsigned long long)g.soup_idx,g.total_gen(),why,v.at,v.kind);}
+        s48audit.erase(it);
+    }
+#endif
+    unsigned sparse48_trials=0,sparse48_finished=0;
+    bool consume_sparse48(const cuda::GpuSoupChunkView&v,const cuda::GpuSoupCompactHeader&h,uint64_t si){
+        if(use_tile24 || !(h.flags&cuda::GPU_SOUP_SPARSE48_SNAPSHOT) || h.peeled_cnt ||
+           !v.sparse48 || h.peeled_off>=v.n_sparse48)return false;
+        const auto&z=v.sparse48[h.peeled_off];
+        if(z.kind<1 || z.kind>4 || z.n>cuda::GpuSparse48Snapshot::capacity || z.at<=h.gen || z.at>cfg.max_gen || ((z.at-h.gen)&7))return false;
+        ++sparse48_trials;
+        auto&g=scratch_grid48;g.reset();g.start_gen=h.gen;g.gen=z.at-h.gen;g.soup_idx=si;g.in_use=true;
+        for(unsigned i=0;i<z.n;i++){
+            uint32_t p=z.cell[i];int x=int(p&32767u)-16384,y=int((p>>15)&32767u)-16384;
+            int tx=x>=0?x/48:-((-x+47)/48),ty=y>=0?y/48:-((-y+47)/48);
+            uint32_t id=g.get_or_create_tile(tx,ty);auto&t=g.tiles[id];const auto bit=1ull<<(x-tx*48);
+            if(t.rows[0][y-ty*48]&bit){g.reset();return false;}
+            t.rows[0][y-ty*48]|=bit;++t.pop;++g.live_pop;
+            if(p&(1u<<30))g.mark_active(id);
+        }
+        if(z.kind<3){finish_stage_b_grid(g,false);return true;}
+        extract_fast_comps_48(g);
+        if(!check_fast_comps_stabilized((z.kind==4 || z.at>=2048)?256:32)){g.reset();return false;}
+        finish_stage_b_grid(g,true);return true;
+    }
+
     template <int NLanes>
     void process_gpu_view_generic(const cuda::GpuSoupChunkView& view,
                                   std::atomic<size_t>& next_item,
-                                  const uint32_t* order) {
+                                  const uint32_t* order, bool final_view) {
         const size_t n_a = view.n_a_items;
         const size_t n_b = view.n_b_items;
         const size_t n_b2 = view.n_b2_items;
         const size_t n_b3 = view.n_b3_items;
+        const bool v_sparse48_active=view.n_sparse48!=0;
         const size_t total = n_a + n_b + n_b2 + n_b3;
         const size_t kBatch = (!order && total >= 2048) ? 8 : 1;
 
+#if defined(GOLX_HAS_RESIDENT24)
+        // This optional transition computes exactly the B3/S23 truth table and
+        // AVX512 pair ordering. Ineligible rules/CPUs keep their original route.
+        const char*setting=std::getenv("GOLX_GPU_RESIDENT24");
+        const int level=setting?std::atoi(setting):0;
+        const int r_size=level>0 && !r24failed && use_avx512 && cuda::detail::soup_has_resident_worker_capability(rule)
+            ? (level==1?96:std::clamp(level,8,192)):0;
+        const bool carry = std::getenv("GOLX_GPU_RESIDENT24_CARRY") != nullptr;
+        const char* rfill=std::getenv("GOLX_GPU_RESIDENT24_REFILL");
+        const int pct=rfill?std::atoi(rfill):0;
+        // Refill at the quarter-empty watermark by default. Changing the
+        // watermark affects only admission, not a soup's state or its limits.
+        const size_t refill=(r_size && pct>0)
+            ? std::max<size_t>(1,(size_t(r_size)*(pct==1?25:std::clamp(pct,5,90))+99)/100) : 0;
+        size_t& r_count=resident_pending;
+        const char* admit64_cfg=std::getenv("GOLX_GPU_R24_CPU64");
+        const bool admit64=admit64_cfg && std::atoi(admit64_cfg)>0;
+        // Only the source loader differs. Keep one original transaction queue,
+        // one release/refill order and one authoritative fallback for all jobs.
+        auto admit_native=[&](auto&& load) {
+            size_t slot;
+            if(refill && !resident_free.empty()){
+                slot=resident_free.back();resident_free.pop_back();++resident_reused_slots;
+            } else {
+                slot=r_count++;if(slot==r24jobs.size())r24jobs.emplace_back();
+            }
+            auto& j=r24jobs[slot];j.fresh=true;load(j);
+            if(r_count==size_t(r_size) && resident_free.empty()){
+                drain_resident24(r_count,r_size,refill);
+                if(refill && !r24failed){
+                    for(size_t k=r_count;k>0;--k)if(!r24jobs[k-1].g.in_use)resident_free.push_back(k-1);
+                } else {r_count=0;resident_free.clear();}
+            }
+        };
+#endif
         while (true) {
             const size_t start = next_item.fetch_add(kBatch, std::memory_order_relaxed);
             if (start >= total) break;
             const size_t end = std::min(total, start + kBatch);
             for (size_t pos = start; pos < end; ++pos) {
                 const size_t idx = order ? order[pos] : pos;
+                if(v_sparse48_active && idx<n_a+n_b+n_b2){
+                    const auto& sh=idx<n_a?view.a_headers[idx]:(idx<n_a+n_b?view.b_headers[idx-n_a]:view.b2_headers[idx-n_a-n_b]);
+#if defined(GOLX_VERIFY_SPARSE48)
+                    if((sh.flags&cuda::GPU_SOUP_SPARSE48_SNAPSHOT)&&sh.peeled_off<view.n_sparse48&&view.sparse48)
+                        s48audit[view.base_soup_idx+sh.local_idx]={view.sparse48[sh.peeled_off],idx<n_a?64:idx<n_a+n_b?128:256};
+#else
+                    if((sh.flags&cuda::GPU_SOUP_SPARSE48_SNAPSHOT)&&consume_sparse48(view,sh,view.base_soup_idx+sh.local_idx)){++sparse48_finished;++stage_b_promoted;continue;}
+#endif
+                }
                 if (idx < n_a) {
                     const cuda::GpuSoupCompactHeader& h = view.a_headers[idx];
                     const uint64_t soup_idx = view.base_soup_idx + h.local_idx;
@@ -6899,8 +7258,17 @@ struct WorkerContext {
                         }
                         if (use_tile24) {
 #if defined(__GNUC__) || defined(__clang__)
+#ifdef GOLX_HAS_RESIDENT24
+                            if(admit64 && r_size && !r24failed){
+                                // The original 64² header is the unpeeled immutable Stage-A
+                                // checkpoint. Do not use the abandoned B256 generation/ledger.
+                                admit_native([&](ResidentJob& j){auto& g=j.g;g.load_64x64(rows,prev,h.gen,soup_idx);});
+                            }else
+#endif
+                            {
                             stage_b_grid24.load_64x64(rows, prev, h.gen, soup_idx);
                             run_stage_b_grid24();
+                            }
 #endif
                         } else {
                             int slot = find_free_stage_b_slot();
@@ -7015,9 +7383,27 @@ struct WorkerContext {
                         const uint64_t* src_prev = (nrows > 0) ? (src_cur + static_cast<size_t>(nrows) * 4u) : nullptr;
                         if (use_tile24) {
 #if defined(__GNUC__) || defined(__clang__)
+#ifdef GOLX_HAS_RESIDENT24
+                            if(r_size && !r24failed) {
+                                admit_native([&](ResidentJob& j){
+                                    auto& g=j.g;
+                                    g.load_256x256(src_cur,src_prev,h.min_y,h.max_y,h.gen,soup_idx);
+                                    attach_gpu_peeled_gliders_24(g,view,h);
+                                    bool post=false;r24::Gate reason=r24::Gate::capacity;
+                                    if(import_produced_prefix(j,view,uint32_t(idx-n_a-n_b),h,post,reason)){
+                                        ++producer_applied;producer_waves+=j.ctrl.count;producer_crossed+=j.ctrl.count>256;
+                                        // A finite fairness yield has no post obligations; true
+                                        // pre/post events are handed to the original native owner.
+                                        if(reason!=r24::Gate::run)run_stage_b_grid24_body<true>(j.g,post);
+                                    }
+                                });
+                            } else
+#endif
+                            {
                             stage_b_grid24.load_256x256(src_cur, src_prev, h.min_y, h.max_y, h.gen, soup_idx);
                             attach_gpu_peeled_gliders_24(stage_b_grid24, view, h);
                             run_stage_b_grid24();
+                            }
 #endif
                         } else {
                             int slot = find_free_stage_b_slot();
@@ -7062,6 +7448,14 @@ struct WorkerContext {
                 }
             }
         }
+#if defined(GOLX_HAS_RESIDENT24)
+        if(r_count && ((!carry && !refill) || final_view)){
+            drain_resident24(r_count,r_size); r_count=0; resident_free.clear();
+        }
+        if(final_view && refill && std::getenv("GOLX_RESIDENT_STATS"))
+            std::fprintf(stderr,"GOLX_R24_REFILL partial_yields=%zu reused_slots=%zu\n",
+                         resident_partial_yields,resident_reused_slots);
+#endif
         if (use_tile24) {
             drain_stage_b_pool24(true);
         } else {
@@ -7071,13 +7465,13 @@ struct WorkerContext {
 
     void process_gpu_view(const cuda::GpuSoupChunkView& view,
                           std::atomic<size_t>& next_item,
-                          const uint32_t* order = nullptr) {
+                          const uint32_t* order = nullptr, bool final_view = true) {
         if (cpu.avx512f && cpu.avx512bw && cpu.avx512dq && cpu.avx512vl) {
-            process_gpu_view_generic<8>(view, next_item, order);
+            process_gpu_view_generic<8>(view, next_item, order, final_view);
         } else if (cpu.avx2) {
-            process_gpu_view_generic<4>(view, next_item, order);
+            process_gpu_view_generic<4>(view, next_item, order, final_view);
         } else {
-            process_gpu_view_generic<1>(view, next_item, order);
+            process_gpu_view_generic<1>(view, next_item, order, final_view);
         }
     }
 };
@@ -7210,6 +7604,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
             cuda::build_gpu_ship_peel_table(compiled, &ship_class_codes);
 
         cuda::GpuSoupBatchConfig bcfg;
+        bcfg.native_sparse48_checkpoints=true;
         bcfg.total_soups = total_soups;
         bcfg.seed_prefix = prefix;
         bcfg.symmetry = cfg.symmetry;
@@ -7219,18 +7614,14 @@ SoupResult run_soup_search(const SoupConfig& cfg,
         bcfg.max_gen = cfg.max_gen;
         bcfg.stage_b_max_delta = (plan.tier == cuda::GpuRuleTier::B3S23Fast) ? 8192 : 1024;
         bcfg.sample_count = actual_samples;
-        bcfg.batch_size = (plan.tier == cuda::GpuRuleTier::Robdd3Lut)
-            ? 1024u
-            : ((total_soups <= 32768ULL) ? 8192u : 16384u);
+        bcfg.batch_size = cuda::detail::requested_soup_batch_size(plan.tier,total_soups);
         bcfg.ash_strip = ash_plan;
         bcfg.ship_table = (gpu_ships.num_entries > 0u) ? &gpu_ships : nullptr;
         bcfg.enable_stage_b2_256 = true;
-        bcfg.enable_stage_b3_512 = (cfg.max_gen <= 2048);
+        bcfg.enable_stage_b3_512 = (cfg.max_gen <= 2048) || (plan.tier == cuda::GpuRuleTier::B3S23Fast);
 
         const int n_threads = std::max(1, cfg.threads);
-        const bool use_gpu_ash_screen =
-            (plan.tier == cuda::GpuRuleTier::Robdd3Lut) ||
-            (plan.tier != cuda::GpuRuleTier::B3S23Fast && cfg.max_gen <= 2048);
+        const bool use_gpu_ash_screen = cuda::detail::soup_uses_deferred_device_ash(plan.tier,cfg.max_gen);
         std::vector<std::unique_ptr<WorkerContext>> workers;
         workers.reserve(static_cast<size_t>(n_threads));
         for (int t = 0; t < n_threads; ++t) {
@@ -7238,6 +7629,13 @@ SoupResult run_soup_search(const SoupConfig& cfg,
             workers.back()->defer_unknown_ash = use_gpu_ash_screen;
         }
         bcfg.allow_stage_b_odd_phase = workers[0]->use_tile24;
+#ifdef GOLX_HAS_RESIDENT24
+        auto enabled=[](const char*k){const char*v=std::getenv(k);return v&&std::atoi(v)>0;};
+        bcfg.enable_producer_prefix=workers[0]->use_avx512&&rule.kind==RuleKind::B3S23&&
+            enabled("GOLX_GPU_RESIDENT24")&&enabled("GOLX_GPU_PRODUCER_PREFIX");
+        bcfg.prefix_allow=cfg.allow_glider_peeling;bcfg.prefix_peel=enabled("GOLX_GPU_RESIDENT24_PEEL");
+        bcfg.prefix_wake=enabled("GOLX_GPU_RESIDENT24_WAKE");
+#endif
 
         uint32_t ash_code_ids[cuda::GpuAshStripPlan::kNumShapes];
         for (int s = 0; s < cuda::GpuAshStripPlan::kNumShapes; ++s) {
@@ -7258,6 +7656,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
         std::condition_variable cv_work;
         std::condition_variable cv_done;
         const cuda::GpuSoupChunkView* cur_view = nullptr;
+        bool cur_final_view = false;
         std::vector<uint32_t> order;
         std::atomic<size_t> next_item{0};
         uint64_t epoch = 0;
@@ -7277,10 +7676,11 @@ SoupResult run_soup_search(const SoupConfig& cfg,
                         if (stop) break;
                         my_epoch = epoch;
                         const auto* view_ptr = cur_view;
+                        const bool final_view = cur_final_view;
                         lk.unlock();
 
                         if (view_ptr) {
-                            ctx.process_gpu_view(*view_ptr, next_item, order.empty() ? nullptr : order.data());
+                            ctx.process_gpu_view(*view_ptr, next_item, order.empty() ? nullptr : order.data(), final_view);
                         }
 
                         lk.lock();
@@ -7361,13 +7761,13 @@ SoupResult run_soup_search(const SoupConfig& cfg,
                 auto encode_one = [&](WorkerContext& ctx, uint32_t u) {
                     if (is_patho[u] == 2u) {
                         const Pattern2D& p = *unique_ptrs[u];
-                        const std::string w = encode_wechsler(p, rule.sym);
+                        const std::string w = encode_deferred_wechsler(p, rule.sym);
                         unique_codes[u] = (w == "#")
                             ? ("ov_s" + std::to_string(p.cells.size()))
                             : ("xs" + std::to_string(p.cells.size()) + "_" + w);
                     } else {
-                        unique_codes[u] = ctx.ash_cache.get_or_encode(
-                            *unique_ptrs[u], rule, &compiled, max_p);
+                        unique_codes[u] = ctx.ash_cache.get_or_encode_deferred(
+                            *unique_ptrs[u], rule, compiled, max_p);
                     }
                 };
                 if (todo_cpu.size() < 16 || n_threads == 1) {
@@ -7403,8 +7803,7 @@ SoupResult run_soup_search(const SoupConfig& cfg,
                         ctx.ash_cache.insert(da.h1, code);
                     }
                     if (da.has_bb64) {
-                        ctx.bb_cache.insert(da.bb64, cid,
-                                            (da.verified_p2_stable ? 1u : 0u) | 4u, 2, 0, 0);
+                        ctx.bb_cache.insert(da.bb64, cid, 4u);
                     }
                     ctx.record_code_id(cid, da.soup_idx, da.is_sample);
                 }
@@ -7412,17 +7811,18 @@ SoupResult run_soup_search(const SoupConfig& cfg,
             }
         };
         try {
+            bool finalizing=false;
             auto on_view = [&](const cuda::GpuSoupChunkView& view) {
                 workers[0]->stage_a_stabilized += view.empty_stage_a;
                 workers[0]->stage_b_promoted += view.empty_stage_b;
                 for (int s = 0; s < cuda::GpuAshStripPlan::kNumShapes; ++s) {
                     if (view.ash_counts[s] > 0 && ash_code_ids[s] != UINT32_MAX) {
-                        workers[0]->id_counts[ash_code_ids[s]] += view.ash_counts[s];
+                        workers[0]->record_code_count(ash_code_ids[s], view.ash_counts[s]);
                     }
                 }
                 for (size_t k = 0; k < ship_code_ids.size(); ++k) {
                     if (view.ship_counts[k] > 0 && ship_code_ids[k] != UINT32_MAX) {
-                        workers[0]->id_counts[ship_code_ids[k]] += view.ship_counts[k];
+                        workers[0]->record_code_count(ship_code_ids[k], view.ship_counts[k]);
                     }
                 }
                 const uint64_t total_items =
@@ -7433,11 +7833,12 @@ SoupResult run_soup_search(const SoupConfig& cfg,
                 const uint64_t chunk_count =
                     total_items + view.empty_stage_a + view.empty_maxgen_a + view.empty_stage_b;
                 desktop::advance("soups", chunk_count, total_soups);
-                if (total_items == 0) return;
+                const bool final_view = finalizing;
+                if (total_items == 0 && !final_view) return;
 
                 if (n_threads == 1) {
                     next_item.store(0, std::memory_order_relaxed);
-                    workers[0]->process_gpu_view(view, next_item);
+                    workers[0]->process_gpu_view(view, next_item, nullptr, final_view);
                 } else {
                     // A CPU continuation can take thousands of generations.
                     // Distribute these first, one per claim, then use the cheap
@@ -7461,15 +7862,25 @@ SoupResult run_soup_search(const SoupConfig& cfg,
                         enqueue(view.b3_headers, view.n_b3_items, cuda::GPU_SOUP_PROMOTE_CPU_512);
                         if (front == 0) order.clear();
                     }
+                    if(view.read_prefix && view.n_b2_items){
+                        // Other independent CPU work can overlap the sibling. Preserve
+                        // the existing relative order within both classes and each
+                        // individual soup's complete original event order.
+                        if(order.empty()){order.resize(total_items);std::iota(order.begin(),order.end(),0u);}
+                        const size_t lo=size_t(view.n_a_items)+view.n_b_items,hi=lo+view.n_b2_items;
+                        std::stable_partition(order.begin(),order.end(),[&](uint32_t i){
+                            return i<lo||i>=hi||view.b2_headers[i-lo].flags!=cuda::GPU_SOUP_PROMOTE_CPU_256;});
+                    }
                     {
                         std::lock_guard<std::mutex> lk(mtx);
                         cur_view = &view;
+                        cur_final_view = final_view;
                         next_item.store(0, std::memory_order_relaxed);
                         active_workers = n_threads - 1;
                         ++epoch;
                         cv_work.notify_all();
                     }
-                    workers[0]->process_gpu_view(view, next_item, order.empty() ? nullptr : order.data());
+                    workers[0]->process_gpu_view(view, next_item, order.empty() ? nullptr : order.data(), final_view);
                     {
                         std::unique_lock<std::mutex> lk(mtx);
                         cv_done.wait(lk, [&]() { return active_workers == 0; });
@@ -7488,6 +7899,16 @@ SoupResult run_soup_search(const SoupConfig& cfg,
             };
 
             gpu_ok = cuda::eval_soups_pipeline_view_cuda(plan, bcfg, on_view, host_seed_fn);
+#ifdef GOLX_HAS_RESIDENT24
+            // Producer success is the actual end-of-input signal. Never infer
+            // finality from the compact output count or future batch layout.
+            if(gpu_ok && std::any_of(workers.begin(),workers.end(),[](const auto& w) {
+                return w->resident_pending!=0;
+            })){
+                finalizing=true;
+                on_view(cuda::GpuSoupChunkView{});
+            }
+#endif
         } catch (...) {
             stop_pool();
             throw;
@@ -7497,6 +7918,18 @@ SoupResult run_soup_search(const SoupConfig& cfg,
         if (gpu_ok) {
             for (const auto& wptr : workers) {
                 const WorkerContext& ctx = *wptr;
+#ifdef GOLX_VERIFY_SPARSE48
+                std::fprintf(stderr,"SPARSE48_NATIVE_PART matched=%u wrong=%u unvisited=%zu escaped=%u fixed=%u limit=%u population=%u forced=%u\n",ctx.s48matched,ctx.s48bad,ctx.s48audit.size(),ctx.s48outside,ctx.s48types[1],ctx.s48types[2],ctx.s48types[3],ctx.s48types[4]);
+#endif
+                if(ctx.sparse48_trials&&std::getenv("GOLX_SOUP_SPARSE48_STATS")) std::fprintf(stderr,"SPARSE48_CHECK accepted=%u attempts=%u\n",ctx.sparse48_finished,ctx.sparse48_trials);
+#ifdef GOLX_HAS_RESIDENT24
+                if(ctx.producer_applied && std::getenv("GOLX_RESIDENT_STATS"))
+                    std::fprintf(stderr,"GOLX_FORWARD_APPLIED jobs=%llu waves=%llu beyond256=%llu\n",
+                      (unsigned long long)ctx.producer_applied,(unsigned long long)ctx.producer_waves,(unsigned long long)ctx.producer_crossed);
+#endif
+                if (ctx.forest_attempts && std::getenv("GOLX_SOUP_FOREST_STATS"))
+                    std::fprintf(stderr, "GOLX_FOREST accepted=%llu attempts=%llu\n",
+                        (unsigned long long)ctx.forest_accepts,(unsigned long long)ctx.forest_attempts);
                 res.stage_a_stabilized += ctx.stage_a_stabilized;
                 res.stage_b_promoted += ctx.stage_b_promoted;
                 for (size_t id = 0; id < ctx.id_to_code.size(); ++id) {

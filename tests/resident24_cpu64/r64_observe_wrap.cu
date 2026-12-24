@@ -1,0 +1,2 @@
+extern "C" bool r64_arm(int at){int z=0;return cudaMemcpyToSymbol(r24::r64_hits_device,&z,sizeof(z))==cudaSuccess&&cudaMemcpyToSymbol(r24::r64_at_device,&at,sizeof(at))==cudaSuccess;}
+extern "C" int r64_read(r24::BatchState*g,r24::Control*c){int h=0,z=0;if(cudaMemcpyFromSymbol(&h,r24::r64_hits_device,sizeof(h))!=cudaSuccess||cudaMemcpyFromSymbol(g,r24::r64_saved_state,sizeof(*g))!=cudaSuccess||cudaMemcpyFromSymbol(c,r24::r64_saved_ctrl,sizeof(*c))!=cudaSuccess||cudaMemcpyToSymbol(r24::r64_at_device,&z,sizeof(z))!=cudaSuccess)return -1;return h;}

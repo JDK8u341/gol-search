@@ -794,6 +794,7 @@ void SparseTileGrid::step_one(const CompiledRule& rule) {
     const auto* fixed = detail::fixed_kernels(rule.cpu());
     const auto* orbits = rule.orbit_table();
     const bool use_life = fixed && rule.tier() == KernelTier::B3S23Fast;
+    const bool fuse_life = use_life && fixed == &detail::life_avx512;
     static const uint32_t kZeroRows[32] = {};
     for (size_t k = 0; k < n_active; ++k) {
         const uint32_t idx = active_tiles_[k];
@@ -821,6 +822,22 @@ void SparseTileGrid::step_one(const CompiledRule& rule) {
         const uint64_t bottom = (sw_rows[0] >> 31) |
                                 (static_cast<uint64_t>(s_rows[0]) << 1) |
                                 (static_cast<uint64_t>(se_rows[0] & 1u) << 33);
+        if (fuse_life) {
+            const auto value = detail::life_tile32_commit_avx512(
+                w_rows,c_rows,e_rows,top,bottom,t.phase_rows[p_nxt]);
+            const bool changed = (value & 0x100u) != 0u;
+            if (changed) {
+                const auto pop=static_cast<uint16_t>(value >> 9);
+                phase_population_[p_nxt] += int(pop) - int(t.phase_pop[p_nxt]);
+                t.phase_pop[p_nxt]=pop;
+            }
+            if (!changed && gen_ > 0) {
+                if (t.stable_streak < 4) ++t.stable_streak;
+            } else t.stable_streak=0;
+            t.active = t.stable_streak < 2;
+            wake_[k] = (t.active ? 0x100u : 0u) | (value & 0xffu);
+            continue;
+        }
         uint32_t out[32];
         if (use_life) {
             fixed->tile32(w_rows, c_rows, e_rows, top, bottom, out);

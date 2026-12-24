@@ -89,6 +89,12 @@ struct FixedKernels {
 extern const FixedKernels life_avx512;
 extern const FixedKernels life_avx2;
 
+// Updates the next phase only when it differs. Packed result: bits 0..7
+// changed halo neighbours, bit 8 changed, bits 9..19 new live population.
+uint32_t life_tile32_commit_avx512(const uint32_t* west, const uint32_t* center,
+                                   const uint32_t* east, uint64_t top,
+                                   uint64_t bottom, uint32_t* next);
+
 inline bool supports_avx512_kernels(const CpuFeatures& cpu) {
     return cpu.avx512f && cpu.avx512bw && cpu.avx512dq && cpu.avx512vl && cpu.bmi2;
 }

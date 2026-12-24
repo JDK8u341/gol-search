@@ -8,6 +8,7 @@
 #include "golx/cuda/gpu_rule_plan.hpp"
 #include "../rules/isotropic.hpp"
 #include "shape_match.hpp"
+#include "column_orbits.hpp"
 
 namespace golx::cuda::detail {
 
@@ -364,6 +365,13 @@ __device__ __forceinline__ uint32_t eval_lut512_word(const uint32_t lut_words[16
 // masks and a tier chosen by replaying the rule's entire truth table.
 struct DeviceRulePlan : GpuRulePlan {
     golx::detail::OrbitTable orbits{};
+
+    // Host-only selector: the rule classifier replayed the complete LUT.
+    // Do not introduce device branches/register pressure for other INT LUTs.
+    bool use_center_columns() const {
+        return orbits.life_patch && orbits.two_i.birth == 0 && orbits.two_i.flip == -1 &&
+               orbits.four_q.birth == 0 && orbits.four_q.flip == -1;
+    }
 };
 static_assert(std::is_trivially_copyable_v<DeviceRulePlan>);
 
@@ -438,7 +446,7 @@ __device__ __forceinline__ uint32_t eval_rule_word_tier(
     }
 }
 
-template <GpuRuleTier Tier>
+template <GpuRuleTier Tier, bool Columns = false>
 __device__ __forceinline__ uint2 eval_rule_row64_tier(
     const DeviceRulePlan& plan,
     uint32_t* __restrict__ s_regs,
@@ -448,6 +456,13 @@ __device__ __forceinline__ uint2 eval_rule_row64_tier(
     if (((plan.lut_words[0] & 1u) == 0u) &&
         ((rn.x | rn.y | rc.x | rc.y | rs.x | rs.y) == 0u)) {
         return make_uint2(0u, 0u);
+    }
+    if constexpr (Columns) {
+        static_assert(Tier == GpuRuleTier::IntPatch);
+        const uint32_t n[2] = {rn.x, rn.y}, c[2] = {rc.x, rc.y}, s[2] = {rs.x, rs.y};
+        uint32_t row[2];
+        center_orbit_columns<2>(n, c, s, row, 3u);
+        return make_uint2(row[0], row[1]);
     }
     uint2 out;
     out.x = eval_rule_word_tier<Tier>(
@@ -465,7 +480,7 @@ __device__ __forceinline__ uint2 eval_rule_row64_tier(
     return out;
 }
 
-template <GpuRuleTier Tier>
+template <GpuRuleTier Tier, bool Columns = false>
 __device__ __forceinline__ uint4 eval_rule_row128_tier(
     const DeviceRulePlan& plan,
     uint32_t* __restrict__ s_regs,
@@ -474,6 +489,15 @@ __device__ __forceinline__ uint4 eval_rule_row128_tier(
     uint4 rn, uint4 rc, uint4 rs) {
     if ((rn.x | rn.y | rn.z | rn.w | rc.x | rc.y | rc.z | rc.w | rs.x | rs.y | rs.z | rs.w) == 0u) {
         return make_uint4(0u, 0u, 0u, 0u);
+    }
+    if constexpr (Columns) {
+        static_assert(Tier == GpuRuleTier::IntPatch);
+        const uint32_t n[4] = {rn.x, rn.y, rn.z, rn.w};
+        const uint32_t c[4] = {rc.x, rc.y, rc.z, rc.w};
+        const uint32_t s[4] = {rs.x, rs.y, rs.z, rs.w};
+        uint32_t row[4];
+        center_orbit_columns<4>(n, c, s, row, 15u);
+        return make_uint4(row[0], row[1], row[2], row[3]);
     }
     uint4 out;
     out.x = eval_rule_word_tier<Tier>(
@@ -503,7 +527,7 @@ __device__ __forceinline__ uint4 eval_rule_row128_tier(
     return out;
 }
 
-template <GpuRuleTier Tier>
+template <GpuRuleTier Tier, bool Columns = false>
 __device__ __forceinline__ void eval_rule_row256_tier(
     const DeviceRulePlan& plan,
     uint32_t* __restrict__ s_regs,
@@ -513,6 +537,11 @@ __device__ __forceinline__ void eval_rule_row256_tier(
     const uint32_t rc[8],
     const uint32_t rs[8],
     uint32_t out[8]) {
+    if constexpr (Columns) {
+        static_assert(Tier == GpuRuleTier::IntPatch);
+        center_orbit_columns<8>(rn, rc, rs, out, 255u);
+        return;
+    }
     // Fixed offsets keep the paired gun rows in registers in the hot paths.
     // Bound code size for the generic totalistic and LUT evaluators.
     constexpr int unroll_words =
